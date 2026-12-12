@@ -1,0 +1,654 @@
+"""Thread-safe MAVLink telemetry decoder and background receiver service.
+
+Decodes incoming MAVLink messages into immutable snapshots so flight, mission,
+and safety code can read the latest GPS, position, attitude, mode, armed state,
+battery, and EKF status without blocking on serial I/O.
+
+References:
+- ArduCopter flight mode numbers:
+  https://ardupilot.org/copter/docs/parameters.html#fltmode1
+- MAVLink Common Message Set:
+  https://mavlink.io/en/messages/common.html
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import threading
+import time
+from collections import Counter, deque
+from dataclasses import dataclass, field
+from typing import Any
+
+from core.config_loader import MavlinkConfig
+from core.logging_setup import DroneClock, get_drone_clock
+from flight.pixhawk_connection import (
+    MAV_AUTOPILOT_INVALID,
+    MAV_TYPE_GCS,
+    PixhawkConnection,
+)
+
+LOGGER = logging.getLogger(__name__)
+
+# Bitmask on HEARTBEAT.base_mode indicating whether motors are armed (read-only check).
+MAV_MODE_FLAG_SAFETY_ARMED = 0x80
+
+COPTER_MODE_NAMES: dict[int, str] = {
+    0: "STABILIZE",
+    1: "ACRO",
+    2: "ALT_HOLD",
+    3: "AUTO",
+    4: "GUIDED",
+    5: "LOITER",
+    6: "RTL",
+    7: "CIRCLE",
+    9: "LAND",
+    11: "DRIFT",
+    13: "SPORT",
+    14: "FLIP",
+    15: "AUTOTUNE",
+    16: "POSHOLD",
+    17: "BRAKE",
+    18: "THROW",
+    19: "AVOID_ADSB",
+    20: "GUIDED_NOGPS",
+    21: "SMART_RTL",
+    22: "FLOWHOLD",
+    23: "FOLLOW",
+    24: "ZIGZAG",
+    25: "SYSTEMID",
+    26: "AUTOROTATE",
+    27: "AUTO_RTL",
+}
+
+MAV_STATE_NAMES: dict[int, str] = {
+    0: "UNINIT",
+    1: "BOOT",
+    2: "CALIBRATING",
+    3: "STANDBY",
+    4: "ACTIVE",
+    5: "CRITICAL",
+    6: "EMERGENCY",
+    7: "POWEROFF",
+    8: "FLIGHT_TERMINATION",
+}
+
+GPS_FIX_TYPE_NAMES: dict[int, str] = {
+    0: "NO_GPS",
+    1: "NO_FIX",
+    2: "2D_FIX",
+    3: "3D_FIX",
+    4: "DGPS",
+    5: "RTK_FLOAT",
+    6: "RTK_FIXED",
+    7: "STATIC",
+    8: "PPP",
+}
+
+FIRMWARE_VERSION_TYPES: dict[int, str] = {
+    0: "dev",
+    64: "alpha",
+    128: "beta",
+    192: "rc",
+    255: "official",
+}
+
+
+@dataclass(frozen=True)
+class HeartbeatState:
+    """Latest autopilot mode and armed state from HEARTBEAT."""
+
+    mode: str
+    custom_mode: int
+    base_mode: int
+    armed: bool
+    system_status: int
+    system_status_name: str
+    mav_type: int
+    autopilot: int
+    timestamp_mono: float
+
+
+@dataclass(frozen=True)
+class GpsState:
+    """Latest raw GPS fix quality from GPS_RAW_INT."""
+
+    fix_type: int
+    fix_type_name: str
+    satellites_visible: int | None
+    hdop: float | None
+    vdop: float | None
+    lat_deg: float | None
+    lon_deg: float | None
+    alt_amsl_m: float | None
+    timestamp_mono: float
+
+
+@dataclass(frozen=True)
+class PositionState:
+    """Latest fused global and local NED position/velocity estimates."""
+
+    lat_deg: float | None = None
+    lon_deg: float | None = None
+    alt_amsl_m: float | None = None
+    relative_alt_m: float | None = None
+    global_vx_mps: float | None = None
+    global_vy_mps: float | None = None
+    global_vz_mps: float | None = None
+    heading_deg: float | None = None
+    global_time_boot_ms: int | None = None
+    global_timestamp_mono: float | None = None
+    north_m: float | None = None
+    east_m: float | None = None
+    down_m: float | None = None
+    vn_mps: float | None = None
+    ve_mps: float | None = None
+    vd_mps: float | None = None
+    local_time_boot_ms: int | None = None
+    local_timestamp_mono: float | None = None
+
+
+@dataclass(frozen=True)
+class AttitudeState:
+    """Latest vehicle attitude angles and angular rates from ATTITUDE."""
+
+    roll_rad: float
+    pitch_rad: float
+    yaw_rad: float
+    roll_deg: float
+    pitch_deg: float
+    yaw_deg: float
+    rollspeed_rad_s: float
+    pitchspeed_rad_s: float
+    yawspeed_rad_s: float
+    time_boot_ms: int
+    timestamp_mono: float
+
+
+@dataclass(frozen=True)
+class BatteryState:
+    """Latest battery and system health from SYS_STATUS."""
+
+    voltage_v: float | None
+    current_a: float | None
+    remaining_pct: int | None
+    load_pct: float
+    drop_rate_comm_pct: float
+    errors_comm: int
+    timestamp_mono: float
+
+
+@dataclass(frozen=True)
+class EkfState:
+    """Latest EKF health flags and innovation variances from EKF_STATUS_REPORT."""
+
+    flags: int
+    attitude_ok: bool
+    velocity_horiz_ok: bool
+    velocity_vert_ok: bool
+    pos_horiz_rel_ok: bool
+    pos_horiz_abs_ok: bool
+    pos_vert_abs_ok: bool
+    const_pos_mode: bool
+    pred_pos_horiz_abs_ok: bool
+    uninitialized: bool
+    velocity_variance: float
+    pos_horiz_variance: float
+    pos_vert_variance: float
+    compass_variance: float
+    terrain_alt_variance: float
+    airspeed_variance: float
+    timestamp_mono: float
+
+
+@dataclass(frozen=True)
+class AutopilotVersionState:
+    """Decoded ArduPilot firmware version from AUTOPILOT_VERSION."""
+
+    major: int
+    minor: int
+    patch: int
+    version_type: str
+    capabilities: int
+    timestamp_mono: float
+
+    @property
+    def formatted(self) -> str:
+        """Return a human-readable firmware version string."""
+        return f"{self.major}.{self.minor}.{self.patch}-{self.version_type}"
+
+
+@dataclass(frozen=True)
+class TelemetrySnapshot:
+    """Consistent, thread-safe snapshot of all latest telemetry fields."""
+
+    captured_mono: float
+    heartbeat: HeartbeatState | None
+    gps: GpsState | None
+    position: PositionState | None
+    attitude: AttitudeState | None
+    battery: BatteryState | None
+    ekf: EkfState | None
+    autopilot_version: AutopilotVersionState | None
+    last_statustext: str | None
+    message_counts: dict[str, int] = field(default_factory=dict)
+
+    @property
+    def heartbeat_age_s(self) -> float | None:
+        """Seconds elapsed since the last autopilot HEARTBEAT, or None if never seen."""
+        if self.heartbeat is None:
+            return None
+        return max(0.0, self.captured_mono - self.heartbeat.timestamp_mono)
+
+
+def _decode_statustext(raw_text: Any) -> str:
+    if isinstance(raw_text, bytes):
+        return raw_text.decode("utf-8", errors="replace").rstrip("\x00").strip()
+    return str(raw_text).rstrip("\x00").strip()
+
+
+class TelemetryStore:
+    """Thread-safe container that decodes and retains latest MAVLink telemetry."""
+
+    def __init__(
+        self,
+        clock: DroneClock | None = None,
+        target_system: int | None = None,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._clock = clock if clock is not None else get_drone_clock()
+        self._target_system = target_system
+        self._heartbeat: HeartbeatState | None = None
+        self._gps: GpsState | None = None
+        self._position: PositionState | None = None
+        self._attitude: AttitudeState | None = None
+        self._battery: BatteryState | None = None
+        self._ekf: EkfState | None = None
+        self._autopilot_version: AutopilotVersionState | None = None
+        self._statustexts: deque[str] = deque(maxlen=20)
+        self._counts: Counter[str] = Counter()
+
+    def set_target_system(self, target_system: int) -> None:
+        """Restrict HEARTBEAT updates to a specific autopilot system ID."""
+        with self._lock:
+            self._target_system = target_system
+
+    def handle_message(self, msg: Any) -> None:
+        """Decode one PyMAVLink message and update stored state."""
+        if msg is None:
+            return
+        msg_type = msg.get_type()
+        if msg_type == "BAD_DATA":
+            return
+
+        now_mono = time.monotonic()
+
+        if msg_type == "HEARTBEAT":
+            self._handle_heartbeat(msg, now_mono)
+            return
+
+        with self._lock:
+            self._counts[msg_type] += 1
+
+        if msg_type == "GPS_RAW_INT":
+            self._handle_gps_raw_int(msg, now_mono)
+        elif msg_type == "GLOBAL_POSITION_INT":
+            self._handle_global_position_int(msg, now_mono)
+        elif msg_type == "LOCAL_POSITION_NED":
+            self._handle_local_position_ned(msg, now_mono)
+        elif msg_type == "ATTITUDE":
+            self._handle_attitude(msg, now_mono)
+        elif msg_type == "SYS_STATUS":
+            self._handle_sys_status(msg, now_mono)
+        elif msg_type == "EKF_STATUS_REPORT":
+            self._handle_ekf_status_report(msg, now_mono)
+        elif msg_type == "SYSTEM_TIME":
+            self._handle_system_time(msg)
+        elif msg_type == "AUTOPILOT_VERSION":
+            self._handle_autopilot_version(msg, now_mono)
+        elif msg_type == "STATUSTEXT":
+            self._handle_statustext(msg)
+
+    def _handle_heartbeat(self, msg: Any, now_mono: float) -> None:
+        mav_type = int(getattr(msg, "type", MAV_TYPE_GCS))
+        autopilot = int(getattr(msg, "autopilot", MAV_AUTOPILOT_INVALID))
+        if mav_type == MAV_TYPE_GCS or autopilot == MAV_AUTOPILOT_INVALID:
+            return
+
+        src_sys = int(msg.get_srcSystem()) if hasattr(msg, "get_srcSystem") else None
+        with self._lock:
+            if self._target_system is not None and src_sys is not None and src_sys != self._target_system:
+                return
+            custom_mode = int(msg.custom_mode)
+            base_mode = int(msg.base_mode)
+            sys_status = int(msg.system_status)
+            state = HeartbeatState(
+                mode=COPTER_MODE_NAMES.get(custom_mode, f"UNKNOWN({custom_mode})"),
+                custom_mode=custom_mode,
+                base_mode=base_mode,
+                armed=bool(base_mode & MAV_MODE_FLAG_SAFETY_ARMED),
+                system_status=sys_status,
+                system_status_name=MAV_STATE_NAMES.get(sys_status, f"STATE_{sys_status}"),
+                mav_type=mav_type,
+                autopilot=autopilot,
+                timestamp_mono=now_mono,
+            )
+            self._heartbeat = state
+            self._counts["HEARTBEAT"] += 1
+
+    def _handle_gps_raw_int(self, msg: Any, now_mono: float) -> None:
+        fix_type = int(msg.fix_type)
+        sats_raw = int(msg.satellites_visible)
+        eph_raw = int(msg.eph)
+        epv_raw = int(msg.epv)
+        has_fix = fix_type >= 2
+        gps = GpsState(
+            fix_type=fix_type,
+            fix_type_name=GPS_FIX_TYPE_NAMES.get(fix_type, f"FIX_{fix_type}"),
+            satellites_visible=None if sats_raw == 255 else sats_raw,
+            hdop=None if eph_raw == 65535 else eph_raw / 100.0,
+            vdop=None if epv_raw == 65535 else epv_raw / 100.0,
+            lat_deg=msg.lat / 1e7 if has_fix else None,
+            lon_deg=msg.lon / 1e7 if has_fix else None,
+            alt_amsl_m=msg.alt / 1000.0 if has_fix else None,
+            timestamp_mono=now_mono,
+        )
+        with self._lock:
+            self._gps = gps
+
+    def _handle_global_position_int(self, msg: Any, now_mono: float) -> None:
+        boot_ms = int(msg.time_boot_ms)
+        self._clock.update_pixhawk_boot_ms(boot_ms)
+        hdg_raw = int(msg.hdg)
+        with self._lock:
+            prev = self._position or PositionState()
+            self._position = PositionState(
+                lat_deg=msg.lat / 1e7,
+                lon_deg=msg.lon / 1e7,
+                alt_amsl_m=msg.alt / 1000.0,
+                relative_alt_m=msg.relative_alt / 1000.0,
+                global_vx_mps=msg.vx / 100.0,
+                global_vy_mps=msg.vy / 100.0,
+                global_vz_mps=msg.vz / 100.0,
+                heading_deg=None if hdg_raw == 65535 else hdg_raw / 100.0,
+                global_time_boot_ms=boot_ms,
+                global_timestamp_mono=now_mono,
+                north_m=prev.north_m,
+                east_m=prev.east_m,
+                down_m=prev.down_m,
+                vn_mps=prev.vn_mps,
+                ve_mps=prev.ve_mps,
+                vd_mps=prev.vd_mps,
+                local_time_boot_ms=prev.local_time_boot_ms,
+                local_timestamp_mono=prev.local_timestamp_mono,
+            )
+
+    def _handle_local_position_ned(self, msg: Any, now_mono: float) -> None:
+        boot_ms = int(msg.time_boot_ms)
+        self._clock.update_pixhawk_boot_ms(boot_ms)
+        with self._lock:
+            prev = self._position or PositionState()
+            self._position = PositionState(
+                lat_deg=prev.lat_deg,
+                lon_deg=prev.lon_deg,
+                alt_amsl_m=prev.alt_amsl_m,
+                relative_alt_m=prev.relative_alt_m,
+                global_vx_mps=prev.global_vx_mps,
+                global_vy_mps=prev.global_vy_mps,
+                global_vz_mps=prev.global_vz_mps,
+                heading_deg=prev.heading_deg,
+                global_time_boot_ms=prev.global_time_boot_ms,
+                global_timestamp_mono=prev.global_timestamp_mono,
+                north_m=float(msg.x),
+                east_m=float(msg.y),
+                down_m=float(msg.z),
+                vn_mps=float(msg.vx),
+                ve_mps=float(msg.vy),
+                vd_mps=float(msg.vz),
+                local_time_boot_ms=boot_ms,
+                local_timestamp_mono=now_mono,
+            )
+
+    def _handle_attitude(self, msg: Any, now_mono: float) -> None:
+        boot_ms = int(msg.time_boot_ms)
+        self._clock.update_pixhawk_boot_ms(boot_ms)
+        roll_rad = float(msg.roll)
+        pitch_rad = float(msg.pitch)
+        yaw_rad = float(msg.yaw)
+        att = AttitudeState(
+            roll_rad=roll_rad,
+            pitch_rad=pitch_rad,
+            yaw_rad=yaw_rad,
+            roll_deg=math.degrees(roll_rad),
+            pitch_deg=math.degrees(pitch_rad),
+            yaw_deg=math.degrees(yaw_rad),
+            rollspeed_rad_s=float(msg.rollspeed),
+            pitchspeed_rad_s=float(msg.pitchspeed),
+            yawspeed_rad_s=float(msg.yawspeed),
+            time_boot_ms=boot_ms,
+            timestamp_mono=now_mono,
+        )
+        with self._lock:
+            self._attitude = att
+
+    def _handle_sys_status(self, msg: Any, now_mono: float) -> None:
+        volt_mv = int(msg.voltage_battery)
+        curr_ca = int(msg.current_battery)
+        rem_pct = int(msg.battery_remaining)
+        bat = BatteryState(
+            voltage_v=None if volt_mv == 65535 else volt_mv / 1000.0,
+            current_a=None if curr_ca < 0 else curr_ca / 100.0,
+            remaining_pct=None if rem_pct < 0 else rem_pct,
+            load_pct=float(msg.load) / 10.0,
+            drop_rate_comm_pct=float(msg.drop_rate_comm) / 100.0,
+            errors_comm=int(msg.errors_comm),
+            timestamp_mono=now_mono,
+        )
+        with self._lock:
+            self._battery = bat
+
+    def _handle_ekf_status_report(self, msg: Any, now_mono: float) -> None:
+        flags = int(msg.flags)
+        ekf = EkfState(
+            flags=flags,
+            attitude_ok=bool(flags & 1),
+            velocity_horiz_ok=bool(flags & 2),
+            velocity_vert_ok=bool(flags & 4),
+            pos_horiz_rel_ok=bool(flags & 8),
+            pos_horiz_abs_ok=bool(flags & 16),
+            pos_vert_abs_ok=bool(flags & 32),
+            const_pos_mode=bool(flags & 128),
+            pred_pos_horiz_abs_ok=bool(flags & 512),
+            uninitialized=bool(flags & 1024),
+            velocity_variance=float(msg.velocity_variance),
+            pos_horiz_variance=float(msg.pos_horiz_variance),
+            pos_vert_variance=float(msg.pos_vert_variance),
+            compass_variance=float(msg.compass_variance),
+            terrain_alt_variance=float(msg.terrain_alt_variance),
+            airspeed_variance=float(getattr(msg, "airspeed_variance", 0.0)),
+            timestamp_mono=now_mono,
+        )
+        with self._lock:
+            self._ekf = ekf
+
+    def _handle_system_time(self, msg: Any) -> None:
+        self._clock.update_pixhawk_boot_ms(int(msg.time_boot_ms))
+        self._clock.update_gps_unix_usec(int(msg.time_unix_usec))
+
+    def _handle_autopilot_version(self, msg: Any, now_mono: float) -> None:
+        ver = int(msg.flight_sw_version)
+        major = (ver >> 24) & 0xFF
+        minor = (ver >> 16) & 0xFF
+        patch = (ver >> 8) & 0xFF
+        vtype_id = ver & 0xFF
+        vtype = FIRMWARE_VERSION_TYPES.get(vtype_id, f"type_{vtype_id}")
+        info = AutopilotVersionState(
+            major=major,
+            minor=minor,
+            patch=patch,
+            version_type=vtype,
+            capabilities=int(msg.capabilities),
+            timestamp_mono=now_mono,
+        )
+        with self._lock:
+            self._autopilot_version = info
+
+    def _handle_statustext(self, msg: Any) -> None:
+        text = _decode_statustext(getattr(msg, "text", ""))
+        severity = int(getattr(msg, "severity", 6))
+        if not text:
+            return
+        with self._lock:
+            self._statustexts.append(text)
+        if severity <= 4:
+            LOGGER.warning("Pixhawk STATUSTEXT (sev=%d): %s", severity, text)
+        else:
+            LOGGER.info("Pixhawk STATUSTEXT (sev=%d): %s", severity, text)
+
+    def get_snapshot(self) -> TelemetrySnapshot:
+        """Return an immutable snapshot of all current telemetry values."""
+        now_mono = time.monotonic()
+        with self._lock:
+            return TelemetrySnapshot(
+                captured_mono=now_mono,
+                heartbeat=self._heartbeat,
+                gps=self._gps,
+                position=self._position,
+                attitude=self._attitude,
+                battery=self._battery,
+                ekf=self._ekf,
+                autopilot_version=self._autopilot_version,
+                last_statustext=self._statustexts[-1] if self._statustexts else None,
+                message_counts=dict(self._counts),
+            )
+
+    def get_mode(self) -> str | None:
+        """Return latest ArduCopter flight mode name (e.g. 'GUIDED'), or None."""
+        with self._lock:
+            return None if self._heartbeat is None else self._heartbeat.mode
+
+    def is_armed(self) -> bool | None:
+        """Return latest armed state from Pixhawk HEARTBEAT, or None if unseen."""
+        with self._lock:
+            return None if self._heartbeat is None else self._heartbeat.armed
+
+    def get_gps(self) -> GpsState | None:
+        """Return latest GPS fix, satellites, and HDOP snapshot."""
+        with self._lock:
+            return self._gps
+
+    def get_position(self) -> PositionState | None:
+        """Return latest global/local NED position snapshot."""
+        with self._lock:
+            return self._position
+
+    def get_attitude(self) -> AttitudeState | None:
+        """Return latest roll/pitch/yaw attitude snapshot."""
+        with self._lock:
+            return self._attitude
+
+    def get_battery(self) -> BatteryState | None:
+        """Return latest battery voltage, current, and remaining % snapshot."""
+        with self._lock:
+            return self._battery
+
+    def get_ekf(self) -> EkfState | None:
+        """Return latest EKF status report snapshot."""
+        with self._lock:
+            return self._ekf
+
+    def heartbeat_age_s(self) -> float | None:
+        """Return seconds since last autopilot heartbeat, or None if unseen."""
+        with self._lock:
+            if self._heartbeat is None:
+                return None
+            return max(0.0, time.monotonic() - self._heartbeat.timestamp_mono)
+
+    def recent_statustexts(self) -> list[str]:
+        """Return a copy of recent Pixhawk STATUSTEXT messages."""
+        with self._lock:
+            return list(self._statustexts)
+
+
+class TelemetryService:
+    """Runs background MAVLink receive and 1 Hz GCS heartbeat threads."""
+
+    def __init__(
+        self,
+        connection: PixhawkConnection,
+        config: MavlinkConfig,
+        store: TelemetryStore | None = None,
+    ) -> None:
+        self._connection = connection
+        self._config = config
+        self.store = store if store is not None else TelemetryStore()
+        self._stop_event = threading.Event()
+        self._rx_thread: threading.Thread | None = None
+        self._hb_thread: threading.Thread | None = None
+
+    @property
+    def is_running(self) -> bool:
+        """Return True while background telemetry threads are active."""
+        return (
+            self._rx_thread is not None
+            and self._rx_thread.is_alive()
+            and not self._stop_event.is_set()
+        )
+
+    def start(self) -> None:
+        """Start background receiver and GCS heartbeat threads."""
+        if self._rx_thread is not None and self._rx_thread.is_alive():
+            LOGGER.debug("TelemetryService already running.")
+            return
+
+        endpoint = self._connection.endpoint
+        if endpoint is not None:
+            self.store.set_target_system(endpoint.system_id)
+
+        self._stop_event.clear()
+        self._rx_thread = threading.Thread(
+            target=self._receive_loop,
+            name="mavlink-rx",
+            daemon=True,
+        )
+        self._hb_thread = threading.Thread(
+            target=self._gcs_heartbeat_loop,
+            name="mavlink-gcs-hb",
+            daemon=True,
+        )
+        self._rx_thread.start()
+        self._hb_thread.start()
+        LOGGER.info("TelemetryService started (GCS heartbeat=%.1f Hz).", self._config.gcs_heartbeat_hz)
+
+    def stop(self, join_timeout_s: float = 2.0) -> None:
+        """Signal background threads to stop and wait cleanly for exit."""
+        self._stop_event.set()
+        for thread in (self._hb_thread, self._rx_thread):
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=join_timeout_s)
+        self._hb_thread = None
+        self._rx_thread = None
+        LOGGER.info("TelemetryService stopped.")
+
+    def _receive_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                msg = self._connection.receive_message(timeout_s=self._config.read_timeout_s)
+                if msg is not None:
+                    self.store.handle_message(msg)
+            except Exception:
+                LOGGER.exception("Unexpected error in MAVLink receive loop.")
+                self._stop_event.wait(0.2)
+
+    def _gcs_heartbeat_loop(self) -> None:
+        period_s = 1.0 / self._config.gcs_heartbeat_hz
+        while not self._stop_event.is_set():
+            started = time.monotonic()
+            try:
+                self._connection.send_gcs_heartbeat()
+            except Exception:
+                LOGGER.exception("Failed sending 1 Hz GCS HEARTBEAT.")
+            elapsed = time.monotonic() - started
+            wait_s = max(0.05, period_s - elapsed)
+            self._stop_event.wait(wait_s)

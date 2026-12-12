@@ -1,0 +1,106 @@
+{
+  "_comment": "All system parameters live here. Items marked TODO must be confirmed before later flight stages.",
+  "project": {
+    "name": "autonomous_search_drone",
+    "offline_only": true,
+    "boundary_config": "config/boundary.json",
+    "qr_rule_config": "config/qr_rule.json",
+    "camera_calib_config": "config/camera_calib.json"
+  },
+  "logging": {
+    "log_dir": "logs",
+    "level": "INFO",
+    "console_level": "INFO",
+    "max_bytes": 5242880,
+    "backup_count": 5
+  },
+  "mavlink": {
+    "_comment": "Pixhawk 2.4.8 TELEM2 connected to Pi /dev/serial0. Confirmed SERIAL2_BAUD=57 (57600) on Pixhawk; update here if you raise SERIAL2_BAUD to 115200 or 921600.",
+    "port": "/dev/serial0",
+    "baud": 57600,
+    "source_system": 255,
+    "source_component": 190,
+    "expected_target_system": null,
+    "connect_timeout_s": 15.0,
+    "heartbeat_timeout_s": 5.0,
+    "gcs_heartbeat_hz": 1.0,
+    "read_timeout_s": 0.2,
+    "request_interval_retries": 2,
+    "command_ack_timeout_s": 0.5,
+    "telemetry_rates_hz": {
+      "HEARTBEAT": 1.0,
+      "GLOBAL_POSITION_INT": 5.0,
+      "LOCAL_POSITION_NED": 10.0,
+      "ATTITUDE": 10.0,
+      "GPS_RAW_INT": 2.0,
+      "SYS_STATUS": 2.0,
+      "EKF_STATUS_REPORT": 2.0,
+      "SYSTEM_TIME": 1.0
+    }
+  },
+  "safety": {
+    "_todo": "TODO: Confirm competition speed, altitude, and battery reserve limits before Stage 6-9.",
+    "require_guided_mode": true,
+    "guided_mode_name": "GUIDED",
+    "max_horizontal_speed_mps": null,
+    "max_vertical_speed_mps": null,
+    "min_altitude_m": null,
+    "max_altitude_m": null,
+    "min_battery_voltage_v": null,
+    "min_battery_remaining_pct": null,
+    "min_gps_fix_type": 3,
+    "min_satellites": 6,
+    "max_hdop": 2.0
+  },
+  "camera": {
+    "_comment": "Sony IMX477 with 6 mm CS lens (~55 x 45 deg FOV), downward facing, no autofocus. Picamera2 RGB888 outputs BGR bytes for OpenCV.",
+    "_todo": "TODO: Tune manual exposure values outdoors in Stage 3.",
+    "low_res_width": 640,
+    "low_res_height": 480,
+    "still_width": 4056,
+    "still_height": 3040,
+    "sensor_output_size": [2028, 1520],
+    "pixel_format": "RGB888",
+    "fps": 15,
+    "hfov_deg": 55.0,
+    "vfov_deg": 45.0,
+    "manual_exposure": false,
+    "exposure_time_us": null,
+    "analogue_gain": null,
+    "buffer_count": 4,
+    "still_buffer_count": 1,
+    "frame_queue_size": 2,
+    "flip_horizontal": false,
+    "flip_vertical": false,
+    "jpeg_quality": 95
+  },
+  "vision": {
+    "_todo": "TODO: Measure exact printed QR side length (25-29 cm on A3) and tune box detection in Stage 4-5.",
+    "qr_size_m": 0.27,
+    "qr_default_modules": 29,
+    "qr_min_pixels_per_module": 3.0,
+    "qr_clahe_clip_limit": 2.0,
+    "qr_clahe_tile_grid_size": [8, 8],
+    "qr_upscale_factor": 2.0,
+    "qr_max_upscale_dim": 1920,
+    "qr_burst_frames": 5,
+    "qr_burst_min_votes": 2,
+    "confirmation_frames": 3,
+    "confirmation_window": 5
+  },
+  "navigation": {
+    "_todo": "TODO: Confirm inward safety margin, search altitude, and cruise speed for Stage 6.",
+    "boundary_margin_m": null,
+    "search_altitude_m": null,
+    "search_speed_mps": null,
+    "strip_overlap_ratio": 0.2
+  },
+  "mission": {
+    "_todo": "TODO: Confirm GPIO pin and button hold behavior in Stage 8.",
+    "control_loop_hz": 10.0,
+    "start_button_gpio": 17,
+    "start_button_hold_s": 1.0,
+    "results_dir": "results",
+    "save_debug_images": true
+  }
+}

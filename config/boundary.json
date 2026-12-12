@@ -1,0 +1,14 @@
+{
+  "_todo": "TODO: Unknown until competition briefing. Set shape to 'polygon' or 'circle' and fill in WGS84 GPS coordinates.",
+  "shape": null,
+  "polygon": {
+    "_comment": "List of [latitude_deg, longitude_deg] vertices in clockwise or counter-clockwise order (minimum 3 points).",
+    "vertices": []
+  },
+  "circle": {
+    "_comment": "Center GPS coordinate (degrees) and radius in metres.",
+    "center_lat": null,
+    "center_lon": null,
+    "radius_m": null
+  }
+}

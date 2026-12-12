@@ -1,0 +1,7 @@
+{
+  "_todo": "TODO: Run tools/calibrate_camera.py with a printed checkerboard to populate camera_matrix and dist_coeffs.",
+  "image_width": 640,
+  "image_height": 480,
+  "camera_matrix": null,
+  "dist_coeffs": null
+}

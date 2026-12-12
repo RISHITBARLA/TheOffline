@@ -1,0 +1,13 @@
+# Core pip dependencies installed inside the Raspberry Pi venv:
+#   python3 -m venv --system-site-packages .venv
+#
+# System apt packages (installed BEFORE creating venv):
+#   sudo apt update && sudo apt install -y python3-picamera2 python3-opencv libzbar0 python3-gpiozero
+#
+# Offline note: Install once on the Pi while setting up, before switching to offline mode.
+
+pymavlink>=2.4.41
+pyserial>=3.5
+numpy>=1.24.0
+pyzbar>=0.1.9
+shapely>=2.0.0

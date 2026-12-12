@@ -1,0 +1,446 @@
+"""Offline QR code scanner with multi-variant preprocessing, burst voting, and PPM sizing.
+
+Decoding pipeline per frame:
+1. Generate grayscale image variants in fast-to-heavy order:
+   ``gray`` -> ``clahe`` -> ``upscale`` -> ``otsu``
+2. On each variant, try ``pyzbar`` (libzbar0) first, then OpenCV ``QRCodeDetector``
+   as a fallback.
+3. Stop early once a valid QR payload is decoded.
+4. Aggregate detections across a burst of frames with majority/threshold voting.
+
+References:
+- OpenCV QRCodeDetector & CLAHE / Otsu thresholding:
+  https://docs.opencv.org/4.x/de/dc3/classcv_1_1QRCodeDetector.html
+- ZBar / pyzbar Python bindings:
+  https://pypi.org/project/pyzbar/
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import time
+from collections import Counter, deque
+from dataclasses import dataclass, field
+from typing import Any, Callable, Sequence
+
+try:
+    import cv2
+except ImportError:  # pragma: no cover - installed via apt python3-opencv on Pi
+    cv2 = None
+
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover - installed in Pi venv
+    np = None
+
+try:
+    from pyzbar import pyzbar
+    from pyzbar.pyzbar import ZBarSymbol
+except ImportError:  # pragma: no cover - installed in Pi venv + apt libzbar0
+    pyzbar = None
+    ZBarSymbol = None
+
+from core.config_loader import CameraConfig, VisionConfig
+
+LOGGER = logging.getLogger(__name__)
+
+
+class QRScannerError(Exception):
+    """Raised when QR scanning prerequisites or inputs are invalid."""
+
+
+@dataclass(frozen=True)
+class QRDecodeResult:
+    """Single decoded QR code detection from one frame."""
+
+    payload: str
+    decoder: str
+    variant: str
+    bbox: tuple[int, int, int, int] | None
+    polygon: list[tuple[int, int]] = field(default_factory=list)
+    decode_time_ms: float = 0.0
+
+
+@dataclass(frozen=True)
+class QRBurstVoteResult:
+    """Consensus outcome from voting across a burst of frames."""
+
+    confirmed_payload: str | None
+    votes: int
+    total_frames: int
+    decoded_frames: int
+    vote_counts: dict[str, int]
+    consensus_reached: bool
+    winning_result: QRDecodeResult | None
+
+
+@dataclass(frozen=True)
+class QrResolutionEstimate:
+    """Predicted ground footprint and pixels-per-module for a given altitude."""
+
+    altitude_m: float
+    qr_size_m: float
+    qr_modules: int
+    image_width_px: int
+    image_height_px: int
+    hfov_deg: float
+    ground_width_m: float
+    gsd_m_per_px: float
+    qr_width_px: float
+    pixels_per_module: float
+    meets_min_ppm: bool
+
+
+def estimate_qr_pixels_per_module(
+    altitude_m: float,
+    qr_size_m: float,
+    qr_modules: int,
+    image_width_px: int,
+    image_height_px: int,
+    hfov_deg: float = 55.0,
+    min_pixels_per_module: float = 3.0,
+) -> QrResolutionEstimate:
+    """Calculate expected QR pixels-per-module from altitude, lens HFOV, and QR size.
+
+    Uses pinhole geometry: ``ground_width = 2 * altitude * tan(hfov / 2)``.
+    """
+    if altitude_m <= 0:
+        raise ValueError("altitude_m must be > 0.")
+    if qr_size_m <= 0:
+        raise ValueError("qr_size_m must be > 0.")
+    if qr_modules <= 0:
+        raise ValueError("qr_modules must be > 0.")
+    if image_width_px <= 0 or image_height_px <= 0:
+        raise ValueError("image dimensions must be > 0.")
+    if not (0.0 < hfov_deg < 180.0):
+        raise ValueError("hfov_deg must be between 0 and 180 degrees.")
+
+    half_fov_rad = math.radians(hfov_deg / 2.0)
+    ground_width_m = 2.0 * altitude_m * math.tan(half_fov_rad)
+    gsd_m_per_px = ground_width_m / float(image_width_px)
+    qr_width_px = qr_size_m / gsd_m_per_px
+    pixels_per_module = qr_width_px / float(qr_modules)
+
+    return QrResolutionEstimate(
+        altitude_m=altitude_m,
+        qr_size_m=qr_size_m,
+        qr_modules=qr_modules,
+        image_width_px=image_width_px,
+        image_height_px=image_height_px,
+        hfov_deg=hfov_deg,
+        ground_width_m=ground_width_m,
+        gsd_m_per_px=gsd_m_per_px,
+        qr_width_px=qr_width_px,
+        pixels_per_module=pixels_per_module,
+        meets_min_ppm=pixels_per_module >= min_pixels_per_module,
+    )
+
+
+def format_qr_resolution_report(
+    altitude_m: float,
+    camera_cfg: CameraConfig,
+    vision_cfg: VisionConfig,
+    qr_size_m: float | None = None,
+    qr_modules: int | None = None,
+) -> str:
+    """Format a readable table comparing 640x480 stream vs 4056x3040 still at ``altitude_m``."""
+    size_m = qr_size_m if qr_size_m is not None else vision_cfg.qr_size_m
+    modules = qr_modules if qr_modules is not None else vision_cfg.qr_default_modules
+    min_ppm = vision_cfg.qr_min_pixels_per_module
+
+    lores = estimate_qr_pixels_per_module(
+        altitude_m=altitude_m,
+        qr_size_m=size_m,
+        qr_modules=modules,
+        image_width_px=camera_cfg.low_res_width,
+        image_height_px=camera_cfg.low_res_height,
+        hfov_deg=camera_cfg.hfov_deg,
+        min_pixels_per_module=min_ppm,
+    )
+    still = estimate_qr_pixels_per_module(
+        altitude_m=altitude_m,
+        qr_size_m=size_m,
+        qr_modules=modules,
+        image_width_px=camera_cfg.still_width,
+        image_height_px=camera_cfg.still_height,
+        hfov_deg=camera_cfg.hfov_deg,
+        min_pixels_per_module=min_ppm,
+    )
+
+    lines = [
+        f"QR Resolution Estimate @ altitude={altitude_m:.2f}m, "
+        f"QR={size_m * 100:.1f}cm ({modules}x{modules} modules), HFOV={camera_cfg.hfov_deg:.1f}deg:",
+        f"  Ground width : {lores.ground_width_m:.2f} m",
+    ]
+    for label, est in (("Detection 640x480 ", lores), ("Full Still 4056x3040", still)):
+        status = f"OK (>= {min_ppm:.1f} px/mod)" if est.meets_min_ppm else f"TOO SMALL (< {min_ppm:.1f} px/mod)"
+        lines.append(
+            f"  {label}: GSD={est.gsd_m_per_px * 1000:.2f} mm/px | "
+            f"QR={est.qr_width_px:.1f} px | {est.pixels_per_module:.2f} px/module -> {status}"
+        )
+    return "\n".join(lines)
+
+
+def _to_grayscale(image: Any) -> Any:
+    if cv2 is None:
+        raise QRScannerError(
+            "OpenCV (cv2) is not available. Install python3-opencv via apt on the Pi."
+        )
+    shape = getattr(image, "shape", None)
+    if shape is None or len(shape) < 2:
+        raise QRScannerError("Input frame must be a 2D or 3D image array.")
+    if len(shape) == 2:
+        return image
+    channels = int(shape[2])
+    if channels == 1:
+        return image[:, :, 0]
+    if channels == 4:
+        return cv2.cvtColor(image, cv2.COLOR_BGRA2GRAY)
+    return cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+
+
+def build_image_variants(
+    image: Any,
+    config: VisionConfig,
+) -> list[tuple[str, Any, float]]:
+    """Build ordered ``(variant_name, gray_image, scale_factor)`` candidates for QR decoding."""
+    gray = _to_grayscale(image)
+    variants: list[tuple[str, Any, float]] = [("gray", gray, 1.0)]
+
+    clahe = cv2.createCLAHE(
+        clipLimit=float(config.qr_clahe_clip_limit),
+        tileGridSize=tuple(config.qr_clahe_tile_grid_size),
+    )
+    variants.append(("clahe", clahe.apply(gray), 1.0))
+
+    h, w = int(gray.shape[0]), int(gray.shape[1])
+    scale = float(config.qr_upscale_factor)
+    if scale > 1.0 and max(h, w) <= int(config.qr_max_upscale_dim):
+        upscaled = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+        variants.append(("upscale", upscaled, scale))
+
+    _, otsu = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    variants.append(("otsu", otsu, 1.0))
+    return variants
+
+
+def _scale_bbox(
+    bbox: tuple[int, int, int, int] | None,
+    scale: float,
+) -> tuple[int, int, int, int] | None:
+    if bbox is None or scale == 1.0:
+        return bbox
+    x, y, w, h = bbox
+    return (
+        int(round(x / scale)),
+        int(round(y / scale)),
+        int(round(w / scale)),
+        int(round(h / scale)),
+    )
+
+
+def _scale_polygon(polygon: list[tuple[int, int]], scale: float) -> list[tuple[int, int]]:
+    if scale == 1.0:
+        return polygon
+    return [(int(round(px / scale)), int(round(py / scale))) for px, py in polygon]
+
+
+def _polygon_to_bbox(points: list[tuple[int, int]]) -> tuple[int, int, int, int] | None:
+    if not points:
+        return None
+    xs = [p[0] for p in points]
+    ys = [p[1] for p in points]
+    min_x, max_x = min(xs), max(xs)
+    min_y, max_y = min(ys), max(ys)
+    return (min_x, min_y, max_x - min_x, max_y - min_y)
+
+
+class QRScanner:
+    """Multi-variant QR code decoder using pyzbar first and OpenCV QRCodeDetector fallback."""
+
+    def __init__(
+        self,
+        config: VisionConfig,
+        variant_builder: Callable[[Any, VisionConfig], list[tuple[str, Any, float]]] | None = None,
+        pyzbar_decoder: Callable[[Any], list[tuple[str, tuple[int, int, int, int] | None, list[tuple[int, int]]]]] | None = None,
+        opencv_decoder: Callable[[Any], list[tuple[str, tuple[int, int, int, int] | None, list[tuple[int, int]]]]] | None = None,
+    ) -> None:
+        self._config = config
+        self._variant_builder = variant_builder or build_image_variants
+        self._pyzbar_decoder = pyzbar_decoder or self._default_pyzbar_decode
+        self._opencv_decoder = opencv_decoder or self._default_opencv_decode
+        self._cv_detector: Any = None
+
+    def _default_pyzbar_decode(
+        self,
+        img: Any,
+    ) -> list[tuple[str, tuple[int, int, int, int] | None, list[tuple[int, int]]]]:
+        if pyzbar is None:
+            return []
+        kwargs: dict[str, Any] = {}
+        if ZBarSymbol is not None:
+            kwargs["symbols"] = [ZBarSymbol.QRCODE]
+        decoded_items = pyzbar.decode(img, **kwargs)
+        results: list[tuple[str, tuple[int, int, int, int] | None, list[tuple[int, int]]]] = []
+        for item in decoded_items:
+            raw_bytes = getattr(item, "data", b"")
+            text = raw_bytes.decode("utf-8", errors="replace").strip() if isinstance(raw_bytes, bytes) else str(raw_bytes).strip()
+            if not text:
+                continue
+            rect = getattr(item, "rect", None)
+            bbox = (int(rect.left), int(rect.top), int(rect.width), int(rect.height)) if rect is not None else None
+            poly = [(int(pt.x), int(pt.y)) for pt in (getattr(item, "polygon", None) or [])]
+            results.append((text, bbox, poly))
+        return results
+
+    def _get_cv_detector(self) -> Any:
+        if self._cv_detector is None:
+            if cv2 is None:
+                return None
+            self._cv_detector = cv2.QRCodeDetector()
+        return self._cv_detector
+
+    def _default_opencv_decode(
+        self,
+        img: Any,
+    ) -> list[tuple[str, tuple[int, int, int, int] | None, list[tuple[int, int]]]]:
+        detector = self._get_cv_detector()
+        if detector is None:
+            return []
+
+        results: list[tuple[str, tuple[int, int, int, int] | None, list[tuple[int, int]]]] = []
+        if hasattr(detector, "detectAndDecodeMulti"):
+            ok, decoded_info, points, _ = detector.detectAndDecodeMulti(img)
+            if ok and decoded_info is not None:
+                for idx, text in enumerate(decoded_info):
+                    cleaned = str(text).strip()
+                    if not cleaned:
+                        continue
+                    poly: list[tuple[int, int]] = []
+                    if points is not None and idx < len(points):
+                        poly = [(int(round(pt[0])), int(round(pt[1]))) for pt in points[idx]]
+                    results.append((cleaned, _polygon_to_bbox(poly), poly))
+                if results:
+                    return results
+
+        text, pts, _ = detector.detectAndDecode(img)
+        cleaned = str(text).strip() if text else ""
+        if cleaned:
+            poly = []
+            if pts is not None and len(pts) > 0:
+                pts_2d = pts[0] if getattr(pts, "ndim", 2) == 3 else pts
+                poly = [(int(round(pt[0])), int(round(pt[1]))) for pt in pts_2d]
+            results.append((cleaned, _polygon_to_bbox(poly), poly))
+        return results
+
+    def scan_frame(self, image: Any) -> QRDecodeResult | None:
+        """Attempt QR decode across variants using pyzbar first, then OpenCV fallback."""
+        started = time.monotonic()
+        variants = self._variant_builder(image, self._config)
+
+        for variant_name, variant_img, scale in variants:
+            for decoder_name, decoder_fn in (
+                ("pyzbar", self._pyzbar_decoder),
+                ("opencv", self._opencv_decoder),
+            ):
+                try:
+                    candidates = decoder_fn(variant_img)
+                except Exception as exc:
+                    LOGGER.debug("Decoder %s failed on variant %s: %s", decoder_name, variant_name, exc)
+                    continue
+
+                if candidates:
+                    payload, bbox, poly = candidates[0]
+                    elapsed_ms = (time.monotonic() - started) * 1000.0
+                    return QRDecodeResult(
+                        payload=payload,
+                        decoder=decoder_name,
+                        variant=variant_name,
+                        bbox=_scale_bbox(bbox, scale),
+                        polygon=_scale_polygon(poly, scale),
+                        decode_time_ms=elapsed_ms,
+                    )
+
+        return None
+
+
+class QRBurstVoter:
+    """Sliding-window majority voter across multiple QR frame decodes."""
+
+    def __init__(self, window_size: int = 5, min_votes: int = 2) -> None:
+        if window_size <= 0:
+            raise ValueError("window_size must be > 0.")
+        if min_votes <= 0:
+            raise ValueError("min_votes must be > 0.")
+        self._window_size = window_size
+        self._min_votes = min_votes
+        self._history: deque[str | None] = deque(maxlen=window_size)
+        self._latest_results: dict[str, QRDecodeResult] = {}
+
+    def reset(self) -> None:
+        """Clear accumulated burst votes."""
+        self._history.clear()
+        self._latest_results.clear()
+
+    def add(self, result: QRDecodeResult | None) -> QRBurstVoteResult:
+        """Record one frame outcome and compute current vote consensus."""
+        if result is not None:
+            self._history.append(result.payload)
+            self._latest_results[result.payload] = result
+        else:
+            self._history.append(None)
+
+        counts: Counter[str] = Counter(p for p in self._history if p is not None)
+        decoded_frames = sum(counts.values())
+        total_frames = len(self._history)
+
+        confirmed_payload: str | None = None
+        top_votes = 0
+        consensus = False
+
+        if counts:
+            ranked = counts.most_common(2)
+            top_payload, top_votes = ranked[0]
+            runner_up_votes = ranked[1][1] if len(ranked) > 1 else 0
+            if top_votes >= self._min_votes and top_votes > runner_up_votes:
+                confirmed_payload = top_payload
+                consensus = True
+
+        winning_res = self._latest_results.get(confirmed_payload) if confirmed_payload is not None else None
+        return QRBurstVoteResult(
+            confirmed_payload=confirmed_payload,
+            votes=top_votes,
+            total_frames=total_frames,
+            decoded_frames=decoded_frames,
+            vote_counts=dict(counts),
+            consensus_reached=consensus,
+            winning_result=winning_res,
+        )
+
+
+def decode_burst(
+    frames: Sequence[Any],
+    scanner: QRScanner,
+    min_votes: int | None = None,
+) -> QRBurstVoteResult:
+    """Decode a sequence of frames and return consensus vote result."""
+    if not frames:
+        return QRBurstVoteResult(
+            confirmed_payload=None,
+            votes=0,
+            total_frames=0,
+            decoded_frames=0,
+            vote_counts={},
+            consensus_reached=False,
+            winning_result=None,
+        )
+
+    needed_votes = min_votes if min_votes is not None else max(1, (len(frames) // 2) + 1)
+    voter = QRBurstVoter(window_size=len(frames), min_votes=needed_votes)
+    outcome: QRBurstVoteResult | None = None
+    for frame in frames:
+        res = scanner.scan_frame(frame)
+        outcome = voter.add(res)
+    assert outcome is not None
+    return outcome

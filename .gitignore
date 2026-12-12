@@ -1,0 +1,19 @@
+# Python bytecode and virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Runtime logs and mission outputs (keep folder structure via .gitkeep)
+logs/*
+!logs/.gitkeep
+results/*
+!results/.gitkeep
+
+# Temporary / OS files
+.DS_Store
+Thumbs.db
+*.tmp
+*.bak

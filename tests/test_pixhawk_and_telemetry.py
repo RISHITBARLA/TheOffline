@@ -1,0 +1,404 @@
+"""Unit tests for Stage 2 Pixhawk connection and telemetry decoding (mocked MAVLink)."""
+
+from __future__ import annotations
+
+import math
+import threading
+import time
+import unittest
+from collections import deque
+
+from core.config_loader import load_settings
+from core.logging_setup import DroneClock
+from flight.pixhawk_connection import (
+    MAV_AUTOPILOT_INVALID,
+    MAV_CMD_SET_MESSAGE_INTERVAL,
+    MAV_STATE_ACTIVE,
+    MAV_TYPE_GCS,
+    PixhawkConnection,
+    PixhawkConnectionError,
+)
+from flight.telemetry import TelemetryService, TelemetryStore
+
+
+class FakeMavMsg:
+    """Minimal MAVLink message stand-in matching PyMAVLink's message API."""
+
+    def __init__(self, msg_type: str, src_sys: int = 1, src_comp: int = 1, **fields: object) -> None:
+        self._msg_type = msg_type
+        self._src_sys = src_sys
+        self._src_comp = src_comp
+        for key, value in fields.items():
+            setattr(self, key, value)
+
+    def get_type(self) -> str:
+        return self._msg_type
+
+    def get_srcSystem(self) -> int:
+        return self._src_sys
+
+    def get_srcComponent(self) -> int:
+        return self._src_comp
+
+
+class FakeMavSender:
+    """Records outgoing MAVLink calls made through master.mav.*."""
+
+    def __init__(self, master: FakeMavMaster) -> None:
+        self._master = master
+        self.heartbeats: list[tuple[int, int, int, int, int]] = []
+        self.commands: list[tuple[int, int, int, float, float]] = []
+
+    def heartbeat_send(
+        self,
+        mav_type: int,
+        autopilot: int,
+        base_mode: int,
+        custom_mode: int,
+        system_status: int,
+    ) -> None:
+        self.heartbeats.append((mav_type, autopilot, base_mode, custom_mode, system_status))
+
+    def command_long_send(
+        self,
+        target_system: int,
+        target_component: int,
+        command: int,
+        confirmation: int,
+        p1: float,
+        p2: float,
+        p3: float,
+        p4: float,
+        p5: float,
+        p6: float,
+        p7: float,
+    ) -> None:
+        self.commands.append((target_system, target_component, command, p1, p2))
+        if command == MAV_CMD_SET_MESSAGE_INTERVAL:
+            self._master.enqueue(
+                FakeMavMsg(
+                    "COMMAND_ACK",
+                    command=MAV_CMD_SET_MESSAGE_INTERVAL,
+                    result=0,
+                )
+            )
+
+
+class FakeMavMaster:
+    """Thread-safe in-memory MAVLink connection mock."""
+
+    def __init__(self) -> None:
+        self._queue: deque[FakeMavMsg] = deque()
+        self._lock = threading.Lock()
+        self.mav = FakeMavSender(self)
+        self.target_system = 0
+        self.target_component = 0
+        self.closed = False
+
+    def enqueue(self, msg: FakeMavMsg) -> None:
+        with self._lock:
+            self._queue.append(msg)
+
+    def recv_match(self, blocking: bool = False, timeout: float = 0.0) -> FakeMavMsg | None:
+        deadline = time.monotonic() + (timeout if blocking else 0.0)
+        while True:
+            with self._lock:
+                if self._queue:
+                    return self._queue.popleft()
+            if not blocking or time.monotonic() >= deadline:
+                return None
+            time.sleep(0.005)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class PixhawkAndTelemetryTest(unittest.TestCase):
+    """Verify Stage 2 handshake, GCS heartbeat, interval requests, and decoding."""
+
+    def setUp(self) -> None:
+        settings = load_settings("config/settings.json")
+        # Use a UDP-style test port string so connect() does not look for /dev/serial0 on dev laptop.
+        self.mav_cfg = type(settings.mavlink)(
+            port="udp:127.0.0.1:14550",
+            baud=settings.mavlink.baud,
+            source_system=settings.mavlink.source_system,
+            source_component=settings.mavlink.source_component,
+            expected_target_system=settings.mavlink.expected_target_system,
+            connect_timeout_s=0.5,
+            heartbeat_timeout_s=1.0,
+            gcs_heartbeat_hz=10.0,
+            read_timeout_s=0.02,
+            request_interval_retries=1,
+            command_ack_timeout_s=0.2,
+            telemetry_rates_hz=settings.mavlink.telemetry_rates_hz,
+        )
+
+    def test_wait_for_heartbeat_ignores_gcs_and_locks_autopilot(self) -> None:
+        master = FakeMavMaster()
+        master.enqueue(
+            FakeMavMsg(
+                "HEARTBEAT",
+                src_sys=255,
+                src_comp=190,
+                type=MAV_TYPE_GCS,
+                autopilot=MAV_AUTOPILOT_INVALID,
+                base_mode=0,
+                custom_mode=0,
+                system_status=4,
+            )
+        )
+        master.enqueue(
+            FakeMavMsg(
+                "HEARTBEAT",
+                src_sys=1,
+                src_comp=1,
+                type=2,  # MAV_TYPE_QUADROTOR
+                autopilot=3,  # MAV_AUTOPILOT_ARDUPILOTMEGA
+                base_mode=0,
+                custom_mode=4,  # GUIDED
+                system_status=3,
+                mavlink_version=3,
+            )
+        )
+
+        conn = PixhawkConnection(self.mav_cfg, connection_factory=lambda *_: master)
+        conn.connect()
+        endpoint = conn.wait_for_heartbeat(timeout_s=0.5)
+        self.assertEqual(endpoint.system_id, 1)
+        self.assertEqual(endpoint.component_id, 1)
+        self.assertEqual(endpoint.mavlink_version, 3)
+
+        conn.send_gcs_heartbeat()
+        self.assertEqual(
+            master.mav.heartbeats,
+            [(MAV_TYPE_GCS, MAV_AUTOPILOT_INVALID, 0, 0, MAV_STATE_ACTIVE)],
+        )
+
+        acks = conn.request_configured_telemetry_intervals()
+        for required in (
+            "HEARTBEAT",
+            "GLOBAL_POSITION_INT",
+            "LOCAL_POSITION_NED",
+            "ATTITUDE",
+            "GPS_RAW_INT",
+            "SYS_STATUS",
+            "EKF_STATUS_REPORT",
+        ):
+            self.assertEqual(acks.get(required), 0)
+
+        # Verify GLOBAL_POSITION_INT (id=33) interval at 5 Hz -> 200000 us
+        gpi_cmds = [c for c in master.mav.commands if c[2] == MAV_CMD_SET_MESSAGE_INTERVAL and c[3] == 33.0]
+        self.assertEqual(len(gpi_cmds), 1)
+        self.assertEqual(gpi_cmds[0][4], 200000.0)
+
+        conn.close()
+        self.assertTrue(master.closed)
+
+    def test_wait_for_heartbeat_timeout_raises(self) -> None:
+        master = FakeMavMaster()
+        conn = PixhawkConnection(self.mav_cfg, connection_factory=lambda *_: master)
+        conn.connect()
+        with self.assertRaises(PixhawkConnectionError):
+            conn.wait_for_heartbeat(timeout_s=0.1)
+        conn.close()
+
+    def test_telemetry_store_decodes_all_streams_and_unknown_sentinels(self) -> None:
+        clock = DroneClock()
+        store = TelemetryStore(clock=clock, target_system=1)
+
+        # Should ignore GCS heartbeats
+        store.handle_message(
+            FakeMavMsg(
+                "HEARTBEAT",
+                src_sys=255,
+                type=MAV_TYPE_GCS,
+                autopilot=MAV_AUTOPILOT_INVALID,
+                base_mode=0x80,
+                custom_mode=4,
+                system_status=4,
+            )
+        )
+        self.assertIsNone(store.get_mode())
+
+        # Valid autopilot heartbeat (GUIDED, armed=True)
+        store.handle_message(
+            FakeMavMsg(
+                "HEARTBEAT",
+                src_sys=1,
+                type=2,
+                autopilot=3,
+                base_mode=0x81,
+                custom_mode=4,
+                system_status=4,
+            )
+        )
+        self.assertEqual(store.get_mode(), "GUIDED")
+        self.assertTrue(store.is_armed())
+
+        # GPS with unknown HDOP sentinel 65535
+        store.handle_message(
+            FakeMavMsg(
+                "GPS_RAW_INT",
+                fix_type=3,
+                lat=129715987,
+                lon=775945627,
+                alt=920000,
+                eph=65535,
+                epv=180,
+                satellites_visible=11,
+            )
+        )
+        gps = store.get_gps()
+        self.assertIsNotNone(gps)
+        assert gps is not None
+        self.assertEqual(gps.fix_type, 3)
+        self.assertEqual(gps.fix_type_name, "3D_FIX")
+        self.assertEqual(gps.satellites_visible, 11)
+        self.assertIsNone(gps.hdop)
+        self.assertAlmostEqual(gps.vdop or 0.0, 1.8)
+
+        store.handle_message(
+            FakeMavMsg(
+                "GLOBAL_POSITION_INT",
+                time_boot_ms=12345,
+                lat=129716000,
+                lon=775946000,
+                alt=920500,
+                relative_alt=15200,
+                vx=150,
+                vy=-50,
+                vz=10,
+                hdg=18050,
+            )
+        )
+        store.handle_message(
+            FakeMavMsg(
+                "LOCAL_POSITION_NED",
+                time_boot_ms=12350,
+                x=10.5,
+                y=-4.2,
+                z=-15.2,
+                vx=1.5,
+                vy=-0.5,
+                vz=0.1,
+            )
+        )
+        pos = store.get_position()
+        self.assertIsNotNone(pos)
+        assert pos is not None
+        self.assertAlmostEqual(pos.relative_alt_m or 0.0, 15.2)
+        self.assertAlmostEqual(pos.heading_deg or 0.0, 180.5)
+        self.assertAlmostEqual(pos.north_m or 0.0, 10.5)
+        self.assertAlmostEqual(pos.down_m or 0.0, -15.2)
+
+        store.handle_message(
+            FakeMavMsg(
+                "ATTITUDE",
+                time_boot_ms=12360,
+                roll=math.radians(5.0),
+                pitch=math.radians(-3.0),
+                yaw=math.radians(90.0),
+                rollspeed=0.01,
+                pitchspeed=-0.02,
+                yawspeed=0.03,
+            )
+        )
+        att = store.get_attitude()
+        self.assertIsNotNone(att)
+        assert att is not None
+        self.assertAlmostEqual(att.roll_deg, 5.0, places=4)
+        self.assertAlmostEqual(att.yaw_deg, 90.0, places=4)
+
+        store.handle_message(
+            FakeMavMsg(
+                "SYS_STATUS",
+                voltage_battery=15840,
+                current_battery=-1,
+                battery_remaining=82,
+                load=250,
+                drop_rate_comm=10,
+                errors_comm=0,
+            )
+        )
+        bat = store.get_battery()
+        self.assertIsNotNone(bat)
+        assert bat is not None
+        self.assertAlmostEqual(bat.voltage_v or 0.0, 15.84)
+        self.assertIsNone(bat.current_a)
+        self.assertEqual(bat.remaining_pct, 82)
+
+        store.handle_message(
+            FakeMavMsg(
+                "EKF_STATUS_REPORT",
+                flags=1 | 2 | 4 | 8 | 16 | 32,
+                velocity_variance=0.02,
+                pos_horiz_variance=0.03,
+                pos_vert_variance=0.01,
+                compass_variance=0.04,
+                terrain_alt_variance=0.0,
+            )
+        )
+        ekf = store.get_ekf()
+        self.assertIsNotNone(ekf)
+        assert ekf is not None
+        self.assertTrue(ekf.attitude_ok)
+        self.assertTrue(ekf.pos_horiz_abs_ok)
+        self.assertFalse(ekf.uninitialized)
+
+        store.handle_message(
+            FakeMavMsg(
+                "AUTOPILOT_VERSION",
+                flight_sw_version=(4 << 24) | (5 << 16) | (7 << 8) | 255,
+                capabilities=0,
+            )
+        )
+        snap = store.get_snapshot()
+        self.assertIsNotNone(snap.autopilot_version)
+        assert snap.autopilot_version is not None
+        self.assertEqual(snap.autopilot_version.formatted, "4.5.7-official")
+
+    def test_telemetry_service_runs_background_loops_and_stops_cleanly(self) -> None:
+        master = FakeMavMaster()
+        master.enqueue(
+            FakeMavMsg(
+                "HEARTBEAT",
+                src_sys=1,
+                src_comp=1,
+                type=2,
+                autopilot=3,
+                base_mode=0,
+                custom_mode=4,
+                system_status=4,
+            )
+        )
+        conn = PixhawkConnection(self.mav_cfg, connection_factory=lambda *_: master)
+        conn.connect()
+        conn.wait_for_heartbeat(timeout_s=0.5)
+
+        store = TelemetryStore(target_system=1)
+        service = TelemetryService(conn, self.mav_cfg, store=store)
+        service.start()
+
+        master.enqueue(
+            FakeMavMsg(
+                "HEARTBEAT",
+                src_sys=1,
+                src_comp=1,
+                type=2,
+                autopilot=3,
+                base_mode=0,
+                custom_mode=5,  # LOITER
+                system_status=4,
+            )
+        )
+        time.sleep(0.25)
+        service.stop()
+        conn.close()
+
+        self.assertEqual(store.get_mode(), "LOITER")
+        self.assertGreaterEqual(len(master.mav.heartbeats), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

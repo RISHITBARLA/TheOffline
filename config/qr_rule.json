@@ -1,0 +1,8 @@
+{
+  "_todo": "TODO: Unknown until competition briefing. Provide the regex pattern and capture group for the required 2-digit number.",
+  "_warning": "NEVER assume 'last two digits'. Until regex is configured, the QR extractor will raise NotImplementedError.",
+  "regex": null,
+  "capture_group": 1,
+  "case_sensitive": true,
+  "example_payload": null
+}
