@@ -94,6 +94,19 @@ def _optional_int(section: dict[str, Any], key: str, context: str) -> int | None
     return value
 
 
+def _optional_hsv_triplet(section: dict[str, Any], key: str, context: str) -> tuple[int, int, int] | None:
+    value = section.get(key)
+    if value is None:
+        return None
+    if (
+        not isinstance(value, list)
+        or len(value) != 3
+        or any(isinstance(v, bool) or not isinstance(v, int) or v < 0 or v > 255 for v in value)
+    ):
+        raise ConfigError(f"'{context}.{key}' must be [H, S, V] integers (0-255) or null.")
+    return (value[0], value[1], value[2])
+
+
 @dataclass(frozen=True)
 class ProjectConfig:
     """Top-level project metadata and secondary config paths."""
@@ -149,6 +162,24 @@ class SafetyConfig:
     min_gps_fix_type: int
     min_satellites: int
     max_hdop: float
+    gps_loss_grace_s: float
+    battery_low_grace_s: float
+    telemetry_stale_timeout_s: float
+
+
+@dataclass(frozen=True)
+class ControlConfig:
+    """Guided-mode velocity control loop, clamping, and rate-limiting parameters."""
+
+    command_hz: float
+    max_yaw_rate_deg_s: float
+    max_horizontal_accel_mps2: float
+    max_vertical_accel_mps2: float
+    boundary_lookahead_s: float
+    pos_kp: float
+    alt_kp: float
+    yaw_kp: float
+    require_armed_for_motion: bool
 
 
 @dataclass(frozen=True)
@@ -186,31 +217,71 @@ class VisionConfig:
     qr_clahe_tile_grid_size: tuple[int, int]
     qr_upscale_factor: float
     qr_max_upscale_dim: int
+    qr_opencv_max_dim: int
+    qr_roi_padding_px: int
     qr_burst_frames: int
     qr_burst_min_votes: int
     confirmation_frames: int
     confirmation_window: int
+    box_detector_backend: str
+    box_model_path: Path
+    box_require_a3_cue: bool
+    box_white_max_s: int
+    box_white_min_v: int
+    box_morph_kernel_px: int
+    box_min_a3_area_px: int
+    box_min_box_area_px: int
+    box_max_area_ratio: float
+    box_a3_min_aspect: float
+    box_a3_max_aspect: float
+    box_min_rectangularity: float
+    box_min_inner_std: float
+    box_canny_low: int
+    box_canny_high: int
+    box_hsv_lower: tuple[int, int, int] | None
+    box_hsv_upper: tuple[int, int, int] | None
+    box_track_max_jump_px: float
+    camera_yaw_offset_deg: float
 
 
 @dataclass(frozen=True)
 class NavigationConfig:
-    """Search planning and boundary safety margin parameters."""
+    """Search planning, coverage tracking, and boundary safety margin parameters."""
 
     boundary_margin_m: float | None
     search_altitude_m: float | None
     search_speed_mps: float | None
     strip_overlap_ratio: float
+    coverage_cell_size_m: float
+    footprint_usable_ratio: float
+    strip_angle_deg: float | None
+    yaw_aligned_strips: bool
+    waypoint_acceptance_radius_m: float
+    completion_coverage_ratio: float
+    max_revisit_passes: int
+    revisit_min_unvisited_cells: int
+    max_search_time_s: float | None
 
 
 @dataclass(frozen=True)
 class MissionConfig:
-    """Mission loop timing, GPIO button, and local result storage settings."""
+    """Mission loop timing, GPIO button, alignment, and local result storage settings."""
 
     control_loop_hz: float
     start_button_gpio: int
     start_button_hold_s: float
+    start_button_pull_up: bool
+    start_button_bounce_s: float
     results_dir: Path
     save_debug_images: bool
+    box_settle_s: float
+    box_lost_timeout_s: float
+    align_tolerance_m: float
+    align_kp: float
+    align_max_speed_mps: float
+    qr_scan_altitude_m: float | None
+    qr_max_scan_attempts: int
+    return_home_before_land: bool
 
 
 @dataclass(frozen=True)
@@ -223,6 +294,7 @@ class AppSettings:
     logging: LoggingConfig
     mavlink: MavlinkConfig
     safety: SafetyConfig
+    control: ControlConfig
     camera: CameraConfig
     vision: VisionConfig
     navigation: NavigationConfig
@@ -253,6 +325,7 @@ def load_settings(
     log_raw = _require_section(raw, "logging", resolved_path)
     mav_raw = _require_section(raw, "mavlink", resolved_path)
     safe_raw = _require_section(raw, "safety", resolved_path)
+    ctrl_raw = _require_section(raw, "control", resolved_path)
     cam_raw = _require_section(raw, "camera", resolved_path)
     vis_raw = _require_section(raw, "vision", resolved_path)
     nav_raw = _require_section(raw, "navigation", resolved_path)
@@ -309,6 +382,11 @@ def load_settings(
     if not isinstance(save_debug, bool):
         raise ConfigError("'mission.save_debug_images' must be a boolean.")
 
+    btn_pull_up = mis_raw.get("start_button_pull_up", True)
+    return_home = mis_raw.get("return_home_before_land", True)
+    if not isinstance(btn_pull_up, bool) or not isinstance(return_home, bool):
+        raise ConfigError("'mission.start_button_pull_up' and 'return_home_before_land' must be booleans.")
+
     project_cfg = ProjectConfig(
         name=_require_non_empty_str(proj_raw, "name", "project"),
         offline_only=offline_only,
@@ -358,6 +436,29 @@ def load_settings(
         min_gps_fix_type=_require_positive_int(safe_raw, "min_gps_fix_type", "safety"),
         min_satellites=_require_positive_int(safe_raw, "min_satellites", "safety"),
         max_hdop=_require_positive_number(safe_raw, "max_hdop", "safety"),
+        gps_loss_grace_s=_require_positive_number(safe_raw, "gps_loss_grace_s", "safety"),
+        battery_low_grace_s=_require_positive_number(safe_raw, "battery_low_grace_s", "safety"),
+        telemetry_stale_timeout_s=_require_positive_number(safe_raw, "telemetry_stale_timeout_s", "safety"),
+    )
+
+    require_armed_ctrl = ctrl_raw.get("require_armed_for_motion", True)
+    if not isinstance(require_armed_ctrl, bool):
+        raise ConfigError("'control.require_armed_for_motion' must be a boolean.")
+
+    cmd_hz = _require_positive_number(ctrl_raw, "command_hz", "control")
+    if not (5.0 <= cmd_hz <= 10.0):
+        raise ConfigError("'control.command_hz' must be between 5.0 and 10.0 Hz per safety rules.")
+
+    control_cfg = ControlConfig(
+        command_hz=cmd_hz,
+        max_yaw_rate_deg_s=_require_positive_number(ctrl_raw, "max_yaw_rate_deg_s", "control"),
+        max_horizontal_accel_mps2=_require_positive_number(ctrl_raw, "max_horizontal_accel_mps2", "control"),
+        max_vertical_accel_mps2=_require_positive_number(ctrl_raw, "max_vertical_accel_mps2", "control"),
+        boundary_lookahead_s=_require_positive_number(ctrl_raw, "boundary_lookahead_s", "control"),
+        pos_kp=_require_positive_number(ctrl_raw, "pos_kp", "control"),
+        alt_kp=_require_positive_number(ctrl_raw, "alt_kp", "control"),
+        yaw_kp=_require_positive_number(ctrl_raw, "yaw_kp", "control"),
+        require_armed_for_motion=require_armed_ctrl,
     )
 
     camera_cfg = CameraConfig(
@@ -389,6 +490,14 @@ def load_settings(
     ):
         raise ConfigError("'vision.qr_clahe_tile_grid_size' must be [cols, rows] of positive integers.")
 
+    box_require_a3 = vis_raw.get("box_require_a3_cue", True)
+    if not isinstance(box_require_a3, bool):
+        raise ConfigError("'vision.box_require_a3_cue' must be a boolean.")
+
+    cam_yaw_off = vis_raw.get("camera_yaw_offset_deg", 0.0)
+    if isinstance(cam_yaw_off, bool) or not isinstance(cam_yaw_off, (int, float)):
+        raise ConfigError("'vision.camera_yaw_offset_deg' must be a number.")
+
     vision_cfg = VisionConfig(
         qr_size_m=_require_positive_number(vis_raw, "qr_size_m", "vision"),
         qr_default_modules=_require_positive_int(vis_raw, "qr_default_modules", "vision"),
@@ -397,27 +506,83 @@ def load_settings(
         qr_clahe_tile_grid_size=(raw_tile_grid[0], raw_tile_grid[1]),
         qr_upscale_factor=_require_positive_number(vis_raw, "qr_upscale_factor", "vision"),
         qr_max_upscale_dim=_require_positive_int(vis_raw, "qr_max_upscale_dim", "vision"),
+        qr_opencv_max_dim=_require_positive_int(vis_raw, "qr_opencv_max_dim", "vision"),
+        qr_roi_padding_px=_require_positive_int(vis_raw, "qr_roi_padding_px", "vision"),
         qr_burst_frames=_require_positive_int(vis_raw, "qr_burst_frames", "vision"),
         qr_burst_min_votes=_require_positive_int(vis_raw, "qr_burst_min_votes", "vision"),
         confirmation_frames=_require_positive_int(vis_raw, "confirmation_frames", "vision"),
         confirmation_window=_require_positive_int(vis_raw, "confirmation_window", "vision"),
+        box_detector_backend=_require_non_empty_str(vis_raw, "box_detector_backend", "vision").lower(),
+        box_model_path=resolve_project_path(_require_non_empty_str(vis_raw, "box_model_path", "vision"), root),
+        box_require_a3_cue=box_require_a3,
+        box_white_max_s=_require_positive_int(vis_raw, "box_white_max_s", "vision"),
+        box_white_min_v=_require_positive_int(vis_raw, "box_white_min_v", "vision"),
+        box_morph_kernel_px=_require_positive_int(vis_raw, "box_morph_kernel_px", "vision"),
+        box_min_a3_area_px=_require_positive_int(vis_raw, "box_min_a3_area_px", "vision"),
+        box_min_box_area_px=_require_positive_int(vis_raw, "box_min_box_area_px", "vision"),
+        box_max_area_ratio=_require_positive_number(vis_raw, "box_max_area_ratio", "vision"),
+        box_a3_min_aspect=_require_positive_number(vis_raw, "box_a3_min_aspect", "vision"),
+        box_a3_max_aspect=_require_positive_number(vis_raw, "box_a3_max_aspect", "vision"),
+        box_min_rectangularity=_require_positive_number(vis_raw, "box_min_rectangularity", "vision"),
+        box_min_inner_std=_require_positive_number(vis_raw, "box_min_inner_std", "vision"),
+        box_canny_low=_require_positive_int(vis_raw, "box_canny_low", "vision"),
+        box_canny_high=_require_positive_int(vis_raw, "box_canny_high", "vision"),
+        box_hsv_lower=_optional_hsv_triplet(vis_raw, "box_hsv_lower", "vision"),
+        box_hsv_upper=_optional_hsv_triplet(vis_raw, "box_hsv_upper", "vision"),
+        box_track_max_jump_px=_require_positive_number(vis_raw, "box_track_max_jump_px", "vision"),
+        camera_yaw_offset_deg=float(cam_yaw_off),
     )
+
+    yaw_aligned = nav_raw.get("yaw_aligned_strips", False)
+    if not isinstance(yaw_aligned, bool):
+        raise ConfigError("'navigation.yaw_aligned_strips' must be a boolean.")
+
+    overlap_ratio = nav_raw.get("strip_overlap_ratio")
+    if isinstance(overlap_ratio, bool) or not isinstance(overlap_ratio, (int, float)) or not (0.0 <= overlap_ratio < 0.95):
+        raise ConfigError("'navigation.strip_overlap_ratio' must be in [0.0, 0.95).")
+
+    usable_ratio = _require_positive_number(nav_raw, "footprint_usable_ratio", "navigation")
+    if usable_ratio > 1.0:
+        raise ConfigError("'navigation.footprint_usable_ratio' must be <= 1.0.")
+
+    comp_ratio = _require_positive_number(nav_raw, "completion_coverage_ratio", "navigation")
+    if comp_ratio > 1.0:
+        raise ConfigError("'navigation.completion_coverage_ratio' must be <= 1.0.")
 
     navigation_cfg = NavigationConfig(
         boundary_margin_m=_optional_float(nav_raw, "boundary_margin_m", "navigation"),
         search_altitude_m=_optional_float(nav_raw, "search_altitude_m", "navigation"),
         search_speed_mps=_optional_float(nav_raw, "search_speed_mps", "navigation"),
-        strip_overlap_ratio=_require_positive_number(nav_raw, "strip_overlap_ratio", "navigation"),
+        strip_overlap_ratio=float(overlap_ratio),
+        coverage_cell_size_m=_require_positive_number(nav_raw, "coverage_cell_size_m", "navigation"),
+        footprint_usable_ratio=usable_ratio,
+        strip_angle_deg=_optional_float(nav_raw, "strip_angle_deg", "navigation"),
+        yaw_aligned_strips=yaw_aligned,
+        waypoint_acceptance_radius_m=_require_positive_number(nav_raw, "waypoint_acceptance_radius_m", "navigation"),
+        completion_coverage_ratio=comp_ratio,
+        max_revisit_passes=_require_positive_int(nav_raw, "max_revisit_passes", "navigation"),
+        revisit_min_unvisited_cells=_require_positive_int(nav_raw, "revisit_min_unvisited_cells", "navigation"),
+        max_search_time_s=_optional_float(nav_raw, "max_search_time_s", "navigation"),
     )
 
     mission_cfg = MissionConfig(
         control_loop_hz=_require_positive_number(mis_raw, "control_loop_hz", "mission"),
         start_button_gpio=_require_positive_int(mis_raw, "start_button_gpio", "mission"),
         start_button_hold_s=_require_positive_number(mis_raw, "start_button_hold_s", "mission"),
+        start_button_pull_up=btn_pull_up,
+        start_button_bounce_s=_require_positive_number(mis_raw, "start_button_bounce_s", "mission"),
         results_dir=resolve_project_path(
             _require_non_empty_str(mis_raw, "results_dir", "mission"), root
         ),
         save_debug_images=save_debug,
+        box_settle_s=_require_positive_number(mis_raw, "box_settle_s", "mission"),
+        box_lost_timeout_s=_require_positive_number(mis_raw, "box_lost_timeout_s", "mission"),
+        align_tolerance_m=_require_positive_number(mis_raw, "align_tolerance_m", "mission"),
+        align_kp=_require_positive_number(mis_raw, "align_kp", "mission"),
+        align_max_speed_mps=_require_positive_number(mis_raw, "align_max_speed_mps", "mission"),
+        qr_scan_altitude_m=_optional_float(mis_raw, "qr_scan_altitude_m", "mission"),
+        qr_max_scan_attempts=_require_positive_int(mis_raw, "qr_max_scan_attempts", "mission"),
+        return_home_before_land=return_home,
     )
 
     return AppSettings(
@@ -427,6 +592,7 @@ def load_settings(
         logging=logging_cfg,
         mavlink=mavlink_cfg,
         safety=safety_cfg,
+        control=control_cfg,
         camera=camera_cfg,
         vision=vision_cfg,
         navigation=navigation_cfg,

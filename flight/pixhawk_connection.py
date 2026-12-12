@@ -38,8 +38,16 @@ LOGGER = logging.getLogger(__name__)
 MAV_TYPE_GCS = 6
 MAV_AUTOPILOT_INVALID = 8
 MAV_STATE_ACTIVE = 4
+MAV_FRAME_BODY_OFFSET_NED = 9
+MAV_CMD_NAV_LAND = 21
 MAV_CMD_SET_MESSAGE_INTERVAL = 511
 MAV_CMD_REQUEST_MESSAGE = 512
+
+# Position target type masks (ArduPilot Copter Guided Mode docs):
+#   Ignore pos (1+2+4=7) + ignore accel (64+128+256=448) + ignore yaw (1024) = 1479
+#   Add ignore yaw_rate (2048) -> 3527
+TYPEMASK_VELOCITY_ONLY = 3527
+TYPEMASK_VELOCITY_AND_YAW_RATE = 1479
 
 MAV_RESULT_NAMES: dict[int, str] = {
     0: "ACCEPTED",
@@ -306,11 +314,7 @@ class PixhawkConnection:
         Returns the MAV_RESULT integer from COMMAND_ACK if received within timeout, else None.
         """
         master = self._require_master()
-        endpoint = self._endpoint
-        target_sys = endpoint.system_id if endpoint is not None else int(getattr(master, "target_system", 1) or 1)
-        target_comp = (
-            endpoint.component_id if endpoint is not None else int(getattr(master, "target_component", 1) or 1)
-        )
+        target_sys, target_comp = self._target_ids()
 
         msg_id = resolve_message_id(msg_name)
         interval_us = -1.0 if rate_hz <= 0.0 else float(int(round(1_000_000.0 / rate_hz)))
@@ -377,11 +381,7 @@ class PixhawkConnection:
     def request_autopilot_version(self) -> None:
         """Send a read-only MAV_CMD_REQUEST_MESSAGE for AUTOPILOT_VERSION (msg 148)."""
         master = self._require_master()
-        endpoint = self._endpoint
-        target_sys = endpoint.system_id if endpoint is not None else int(getattr(master, "target_system", 1) or 1)
-        target_comp = (
-            endpoint.component_id if endpoint is not None else int(getattr(master, "target_component", 1) or 1)
-        )
+        target_sys, target_comp = self._target_ids()
         msg_id = MESSAGE_NAME_TO_ID["AUTOPILOT_VERSION"]
         with self._tx_lock:
             master.mav.command_long_send(
@@ -390,6 +390,67 @@ class PixhawkConnection:
                 MAV_CMD_REQUEST_MESSAGE,
                 0,
                 float(msg_id),
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            )
+
+    def _target_ids(self) -> tuple[int, int]:
+        master = self._require_master()
+        endpoint = self._endpoint
+        target_sys = endpoint.system_id if endpoint is not None else int(getattr(master, "target_system", 1) or 1)
+        target_comp = (
+            endpoint.component_id if endpoint is not None else int(getattr(master, "target_component", 1) or 1)
+        )
+        return target_sys, target_comp
+
+    def send_velocity_body_offset_ned(
+        self,
+        vx_fwd_mps: float,
+        vy_right_mps: float,
+        vz_down_mps: float,
+        yaw_rate_rad_s: float = 0.0,
+        use_yaw_rate: bool = False,
+    ) -> None:
+        """Send Guided-mode velocity-only SET_POSITION_TARGET_LOCAL_NED in BODY_OFFSET_NED."""
+        master = self._require_master()
+        target_sys, target_comp = self._target_ids()
+        type_mask = TYPEMASK_VELOCITY_AND_YAW_RATE if use_yaw_rate else TYPEMASK_VELOCITY_ONLY
+        yaw_rate = float(yaw_rate_rad_s) if use_yaw_rate else 0.0
+        with self._tx_lock:
+            master.mav.set_position_target_local_ned_send(
+                0,
+                target_sys,
+                target_comp,
+                MAV_FRAME_BODY_OFFSET_NED,
+                type_mask,
+                0.0,
+                0.0,
+                0.0,
+                float(vx_fwd_mps),
+                float(vy_right_mps),
+                float(vz_down_mps),
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                yaw_rate,
+            )
+
+    def send_land_command(self) -> None:
+        """Send MAV_CMD_NAV_LAND (21) to safely land the aircraft at its current position."""
+        master = self._require_master()
+        target_sys, target_comp = self._target_ids()
+        with self._tx_lock:
+            master.mav.command_long_send(
+                target_sys,
+                target_comp,
+                MAV_CMD_NAV_LAND,
+                0,
+                0.0,
                 0.0,
                 0.0,
                 0.0,

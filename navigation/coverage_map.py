@@ -1,0 +1,154 @@
+"""Grid-based ground coverage map for tracking observed search area and missed pockets.
+
+Divides the safe search region into square cells (configured via
+``navigation.coverage_cell_size_m``), projects the downward IMX477 camera
+ground footprint onto the grid at each telemetry update, and exposes unvisited
+cell centers for Stage 6 revisit planning and completion checks.
+"""
+
+from __future__ import annotations
+
+import math
+import time
+from dataclasses import dataclass
+
+from core.config_loader import CameraConfig, NavigationConfig
+from navigation.boundary_manager import BoundaryManager
+from navigation.geo import LocalPointNE
+
+
+@dataclass(frozen=True)
+class CoverageStats:
+    """Summary of search progress over the safe boundary grid."""
+
+    total_safe_cells: int
+    visited_cells: int
+    unvisited_cells: int
+    coverage_ratio: float
+
+
+class CoverageMap:
+    """Tracks which safe cells inside the boundary have been observed by the camera."""
+
+    def __init__(
+        self,
+        boundary: BoundaryManager,
+        camera_cfg: CameraConfig,
+        nav_cfg: NavigationConfig,
+    ) -> None:
+        self._boundary = boundary
+        self._camera_cfg = camera_cfg
+        self._cell_size_m = float(nav_cfg.coverage_cell_size_m)
+        self._usable_ratio = float(nav_cfg.footprint_usable_ratio)
+
+        min_n, min_e, max_n, max_e = boundary.outer_bounding_box_ne()
+        self._min_n = min_n
+        self._min_e = min_e
+        self._rows = max(1, int(math.ceil((max_n - min_n) / self._cell_size_m)))
+        self._cols = max(1, int(math.ceil((max_e - min_e) / self._cell_size_m)))
+
+        self._safe_cells: dict[tuple[int, int], LocalPointNE] = {}
+        self._visit_counts: dict[tuple[int, int], int] = {}
+        self._last_visit_mono: dict[tuple[int, int], float] = {}
+
+        for r in range(self._rows):
+            cn = self._min_n + (r + 0.5) * self._cell_size_m
+            for c in range(self._cols):
+                ce = self._min_e + (c + 0.5) * self._cell_size_m
+                if boundary.is_inside_safe(cn, ce):
+                    key = (r, c)
+                    self._safe_cells[key] = LocalPointNE(cn, ce)
+                    self._visit_counts[key] = 0
+
+    @property
+    def cell_size_m(self) -> float:
+        """Grid cell side length in metres."""
+        return self._cell_size_m
+
+    @property
+    def total_safe_cells(self) -> int:
+        """Total number of safe cells requiring search coverage."""
+        return len(self._safe_cells)
+
+    def footprint_dimensions_m(self, altitude_m: float) -> tuple[float, float]:
+        """Return usable camera ground footprint ``(forward_len_m, right_width_m)``."""
+        if altitude_m <= 0:
+            raise ValueError("altitude_m must be > 0.")
+        w_right = 2.0 * altitude_m * math.tan(math.radians(self._camera_cfg.hfov_deg / 2.0)) * self._usable_ratio
+        h_fwd = 2.0 * altitude_m * math.tan(math.radians(self._camera_cfg.vfov_deg / 2.0)) * self._usable_ratio
+        return (h_fwd, w_right)
+
+    def mark_observed(
+        self,
+        north_m: float,
+        east_m: float,
+        altitude_m: float,
+        yaw_rad: float = 0.0,
+        timestamp_mono: float | None = None,
+    ) -> int:
+        """Mark all safe cells inside the camera's ground footprint as visited.
+
+        Returns the number of newly visited cells on this update.
+        """
+        if altitude_m <= 0 or not self._safe_cells:
+            return 0
+
+        fwd_len, right_width = self.footprint_dimensions_m(altitude_m)
+        half_fwd = 0.5 * fwd_len
+        half_right = 0.5 * right_width
+        radius = math.hypot(half_fwd, half_right)
+
+        r_min = max(0, int(math.floor((north_m - radius - self._min_n) / self._cell_size_m)))
+        r_max = min(self._rows - 1, int(math.floor((north_m + radius - self._min_n) / self._cell_size_m)))
+        c_min = max(0, int(math.floor((east_m - radius - self._min_e) / self._cell_size_m)))
+        c_max = min(self._cols - 1, int(math.floor((east_m + radius - self._min_e) / self._cell_size_m)))
+
+        cos_y = math.cos(yaw_rad)
+        sin_y = math.sin(yaw_rad)
+        now_mono = time.monotonic() if timestamp_mono is None else timestamp_mono
+        newly_visited = 0
+
+        for r in range(r_min, r_max + 1):
+            for c in range(c_min, c_max + 1):
+                key = (r, c)
+                center = self._safe_cells.get(key)
+                if center is None:
+                    continue
+                dn = center.north_m - north_m
+                de = center.east_m - east_m
+                # Project NE offset into body Forward/Right frame
+                body_fwd = dn * cos_y + de * sin_y
+                body_right = -dn * sin_y + de * cos_y
+                if abs(body_fwd) <= half_fwd and abs(body_right) <= half_right:
+                    if self._visit_counts[key] == 0:
+                        newly_visited += 1
+                    self._visit_counts[key] += 1
+                    self._last_visit_mono[key] = now_mono
+
+        return newly_visited
+
+    def get_stats(self) -> CoverageStats:
+        """Return current visited/unvisited counts and coverage ratio [0.0, 1.0]."""
+        total = len(self._safe_cells)
+        if total == 0:
+            return CoverageStats(total_safe_cells=0, visited_cells=0, unvisited_cells=0, coverage_ratio=1.0)
+        visited = sum(1 for count in self._visit_counts.values() if count > 0)
+        unvisited = total - visited
+        return CoverageStats(
+            total_safe_cells=total,
+            visited_cells=visited,
+            unvisited_cells=unvisited,
+            coverage_ratio=float(visited) / float(total),
+        )
+
+    def unvisited_centers(self) -> list[LocalPointNE]:
+        """Return local NE center coordinates of all unvisited safe cells."""
+        return [
+            self._safe_cells[key]
+            for key, count in self._visit_counts.items()
+            if count == 0
+        ]
+
+    def is_complete(self, min_coverage_ratio: float) -> bool:
+        """Return True if observed coverage meets or exceeds ``min_coverage_ratio``."""
+        return self.get_stats().coverage_ratio >= min_coverage_ratio

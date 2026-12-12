@@ -3,14 +3,26 @@ __pycache__/
 *.py[cod]
 *$py.class
 .venv/
+.venv*/
 venv/
+venv*/
 env/
 
-# Runtime logs and mission outputs (keep folder structure via .gitkeep)
+# Runtime logs, mission outputs, and captured images/videos (keep folder structure via .gitkeep)
 logs/*
 !logs/.gitkeep
 results/*
 !results/.gitkeep
+*.jpg
+*.jpeg
+*.png
+*.bmp
+*.tif
+*.tiff
+*.webp
+*.avi
+*.mp4
+*.h264
 
 # Temporary / OS files
 .DS_Store

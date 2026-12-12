@@ -220,6 +220,37 @@ class QrScannerAndPpmTest(unittest.TestCase):
         large_variants = build_image_variants(large_gray, self.vis_cfg)
         self.assertEqual([name for name, _, _ in large_variants], ["gray", "clahe", "otsu"])
 
+    def test_scan_roi_crops_and_maps_coordinates_to_full_frame(self) -> None:
+        class FakeImage:
+            shape = (1000, 1200, 3)
+
+            def __getitem__(self, slices: tuple[slice, slice]) -> "FakeImage":
+                self.last_slice = slices
+                return self
+
+        fake_img = FakeImage()
+
+        def fake_variants(img: object, _cfg: object) -> list[tuple[str, object, float]]:
+            return [("gray", img, 1.0)]
+
+        def fake_pyzbar(_img: object) -> list[tuple[str, tuple[int, int, int, int] | None, list[tuple[int, int]]]]:
+            return [("ROI-55", (10, 15, 40, 40), [(10, 15), (50, 55)])]
+
+        scanner = QRScanner(
+            self.vis_cfg,
+            variant_builder=fake_variants,
+            pyzbar_decoder=fake_pyzbar,
+            opencv_decoder=lambda _: [],
+        )
+        res = scanner.scan_roi(fake_img, bbox=(200, 300, 100, 100), padding_px=20)
+        self.assertIsNotNone(res)
+        assert res is not None
+        self.assertEqual(res.payload, "ROI-55")
+        # Crop origin is (x0=180, y0=280)
+        self.assertEqual(fake_img.last_slice, (slice(280, 420), slice(180, 320)))
+        self.assertEqual(res.bbox, (190, 295, 40, 40))
+        self.assertEqual(res.polygon, [(190, 295), (230, 335)])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,492 @@
+"""Guided-mode velocity movement controller with strict safety guards.
+
+Safety guarantees:
+- NEVER arms, takes off, or changes flight mode back to GUIDED.
+- Only sends ``SET_POSITION_TARGET_LOCAL_NED`` (velocity-only, ``BODY_OFFSET_NED``)
+  while Pixhawk HEARTBEAT reports ``GUIDED`` (and fresh heartbeat).
+- If mode leaves ``GUIDED`` during an active session, immediately stops and latches
+  an EMERGENCY stop state without ever switching back.
+- Clamps horizontal speed vector magnitude, vertical speed, altitude floor/ceiling,
+  and yaw rate; enforces slew-rate & send-rate limits; checks ``BoundaryManager``
+  before every horizontal movement command (sending zero velocity if unsafe).
+
+References:
+- ArduPilot Copter Guided Mode Velocity Commands:
+  https://ardupilot.org/dev/docs/copter-commands-in-guided-mode.html
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import time
+from dataclasses import dataclass
+
+from core.config_loader import ConfigError, ControlConfig, MavlinkConfig, SafetyConfig
+from flight.pixhawk_connection import PixhawkConnection
+from flight.telemetry import TelemetrySnapshot, TelemetryStore
+from navigation.boundary_manager import BoundaryManager
+
+LOGGER = logging.getLogger(__name__)
+
+
+def _wrap_angle_pi(angle_rad: float) -> float:
+    """Wrap an angle in radians into [-pi, pi]."""
+    return (angle_rad + math.pi) % (2.0 * math.pi) - math.pi
+
+
+def _extract_altitude_m(snap: TelemetrySnapshot) -> float | None:
+    pos = snap.position
+    if pos is None:
+        return None
+    if pos.relative_alt_m is not None:
+        return pos.relative_alt_m
+    if pos.down_m is not None:
+        return -pos.down_m
+    return None
+
+
+def _extract_yaw_rad(snap: TelemetrySnapshot) -> float | None:
+    if snap.attitude is not None:
+        return snap.attitude.yaw_rad
+    if snap.position is not None and snap.position.heading_deg is not None:
+        return math.radians(snap.position.heading_deg)
+    return None
+
+
+def validate_movement_safety_limits(safety_cfg: SafetyConfig) -> tuple[float, float, float, float]:
+    """Ensure required TODO safety limits are set before enabling flight motion."""
+    missing: list[str] = []
+    if safety_cfg.max_horizontal_speed_mps is None or safety_cfg.max_horizontal_speed_mps <= 0:
+        missing.append("safety.max_horizontal_speed_mps (> 0)")
+    if safety_cfg.max_vertical_speed_mps is None or safety_cfg.max_vertical_speed_mps <= 0:
+        missing.append("safety.max_vertical_speed_mps (> 0)")
+    if safety_cfg.min_altitude_m is None or safety_cfg.min_altitude_m < 0:
+        missing.append("safety.min_altitude_m (>= 0)")
+    if safety_cfg.max_altitude_m is None or safety_cfg.max_altitude_m <= 0:
+        missing.append("safety.max_altitude_m (> 0)")
+    if missing:
+        raise ConfigError(
+            "MovementController cannot start while safety TODO limits are unset: "
+            + ", ".join(missing)
+        )
+
+    assert safety_cfg.max_horizontal_speed_mps is not None
+    assert safety_cfg.max_vertical_speed_mps is not None
+    assert safety_cfg.min_altitude_m is not None
+    assert safety_cfg.max_altitude_m is not None
+
+    if safety_cfg.min_altitude_m >= safety_cfg.max_altitude_m:
+        raise ConfigError(
+            f"safety.min_altitude_m ({safety_cfg.min_altitude_m}) must be < "
+            f"safety.max_altitude_m ({safety_cfg.max_altitude_m})."
+        )
+
+    return (
+        float(safety_cfg.max_horizontal_speed_mps),
+        float(safety_cfg.max_vertical_speed_mps),
+        float(safety_cfg.min_altitude_m),
+        float(safety_cfg.max_altitude_m),
+    )
+
+
+@dataclass(frozen=True)
+class CommandOutcome:
+    """Result of evaluating and optionally transmitting a velocity command."""
+
+    sent: bool
+    vx_fwd_mps: float
+    vy_right_mps: float
+    vz_down_mps: float
+    yaw_rate_rad_s: float
+    use_yaw_rate: bool
+    boundary_blocked: bool
+    speed_clamped: bool
+    altitude_clamped: bool
+    rate_limited: bool
+    emergency_latched: bool
+    reason: str
+
+
+class MovementController:
+    """Sends clamped, boundary-checked Guided velocity commands at 5-10 Hz."""
+
+    def __init__(
+        self,
+        connection: PixhawkConnection,
+        telemetry: TelemetryStore,
+        safety_cfg: SafetyConfig,
+        control_cfg: ControlConfig,
+        mavlink_cfg: MavlinkConfig,
+        boundary: BoundaryManager | None,
+        allow_unbounded: bool = False,
+    ) -> None:
+        if boundary is None and not allow_unbounded:
+            raise ConfigError("MovementController requires a BoundaryManager unless allow_unbounded=True.")
+
+        max_h, max_v, min_alt, max_alt = validate_movement_safety_limits(safety_cfg)
+        self._conn = connection
+        self._telemetry = telemetry
+        self._safety = safety_cfg
+        self._control = control_cfg
+        self._mav_cfg = mavlink_cfg
+        self._boundary = boundary
+
+        self._max_horiz_speed = max_h
+        self._max_vert_speed = max_v
+        self._min_alt_m = min_alt
+        self._max_alt_m = max_alt
+        self._max_yaw_rate_rad_s = math.radians(control_cfg.max_yaw_rate_deg_s)
+
+        self._min_send_interval_s = (1.0 / control_cfg.command_hz) * 0.85
+        self._last_send_mono: float | None = None
+        self._last_vx = 0.0
+        self._last_vy = 0.0
+        self._last_vz = 0.0
+
+        self._guided_session_active = False
+        self._emergency_latched = False
+
+    @property
+    def emergency_latched(self) -> bool:
+        """True if mode changed away from GUIDED during an active control session."""
+        return self._emergency_latched
+
+    @property
+    def guided_session_active(self) -> bool:
+        """True once at least one GUIDED check succeeded in the current session."""
+        return self._guided_session_active
+
+    def reset_session(self) -> None:
+        """Reset emergency latch and slew history ONLY when explicitly authorized by mission/operator."""
+        self._emergency_latched = False
+        self._guided_session_active = False
+        self._last_vx = 0.0
+        self._last_vy = 0.0
+        self._last_vz = 0.0
+        self._last_send_mono = None
+        LOGGER.info("MovementController session reset.")
+
+    def _check_mode_and_telemetry_guard(self, snap: TelemetrySnapshot) -> str | None:
+        """Return None if movement command is allowed, otherwise a rejection reason."""
+        if self._emergency_latched:
+            return "EMERGENCY latched: mode changed away from GUIDED; controller will not auto-resume."
+
+        hb = snap.heartbeat
+        if hb is None or snap.heartbeat_age_s is None:
+            return "No autopilot HEARTBEAT received yet."
+        if snap.heartbeat_age_s > self._mav_cfg.heartbeat_timeout_s:
+            return f"Autopilot HEARTBEAT stale ({snap.heartbeat_age_s:.2f}s > {self._mav_cfg.heartbeat_timeout_s:.1f}s)."
+
+        if hb.mode != self._safety.guided_mode_name:
+            if self._guided_session_active:
+                self._emergency_latched = True
+                self._guided_session_active = False
+                self._last_vx = 0.0
+                self._last_vy = 0.0
+                self._last_vz = 0.0
+                LOGGER.critical(
+                    "EMERGENCY STOP: Pixhawk mode changed from %s to %s! Stopping all movement commands.",
+                    self._safety.guided_mode_name,
+                    hb.mode,
+                )
+            return f"Mode guard active: Pixhawk is in {hb.mode}, requires {self._safety.guided_mode_name}."
+
+        if self._control.require_armed_for_motion and not hb.armed:
+            return "Vehicle is disarmed; pilot must arm with RC transmitter."
+
+        self._guided_session_active = True
+        return None
+
+    def _clamp_velocities(
+        self,
+        vx_fwd: float,
+        vy_right: float,
+        vz_down: float,
+        yaw_rate: float,
+        snap: TelemetrySnapshot,
+    ) -> tuple[float, float, float, float, bool, bool]:
+        """Clamp speed magnitude, vertical speed, altitude limits, and yaw rate."""
+        if not all(math.isfinite(val) for val in (vx_fwd, vy_right, vz_down, yaw_rate)):
+            LOGGER.warning("Non-finite velocity input detected; forcing zero velocity.")
+            return (0.0, 0.0, 0.0, 0.0, True, False)
+
+        speed_clamped = False
+        horiz_norm = math.hypot(vx_fwd, vy_right)
+        if horiz_norm > self._max_horiz_speed:
+            scale = self._max_horiz_speed / horiz_norm
+            vx_fwd *= scale
+            vy_right *= scale
+            speed_clamped = True
+
+        if abs(vz_down) > self._max_vert_speed:
+            vz_down = math.copysign(self._max_vert_speed, vz_down)
+            speed_clamped = True
+
+        if abs(yaw_rate) > self._max_yaw_rate_rad_s:
+            yaw_rate = math.copysign(self._max_yaw_rate_rad_s, yaw_rate)
+            speed_clamped = True
+
+        altitude_clamped = False
+        alt_m = _extract_altitude_m(snap)
+        if vz_down != 0.0:
+            if alt_m is None:
+                vz_down = 0.0
+                altitude_clamped = True
+                LOGGER.warning("Altitude telemetry missing; zeroing vertical velocity.")
+            elif alt_m <= self._min_alt_m and vz_down > 0.0:
+                vz_down = 0.0
+                altitude_clamped = True
+            elif alt_m >= self._max_alt_m and vz_down < 0.0:
+                vz_down = 0.0
+                altitude_clamped = True
+
+        return (vx_fwd, vy_right, vz_down, yaw_rate, speed_clamped, altitude_clamped)
+
+    def _apply_slew_limit(
+        self,
+        vx_fwd: float,
+        vy_right: float,
+        vz_down: float,
+        now_mono: float,
+        bypass_slew: bool,
+    ) -> tuple[float, float, float]:
+        """Smooth sudden velocity changes unless executing an immediate zero-velocity stop."""
+        if bypass_slew or self._last_send_mono is None:
+            return (vx_fwd, vy_right, vz_down)
+
+        dt = max(0.02, min(0.5, now_mono - self._last_send_mono))
+        max_dh = self._control.max_horizontal_accel_mps2 * dt
+        max_dv = self._control.max_vertical_accel_mps2 * dt
+
+        dvx = vx_fwd - self._last_vx
+        dvy = vy_right - self._last_vy
+        dh = math.hypot(dvx, dvy)
+        if dh > max_dh and dh > 1e-9:
+            scale = max_dh / dh
+            vx_fwd = self._last_vx + dvx * scale
+            vy_right = self._last_vy + dvy * scale
+
+        dvz = vz_down - self._last_vz
+        if abs(dvz) > max_dv:
+            vz_down = self._last_vz + math.copysign(max_dv, dvz)
+
+        return (vx_fwd, vy_right, vz_down)
+
+    def _passes_boundary_check(
+        self,
+        vx_fwd: float,
+        vy_right: float,
+        snap: TelemetrySnapshot,
+    ) -> tuple[bool, str]:
+        """Verify current position & lookahead trajectory remain inside safe boundary."""
+        if self._boundary is None:
+            return (True, "")
+        if abs(vx_fwd) < 1e-6 and abs(vy_right) < 1e-6:
+            return (True, "")
+
+        pos = snap.position
+        yaw_rad = _extract_yaw_rad(snap)
+        if pos is None or pos.north_m is None or pos.east_m is None or yaw_rad is None:
+            return (False, "Missing LOCAL_POSITION_NED or yaw for boundary check; holding zero velocity.")
+
+        cos_y = math.cos(yaw_rad)
+        sin_y = math.sin(yaw_rad)
+        vn_mps = vx_fwd * cos_y - vy_right * sin_y
+        ve_mps = vx_fwd * sin_y + vy_right * cos_y
+
+        safe = self._boundary.will_motion_stay_safe(
+            north_m=pos.north_m,
+            east_m=pos.east_m,
+            vn_mps=vn_mps,
+            ve_mps=ve_mps,
+            lookahead_s=self._control.boundary_lookahead_s,
+        )
+        if not safe:
+            return (False, "Boundary check blocked motion toward safe edge; holding zero velocity.")
+        return (True, "")
+
+    def command_velocity(
+        self,
+        vx_fwd_mps: float,
+        vy_right_mps: float,
+        vz_down_mps: float = 0.0,
+        yaw_rate_rad_s: float = 0.0,
+        use_yaw_rate: bool = False,
+        immediate_stop: bool = False,
+    ) -> CommandOutcome:
+        """Validate mode, clamp, check boundary, rate-limit, and send Guided velocity."""
+        now_mono = time.monotonic()
+        snap = self._telemetry.get_snapshot()
+
+        guard_err = self._check_mode_and_telemetry_guard(snap)
+        if guard_err is not None:
+            return CommandOutcome(
+                sent=False,
+                vx_fwd_mps=0.0,
+                vy_right_mps=0.0,
+                vz_down_mps=0.0,
+                yaw_rate_rad_s=0.0,
+                use_yaw_rate=False,
+                boundary_blocked=False,
+                speed_clamped=False,
+                altitude_clamped=False,
+                rate_limited=False,
+                emergency_latched=self._emergency_latched,
+                reason=guard_err,
+            )
+
+        if not immediate_stop and self._last_send_mono is not None:
+            if (now_mono - self._last_send_mono) < self._min_send_interval_s:
+                return CommandOutcome(
+                    sent=False,
+                    vx_fwd_mps=self._last_vx,
+                    vy_right_mps=self._last_vy,
+                    vz_down_mps=self._last_vz,
+                    yaw_rate_rad_s=0.0,
+                    use_yaw_rate=False,
+                    boundary_blocked=False,
+                    speed_clamped=False,
+                    altitude_clamped=False,
+                    rate_limited=True,
+                    emergency_latched=self._emergency_latched,
+                    reason="Rate-limited to configured command_hz.",
+                )
+
+        vx, vy, vz, yr, speed_clamped, alt_clamped = self._clamp_velocities(
+            vx_fwd_mps,
+            vy_right_mps,
+            vz_down_mps,
+            yaw_rate_rad_s if use_yaw_rate else 0.0,
+            snap,
+        )
+
+        is_zero_cmd = abs(vx) < 1e-6 and abs(vy) < 1e-6 and abs(vz) < 1e-6
+        vx, vy, vz = self._apply_slew_limit(vx, vy, vz, now_mono, bypass_slew=(immediate_stop or is_zero_cmd))
+
+        boundary_ok, boundary_reason = self._passes_boundary_check(vx, vy, snap)
+        boundary_blocked = not boundary_ok
+        if boundary_blocked:
+            LOGGER.warning(boundary_reason)
+            vx, vy, vz, yr = 0.0, 0.0, 0.0, 0.0
+            use_yaw_rate = False
+
+        self._conn.send_velocity_body_offset_ned(
+            vx_fwd_mps=vx,
+            vy_right_mps=vy,
+            vz_down_mps=vz,
+            yaw_rate_rad_s=yr,
+            use_yaw_rate=use_yaw_rate,
+        )
+        self._last_send_mono = now_mono
+        self._last_vx, self._last_vy, self._last_vz = vx, vy, vz
+
+        return CommandOutcome(
+            sent=True,
+            vx_fwd_mps=vx,
+            vy_right_mps=vy,
+            vz_down_mps=vz,
+            yaw_rate_rad_s=yr,
+            use_yaw_rate=use_yaw_rate,
+            boundary_blocked=boundary_blocked,
+            speed_clamped=speed_clamped,
+            altitude_clamped=alt_clamped,
+            rate_limited=False,
+            emergency_latched=self._emergency_latched,
+            reason=boundary_reason if boundary_blocked else "OK",
+        )
+
+    def hold_position(self) -> CommandOutcome:
+        """Command immediate zero velocity in BODY_OFFSET_NED to hold current position."""
+        return self.command_velocity(0.0, 0.0, 0.0, yaw_rate_rad_s=0.0, use_yaw_rate=False, immediate_stop=True)
+
+    def set_yaw_rate(self, yaw_rate_rad_s: float) -> CommandOutcome:
+        """Hold horizontal/vertical position while rotating at clamped ``yaw_rate_rad_s``."""
+        return self.command_velocity(0.0, 0.0, 0.0, yaw_rate_rad_s=yaw_rate_rad_s, use_yaw_rate=True)
+
+    def yaw_toward_heading(self, target_yaw_rad: float) -> CommandOutcome:
+        """Rotate in place toward ``target_yaw_rad`` using proportional yaw rate."""
+        snap = self._telemetry.get_snapshot()
+        current_yaw = _extract_yaw_rad(snap)
+        if current_yaw is None:
+            return self.hold_position()
+        err_rad = _wrap_angle_pi(target_yaw_rad - current_yaw)
+        yaw_rate = self._control.yaw_kp * err_rad
+        return self.set_yaw_rate(yaw_rate)
+
+    def fly_toward_ne(
+        self,
+        target_north_m: float,
+        target_east_m: float,
+        target_alt_m: float,
+        cruise_speed_mps: float | None = None,
+        yaw_toward_target: bool = False,
+    ) -> CommandOutcome:
+        """Drive toward a local NE+alt target using Guided body-offset velocity commands."""
+        snap = self._telemetry.get_snapshot()
+        pos = snap.position
+        yaw_rad = _extract_yaw_rad(snap)
+        alt_m = _extract_altitude_m(snap)
+        if pos is None or pos.north_m is None or pos.east_m is None or yaw_rad is None or alt_m is None:
+            return self.hold_position()
+
+        dn = target_north_m - pos.north_m
+        de = target_east_m - pos.east_m
+        horiz_dist = math.hypot(dn, de)
+
+        desired_speed = min(
+            self._max_horiz_speed,
+            cruise_speed_mps if cruise_speed_mps is not None else self._max_horiz_speed,
+        )
+        # Proportional velocity tapering smoothly near target
+        raw_speed = min(desired_speed, self._control.pos_kp * horiz_dist)
+        if horiz_dist > 1e-4:
+            vn = raw_speed * (dn / horiz_dist)
+            ve = raw_speed * (de / horiz_dist)
+        else:
+            vn, ve = 0.0, 0.0
+
+        # Rotate NED velocity into body Forward/Right frame
+        cos_y = math.cos(yaw_rad)
+        sin_y = math.sin(yaw_rad)
+        vx_fwd = vn * cos_y + ve * sin_y
+        vy_right = -vn * sin_y + ve * cos_y
+
+        # Positive vz is DOWN; climbing to higher target_alt_m requires negative vz
+        alt_err = target_alt_m - alt_m
+        vz_down = -self._control.alt_kp * alt_err
+
+        yaw_rate = 0.0
+        use_yaw = False
+        if yaw_toward_target and horiz_dist > 0.5:
+            desired_yaw = math.atan2(de, dn)
+            yaw_err = _wrap_angle_pi(desired_yaw - yaw_rad)
+            yaw_rate = self._control.yaw_kp * yaw_err
+            use_yaw = True
+
+        return self.command_velocity(
+            vx_fwd_mps=vx_fwd,
+            vy_right_mps=vy_right,
+            vz_down_mps=vz_down,
+            yaw_rate_rad_s=yaw_rate,
+            use_yaw_rate=use_yaw,
+        )
+
+    def request_land(self) -> bool:
+        """Safely request Pixhawk LAND mode (never disarms in air).
+
+        Returns True if LAND command was transmitted while heartbeat was active.
+        """
+        snap = self._telemetry.get_snapshot()
+        if snap.heartbeat is None or snap.heartbeat_age_s is None:
+            LOGGER.error("Cannot send LAND: no autopilot heartbeat.")
+            return False
+        if snap.heartbeat_age_s > self._mav_cfg.heartbeat_timeout_s:
+            LOGGER.error("Cannot send LAND: autopilot heartbeat stale (%.2fs).", snap.heartbeat_age_s)
+            return False
+        LOGGER.warning("Requesting Pixhawk LAND (MAV_CMD_NAV_LAND)...")
+        self._conn.send_land_command()
+        self._last_vx = 0.0
+        self._last_vy = 0.0
+        self._last_vz = 0.0
+        return True

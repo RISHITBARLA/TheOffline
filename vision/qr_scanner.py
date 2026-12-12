@@ -309,30 +309,72 @@ class QRScanner:
         if detector is None:
             return []
 
-        results: list[tuple[str, tuple[int, int, int, int] | None, list[tuple[int, int]]]] = []
-        if hasattr(detector, "detectAndDecodeMulti"):
-            ok, decoded_info, points, _ = detector.detectAndDecodeMulti(img)
-            if ok and decoded_info is not None:
-                for idx, text in enumerate(decoded_info):
-                    cleaned = str(text).strip()
-                    if not cleaned:
-                        continue
-                    poly: list[tuple[int, int]] = []
-                    if points is not None and idx < len(points):
-                        poly = [(int(round(pt[0])), int(round(pt[1]))) for pt in points[idx]]
-                    results.append((cleaned, _polygon_to_bbox(poly), poly))
-                if results:
-                    return results
+        # OpenCV QRCodeDetector is very slow on full 12MP frames; downscale only for OpenCV fallback
+        # when no ROI crop was applied, then map coordinates back to variant space.
+        cv_img = img
+        cv_scale = 1.0
+        shape = getattr(img, "shape", None)
+        max_dim = int(self._config.qr_opencv_max_dim)
+        if shape is not None and len(shape) >= 2 and cv2 is not None:
+            h, w = int(shape[0]), int(shape[1])
+            largest = max(h, w)
+            if largest > max_dim:
+                cv_scale = float(max_dim) / float(largest)
+                cv_img = cv2.resize(img, None, fx=cv_scale, fy=cv_scale, interpolation=cv2.INTER_AREA)
 
-        text, pts, _ = detector.detectAndDecode(img)
+        text, pts, _ = detector.detectAndDecode(cv_img)
         cleaned = str(text).strip() if text else ""
-        if cleaned:
-            poly = []
-            if pts is not None and len(pts) > 0:
-                pts_2d = pts[0] if getattr(pts, "ndim", 2) == 3 else pts
-                poly = [(int(round(pt[0])), int(round(pt[1]))) for pt in pts_2d]
-            results.append((cleaned, _polygon_to_bbox(poly), poly))
-        return results
+        if not cleaned:
+            return []
+
+        poly: list[tuple[int, int]] = []
+        if pts is not None and len(pts) > 0:
+            pts_2d = pts[0] if getattr(pts, "ndim", 2) == 3 else pts
+            poly = [
+                (int(round(pt[0] / cv_scale)), int(round(pt[1] / cv_scale)))
+                for pt in pts_2d
+            ]
+        return [(cleaned, _polygon_to_bbox(poly), poly)]
+
+    def scan_roi(
+        self,
+        image: Any,
+        bbox: tuple[int, int, int, int],
+        padding_px: int | None = None,
+    ) -> QRDecodeResult | None:
+        """Crop a region of interest ``(x, y, w, h)`` before decoding and map coordinates back."""
+        shape = getattr(image, "shape", None)
+        if shape is None or len(shape) < 2:
+            raise QRScannerError("Input frame must be a 2D or 3D image array.")
+        pad = int(self._config.qr_roi_padding_px) if padding_px is None else max(0, int(padding_px))
+        img_h, img_w = int(shape[0]), int(shape[1])
+        x, y, w, h = bbox
+        x0 = max(0, int(x) - pad)
+        y0 = max(0, int(y) - pad)
+        x1 = min(img_w, int(x + w) + pad)
+        y1 = min(img_h, int(y + h) + pad)
+        if x1 <= x0 or y1 <= y0:
+            return None
+
+        crop = image[y0:y1, x0:x1]
+        res = self.scan_frame(crop)
+        if res is None:
+            return None
+
+        shifted_bbox = (
+            (res.bbox[0] + x0, res.bbox[1] + y0, res.bbox[2], res.bbox[3])
+            if res.bbox is not None
+            else None
+        )
+        shifted_poly = [(px + x0, py + y0) for px, py in res.polygon]
+        return QRDecodeResult(
+            payload=res.payload,
+            decoder=res.decoder,
+            variant=res.variant,
+            bbox=shifted_bbox,
+            polygon=shifted_poly,
+            decode_time_ms=res.decode_time_ms,
+        )
 
     def scan_frame(self, image: Any) -> QRDecodeResult | None:
         """Attempt QR decode across variants using pyzbar first, then OpenCV fallback."""
