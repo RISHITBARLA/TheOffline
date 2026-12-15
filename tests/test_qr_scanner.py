@@ -38,9 +38,12 @@ class QrPayloadParserTest(unittest.TestCase):
 
     def test_default_repo_rule_raises_not_implemented(self) -> None:
         rule = load_qr_rule("config/qr_rule.json")
-        self.assertIsNone(rule.regex)
+        self.assertEqual(rule.regex, r"^(\d{2})$")
+        self.assertEqual(extract_two_digit_code("12", rule).two_digit_code, "12")
+
+        unset_rule = QrRuleConfig(regex=None, capture_group=1, case_sensitive=True, example_payload=None)
         with self.assertRaises(NotImplementedError):
-            extract_two_digit_code("BOX-123-45", rule)
+            extract_two_digit_code("BOX-123-45", unset_rule)
 
     def test_valid_regex_extracts_exact_two_digits_preserving_leading_zero(self) -> None:
         rule = QrRuleConfig(

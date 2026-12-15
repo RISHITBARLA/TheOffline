@@ -110,11 +110,21 @@ def is_transition_allowed(current: MissionState, target: MissionState) -> bool:
 
 @dataclass(frozen=True)
 class StartButtonEvent:
-    """Posted onto a queue when the GPIO17 start button is held for ``hold_duration_s``."""
+    """Posted onto a queue when the GPIO17 start button (or UI start) is triggered."""
 
     timestamp_mono: float
     gpio_pin: int
     hold_duration_s: float
+    source: str = "gpio"
+
+
+@dataclass(frozen=True)
+class RemoteCommandEvent:
+    """Thread-safe operator command posted from the offline Web GCS."""
+
+    timestamp_mono: float
+    command: str  # "start_mission", "hold", "resume", "return_guided", "rtl", "land_now"
+    detail: str | None = None
 
 
 @dataclass(frozen=True)

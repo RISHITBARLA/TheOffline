@@ -184,6 +184,7 @@ class PixhawkAndTelemetryTest(unittest.TestCase):
             "GPS_RAW_INT",
             "SYS_STATUS",
             "EKF_STATUS_REPORT",
+            "RC_CHANNELS",
         ):
             self.assertEqual(acks.get(required), 0)
 
@@ -345,6 +346,28 @@ class PixhawkAndTelemetryTest(unittest.TestCase):
         self.assertTrue(ekf.attitude_ok)
         self.assertTrue(ekf.pos_horiz_abs_ok)
         self.assertFalse(ekf.uninitialized)
+
+        store.handle_message(
+            FakeMavMsg(
+                "RC_CHANNELS",
+                chancount=8,
+                chan1_raw=1500,
+                chan2_raw=1500,
+                chan3_raw=960,
+                chan4_raw=1500,
+                chan5_raw=1800,
+                chan6_raw=1000,
+                chan7_raw=1000,
+                chan8_raw=1000,
+                rssi=210,
+            )
+        )
+        rc = store.get_rc()
+        self.assertIsNotNone(rc)
+        assert rc is not None
+        self.assertEqual(rc.chan3_throttle_us, 960)
+        self.assertEqual(rc.chan5_mode_us, 1800)
+        self.assertEqual(rc.rssi, 210)
 
         store.handle_message(
             FakeMavMsg(

@@ -1,23 +1,54 @@
-"""Entrypoint skeleton for the autonomous search-and-detect drone software.
+"""Main entrypoint for the offline autonomous search-and-detect drone (Stage 10).
 
-Stage 1-2 status:
-- Loads and validates configuration files (marking competition unknowns as TODO).
-- Initializes offline-safe logging (monotonic + Pixhawk timestamps, no Pi RTC assumed).
-- Does NOT arm, take off, or send any flight movement commands.
-
-Autonomous mission orchestration will be wired here in Stage 8 after each
-subsystem is verified in isolation and in ArduPilot SITL.
+Safety guarantees:
+- Validates config BEFORE starting; refuses to enter READY if boundary, qr_rule,
+  altitude limits, or speed limits are still null/TODO.
+- NEVER arms, NEVER takes off, and NEVER touches motors/ESCs/PWM/servos.
+  The pilot arms and takes off with the RC transmitter and presses the start
+  button only once airborne in GUIDED mode.
+- Handles SIGINT/SIGTERM gracefully: holds zero velocity, stops camera, recorder,
+  GPIO indicator, telemetry service, and releases logs/mission_active.lock.
 """
 
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import logging
+import signal
 import sys
+import threading
+import time
 from pathlib import Path
+from typing import Any
 
-from core.config_loader import ConfigError, load_secondary_configs, load_settings
-from core.logging_setup import close_logging, setup_logging
+from core.config_loader import (
+    AppSettings,
+    ConfigError,
+    find_pending_competition_configs,
+    load_secondary_configs,
+    load_settings,
+    validate_competition_ready_config,
+)
+from core.logging_setup import close_logging, get_drone_clock, setup_logging
+from flight.failsafe import FailsafeWatchdog
+from flight.movement_controller import MovementController
+from flight.pixhawk_connection import PixhawkConnection, PixhawkConnectionError
+from flight.telemetry import TelemetryService, TelemetryStore
+from mission.mission_manager import MissionManager
+from mission.mission_states import MissionState
+from mission.qr_payload_parser import load_qr_rule
+from mission.result_logger import ResultLogger
+from mission.start_button import StartButtonListener
+from mission.status_indicator import StatusIndicator
+from mission.web_gcs import WebGcsServer
+from navigation.boundary_manager import BoundaryManager, load_boundary_definition
+from navigation.geo import GeoOrigin, estimate_ekf_origin
+from navigation.search_planner import SearchPlanner
+from vision.box_detection import BoxConfirmationTracker, create_box_detector, load_camera_calibration
+from vision.camera import CameraError, DownwardCamera
+from vision.qr_scanner import QRScanner
+from vision.recorder import RunRecorder
 
 LOGGER = logging.getLogger("main")
 
@@ -25,7 +56,7 @@ LOGGER = logging.getLogger("main")
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse CLI arguments for the main drone application."""
     parser = argparse.ArgumentParser(
-        description="Offline autonomous search-and-detect drone (Stage 1-2 skeleton)."
+        description="Offline autonomous search-and-detect drone (never arms or takes off)."
     )
     parser.add_argument(
         "--config",
@@ -35,28 +66,302 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--check-config",
         action="store_true",
-        help="Validate config files, report remaining TODO fields, and exit.",
+        help="Validate JSON schemas, list any pending competition TODO values, and exit 0.",
+    )
+    parser.add_argument(
+        "--validate-ready",
+        action="store_true",
+        help="Strict competition preflight check: exit non-zero if any competition value is null.",
+    )
+    parser.add_argument("--port", default=None, help="Override MAVLink serial port or URI")
+    parser.add_argument("--baud", type=int, default=None, help="Override MAVLink baud rate")
+    parser.add_argument(
+        "--simulate-gpio",
+        action="store_true",
+        help="Run start button & LED/buzzer in simulated GPIO mode (for dry bench checks)",
+    )
+    parser.add_argument(
+        "--max-steps",
+        type=int,
+        default=None,
+        help="Optional control-loop iteration limit (mainly for automated verification)",
+    )
+    parser.add_argument(
+        "--no-web-gcs",
+        action="store_true",
+        help="Disable the offline Web GCS HTTP/MJPEG interface on port 8080",
+    )
+    parser.add_argument(
+        "--gcs-port",
+        type=int,
+        default=None,
+        help="Override Web GCS HTTP port (default from settings.json, 8080)",
+    )
+    parser.add_argument(
+        "--standby-geofence",
+        action="store_true",
+        help="Alias for --gcs-setup: open Web GCS immediately so geofence, limits, and QR rule can be set while disarmed.",
+    )
+    parser.add_argument(
+        "--gcs-setup",
+        action="store_true",
+        help="Boot Web GCS immediately in disarmed SELF_CHECK standby so limits, QR rule, and geofence can be configured in the browser.",
     )
     return parser.parse_args(argv)
 
 
-def _find_pending_todos(settings_dict: dict) -> list[str]:
-    """Identify secondary config fields still set to null/empty TODO placeholders."""
-    pending: list[str] = []
-    boundary = settings_dict["boundary"]
-    if boundary.get("shape") is None:
-        pending.append("config/boundary.json -> shape ('polygon' or 'circle')")
-    qr_rule = settings_dict["qr_rule"]
-    if qr_rule.get("regex") is None:
-        pending.append("config/qr_rule.json -> regex (two-digit extraction pattern)")
-    calib = settings_dict["camera_calib"]
-    if calib.get("camera_matrix") is None:
-        pending.append("config/camera_calib.json -> camera_matrix (run Stage 3/calib)")
-    return pending
+def _wait_for_gps_and_ekf_origin(
+    store: TelemetryStore,
+    settings: AppSettings,
+    stop_event: threading.Event,
+    timeout_s: float = 120.0,
+) -> GeoOrigin:
+    """Wait until Pixhawk provides 3D GPS + LOCAL_POSITION_NED so boundary aligns to EKF origin."""
+    deadline = time.monotonic() + timeout_s
+    logged_wait = False
+    while not stop_event.is_set() and time.monotonic() < deadline:
+        snap = store.get_snapshot()
+        pos = snap.position
+        gps = snap.gps
+        ekf_ok = True if snap.ekf is None else (snap.ekf.attitude_ok and snap.ekf.pos_horiz_abs_ok)
+        if (
+            pos is not None
+            and pos.lat_deg is not None
+            and pos.lon_deg is not None
+            and pos.north_m is not None
+            and pos.east_m is not None
+            and snap.attitude is not None
+            and gps is not None
+            and gps.fix_type >= settings.safety.min_gps_fix_type
+            and (gps.satellites_visible or 0) >= settings.safety.min_satellites
+            and (gps.hdop or 99.0) <= settings.safety.max_hdop
+            and ekf_ok
+        ):
+            origin = estimate_ekf_origin(pos.lat_deg, pos.lon_deg, pos.north_m, pos.east_m)
+            LOGGER.info(
+                "Aligned BoundaryManager to ArduPilot EKF origin (%.7f, %.7f).",
+                origin.lat_deg,
+                origin.lon_deg,
+            )
+            return origin
+
+        if not logged_wait:
+            LOGGER.info("Waiting for GPS 3D fix, EKF alignment, and LOCAL_POSITION_NED before building search plan...")
+            logged_wait = True
+        stop_event.wait(0.25)
+
+    if stop_event.is_set():
+        raise InterruptedError("Shutdown requested while waiting for GPS/EKF alignment.")
+    raise TimeoutError("Timed out waiting for GPS 3D fix and EKF origin alignment.")
+
+
+def run_mission_app(
+    settings: AppSettings,
+    simulate_gpio: bool = False,
+    max_steps: int | None = None,
+    stop_event: threading.Event | None = None,
+    connection_factory: Any = None,
+    camera_factory: Any = None,
+    enable_web_gcs: bool | None = None,
+    allow_pending_boundary: bool = False,
+    allow_ui_setup: bool = False,
+    gcs_port: int | None = None,
+) -> MissionState:
+    """Run the full autonomous mission lifecycle cleanly without arming or taking off."""
+    secondary = load_secondary_configs(settings)
+    standby_setup = bool(allow_ui_setup or allow_pending_boundary)
+    if standby_setup:
+        try:
+            boundary_def = load_boundary_definition(settings.project.boundary_config)
+        except ConfigError:
+            boundary_def = None
+    else:
+        validate_competition_ready_config(settings, secondary=secondary, check_secondary=True)
+        boundary_def = load_boundary_definition(settings.project.boundary_config)
+
+    qr_rule = load_qr_rule(settings.project.qr_rule_config)
+
+    calib = load_camera_calibration(settings.project.camera_calib_config)
+    if calib is None:
+        LOGGER.warning("config/camera_calib.json has no calibration yet; using nominal HFOV/VFOV projection.")
+    else:
+        LOGGER.info("Loaded camera calibration (%dx%d, rms=%.3f px).", calib.image_width, calib.image_height, calib.rms_reprojection_error_px or 0.0)
+
+    ext_stop = stop_event if stop_event is not None else threading.Event()
+    indicator = StatusIndicator(settings.mission, simulate_only=simulate_gpio)
+    indicator.start()
+    indicator.set_state(MissionState.BOOT)
+
+    conn = PixhawkConnection(settings.mavlink, connection_factory=connection_factory)
+    store = TelemetryStore(clock=get_drone_clock())
+    service = TelemetryService(conn, settings.mavlink, store=store)
+    manager: MissionManager | None = None
+    movement: MovementController | None = None
+    web_gcs: WebGcsServer | None = None
+
+    def _on_signal(signum: int, _frame: Any) -> None:
+        LOGGER.warning("Received shutdown signal (%s); stopping mission cleanly...", signum)
+        ext_stop.set()
+        if manager is not None:
+            manager.request_stop()
+
+    prev_sigint = signal.getsignal(signal.SIGINT)
+    prev_sigterm = signal.getsignal(signal.SIGTERM) if hasattr(signal, "SIGTERM") else None
+    try:
+        signal.signal(signal.SIGINT, _on_signal)
+        if hasattr(signal, "SIGTERM"):
+            signal.signal(signal.SIGTERM, _on_signal)
+    except ValueError:
+        # Running inside non-main test thread
+        pass
+
+    try:
+        conn.connect()
+        if standby_setup:
+            try:
+                endpoint = conn.wait_for_heartbeat(timeout_s=1.5, on_other_message=store.handle_message)
+                store.set_target_system(endpoint.system_id)
+                conn.send_gcs_heartbeat()
+                conn.request_configured_telemetry_intervals(on_message=store.handle_message)
+                conn.request_autopilot_version()
+                hb_initialized = True
+            except PixhawkConnectionError as exc:
+                LOGGER.warning(
+                    "Pixhawk heartbeat not yet seen (%s); Web GCS starting in standby until Pixhawk is powered.",
+                    exc,
+                )
+                hb_initialized = False
+        else:
+            endpoint = conn.wait_for_heartbeat(on_other_message=store.handle_message)
+            store.set_target_system(endpoint.system_id)
+            conn.send_gcs_heartbeat()
+            conn.request_configured_telemetry_intervals(on_message=store.handle_message)
+            conn.request_autopilot_version()
+            hb_initialized = True
+        service.start()
+
+        margin_m = settings.navigation.boundary_margin_m
+        limits_ready = len(find_pending_competition_configs(settings, check_secondary=False)) == 0
+        if boundary_def is not None and not standby_setup:
+            assert margin_m is not None
+            ekf_origin = _wait_for_gps_and_ekf_origin(store, settings, ext_stop)
+            boundary: BoundaryManager | None = BoundaryManager(
+                boundary_def,
+                margin_m=margin_m,
+                origin=ekf_origin,
+            )
+            planner: SearchPlanner | None = SearchPlanner(
+                boundary,
+                settings.camera,
+                settings.navigation,
+                settings.safety,
+            )
+        elif boundary_def is not None and margin_m is not None and limits_ready:
+            boundary = BoundaryManager(boundary_def, margin_m=margin_m, origin=None)
+            planner = SearchPlanner(boundary, settings.camera, settings.navigation, settings.safety)
+        else:
+            boundary = None
+            planner = None
+
+        movement = MovementController(
+            conn,
+            store,
+            settings.safety,
+            settings.control,
+            settings.mavlink,
+            boundary,
+            allow_pending_boundary=standby_setup,
+            allow_pending_limits=allow_ui_setup or standby_setup,
+        )
+        watchdog = FailsafeWatchdog(settings.safety, settings.mavlink)
+
+        camera = camera_factory(settings.camera) if camera_factory is not None else DownwardCamera(settings.camera)
+        detector = create_box_detector(settings.vision, calibration=calib)
+        tracker = BoxConfirmationTracker(
+            required_hits=settings.vision.confirmation_frames,
+            window_size=settings.vision.confirmation_window,
+            max_center_jump_px=settings.vision.box_track_max_jump_px,
+        )
+        scanner = QRScanner(settings.vision)
+        button = StartButtonListener(settings.mission, simulate_only=simulate_gpio)
+        result_logger = ResultLogger(settings.mission.results_dir)
+        recorder = (
+            RunRecorder(
+                settings.logging,
+                settings.mission,
+                reserve_voltage_v=settings.safety.min_battery_voltage_v,
+            )
+            if settings.mission.recorder_enabled
+            else None
+        )
+
+        def _on_hb_ready(_snap: Any) -> None:
+            if not hb_initialized:
+                try:
+                    conn.send_gcs_heartbeat()
+                    conn.send_configured_telemetry_intervals_nonblocking()
+                    conn.request_autopilot_version()
+                except Exception:
+                    pass
+
+        manager = MissionManager(
+            settings=settings,
+            telemetry=store,
+            movement=movement,
+            boundary=boundary,
+            search_planner=planner,
+            camera=camera,
+            box_detector=detector,
+            box_tracker=tracker,
+            qr_scanner=scanner,
+            qr_rule=qr_rule,
+            start_button=button,
+            result_logger=result_logger,
+            failsafe_check=watchdog,
+            status_indicator=indicator,
+            recorder=recorder,
+            camera_calibration=calib,
+            allow_pending_boundary=standby_setup,
+            allow_pending_setup=standby_setup,
+            on_heartbeat_ready=_on_hb_ready,
+        )
+        web_gcs_on = settings.mission.web_gcs_enabled if enable_web_gcs is None else bool(enable_web_gcs)
+        if web_gcs_on:
+            web_gcs = WebGcsServer(
+                mission_manager=manager,
+                config=settings.mission,
+                reserve_voltage_v=settings.safety.min_battery_voltage_v,
+                port=gcs_port,
+                tiles_dir=settings.project_root / "data" / "map_tiles",
+            )
+            web_gcs.start()
+        if ext_stop.is_set():
+            manager.request_stop()
+        return manager.run(max_steps=max_steps, stay_alive_on_terminal=web_gcs_on)
+    finally:
+        if web_gcs is not None:
+            web_gcs.stop()
+        if movement is not None:
+            try:
+                movement.hold_position()
+            except Exception:
+                pass
+        if manager is not None:
+            manager.stop()
+        else:
+            indicator.close()
+        service.stop()
+        conn.close()
+        try:
+            signal.signal(signal.SIGINT, prev_sigint)
+            if hasattr(signal, "SIGTERM") and prev_sigterm is not None:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+        except ValueError:
+            pass
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Validate configuration and offline logging without initiating flight."""
+    """Validate configuration, enforce READY guards, and run mission loop cleanly."""
     args = parse_args(argv)
 
     try:
@@ -66,40 +371,77 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Configuration error: {exc}", file=sys.stderr)
         return 2
 
-    run_log = setup_logging(settings.logging, run_tag="startup")
-    try:
-        LOGGER.info("Loaded settings from %s", settings.settings_path)
-        LOGGER.info(
-            "MAVLink configured: port=%s, baud=%d, offline_only=%s, require_guided_mode=%s",
-            settings.mavlink.port,
-            settings.mavlink.baud,
-            settings.project.offline_only,
-            settings.safety.require_guided_mode,
+    if args.port is not None or args.baud is not None:
+        settings = dataclasses.replace(
+            settings,
+            mavlink=dataclasses.replace(
+                settings.mavlink,
+                port=args.port if args.port is not None else settings.mavlink.port,
+                baud=args.baud if args.baud is not None else settings.mavlink.baud,
+            ),
         )
 
-        pending = _find_pending_todos(secondary)
-        if settings.safety.max_horizontal_speed_mps is None:
-            pending.append("config/settings.json -> safety.max_horizontal_speed_mps")
-        if settings.safety.max_altitude_m is None:
-            pending.append("config/settings.json -> safety.max_altitude_m")
-        if settings.navigation.search_altitude_m is None:
-            pending.append("config/settings.json -> navigation.search_altitude_m")
+    pending = find_pending_competition_configs(settings, secondary=secondary, check_secondary=True)
+    calib_missing = secondary.get("camera_calib", {}).get("camera_matrix") is None
 
-        for item in pending:
-            LOGGER.warning("Pending TODO config: %s", item)
+    if args.check_config:
+        run_log = setup_logging(settings.logging, run_tag="startup")
+        try:
+            LOGGER.info("Loaded settings from %s", settings.settings_path)
+            print(f"Config schema and offline logging OK (log file: {Path(run_log).name}).")
+            if pending:
+                print("Competition values still null/incomplete (READY blocked until set):")
+                for item in pending:
+                    print(f"  - {item}")
+            else:
+                print("All competition config values are populated and valid for READY.")
+            if calib_missing:
+                print("  - [optional] config/camera_calib.json -> run tools/calibrate_camera.py")
+            return 0
+        finally:
+            close_logging()
 
-        print(f"Config and offline logging OK (log file: {Path(run_log).name}).")
-        if pending:
-            print("Pending TODO items before later flight stages:")
-            for item in pending:
-                print(f"  - {item}")
+    ui_setup_mode = bool((args.gcs_setup or args.standby_geofence) and not args.validate_ready)
+    blocking_pending = [] if ui_setup_mode else pending
 
-        if not args.check_config:
-            print(
-                "Stage 1-2 skeleton active. For Pixhawk link verification run:\n"
-                "  python -m tools.link_check"
-            )
+    if blocking_pending:
+        print(
+            "REFUSED TO ENTER READY: competition configuration values are still null or invalid:\n  - "
+            + "\n  - ".join(blocking_pending)
+            + "\nTip: run 'python main.py --gcs-setup' to set speeds, altitudes, QR rule, and geofence via Web GCS.",
+            file=sys.stderr,
+        )
+        return 2
+
+    if args.validate_ready:
+        print("Competition configuration VALIDATED: ready for SELF_CHECK -> READY.")
         return 0
+
+    run_log = setup_logging(settings.logging, run_tag="mission")
+    print(
+        f"Autonomous search-and-detect mission starting on {settings.mavlink.port} @ {settings.mavlink.baud} "
+        f"(log: {Path(run_log).name})"
+    )
+    if not args.no_web_gcs and settings.mission.web_gcs_enabled:
+        gcs_p = args.gcs_port if args.gcs_port is not None else settings.mission.web_gcs_port
+        print(f"Offline Web GCS enabled on port {gcs_p} (http://<pi-ip>:{gcs_p}, e.g. http://10.42.0.1:{gcs_p})")
+    print("SAFETY: Pi NEVER arms or takes off. Pilot arms and climbs via RC transmitter.")
+    try:
+        final_state = run_mission_app(
+            settings=settings,
+            simulate_gpio=args.simulate_gpio,
+            max_steps=args.max_steps,
+            enable_web_gcs=False if args.no_web_gcs else None,
+            allow_pending_boundary=ui_setup_mode,
+            allow_ui_setup=ui_setup_mode,
+            gcs_port=args.gcs_port,
+        )
+        print(f"Mission finished cleanly in state: {final_state.value}")
+        return 0
+    except (ConfigError, PixhawkConnectionError, CameraError, TimeoutError, InterruptedError) as exc:
+        LOGGER.error("Mission exited cleanly with stop/error: %s", exc)
+        print(f"MISSION STOPPED: {exc}", file=sys.stderr)
+        return 1
     finally:
         close_logging()
 

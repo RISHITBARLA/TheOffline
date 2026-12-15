@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import socket
 import sys
 import threading
@@ -23,7 +24,7 @@ import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
@@ -36,11 +37,14 @@ except ImportError:  # pragma: no cover - installed via apt python3-opencv on Pi
 
 from core.config_loader import CameraConfig, ConfigError, load_settings
 from core.logging_setup import close_logging, setup_logging
+from core.runtime_lock import read_active_mission_lock
 from vision.box_detection import (
     BoxConfirmationTracker,
+    CameraCalibration,
     ConfirmedBoxResult,
     create_box_detector,
     estimate_ground_offset_m,
+    load_camera_calibration,
 )
 from vision.camera import CameraError, CapturedFrame, DownwardCamera
 from vision.qr_scanner import QRDecodeResult, QRScanner
@@ -175,6 +179,7 @@ class PreviewPipeline:
         camera_cfg: CameraConfig | None = None,
         assumed_altitude_m: float = 3.0,
         camera_yaw_offset_deg: float = 0.0,
+        camera_calibration: CameraCalibration | None = None,
     ) -> None:
         self._camera = camera
         self._scanner = scanner
@@ -185,10 +190,12 @@ class PreviewPipeline:
         self._camera_cfg = camera_cfg
         self._assumed_altitude_m = float(assumed_altitude_m)
         self._camera_yaw_offset_deg = float(camera_yaw_offset_deg)
+        self._camera_calibration = camera_calibration
 
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._latest_frame: CapturedFrame | None = None
+        self._latest_box_roi: tuple[int, int, int, int] | None = None
         self._latest_qr: QRDecodeResult | None = None
         self._latest_qr_mono: float = 0.0
         self._latest_scan_ms: float | None = None
@@ -274,9 +281,12 @@ class PreviewPipeline:
 
             box_state: ConfirmedBoxResult | None = None
             offset_label: str | None = None
+            detected_roi: tuple[int, int, int, int] | None = None
             if self._box_detector is not None and self._box_tracker is not None:
                 cands = self._box_detector.detect(frame.image)
                 box_state = self._box_tracker.update(cands)
+                if box_state.candidate is not None:
+                    detected_roi = box_state.candidate.a3_sheet_bbox or box_state.candidate.bbox
                 if box_state.candidate is not None and self._camera_cfg is not None:
                     est = estimate_ground_offset_m(
                         pixel_x=box_state.candidate.center_px[0],
@@ -286,8 +296,12 @@ class PreviewPipeline:
                         image_width_px=frame.width,
                         image_height_px=frame.height,
                         camera_yaw_offset_deg=self._camera_yaw_offset_deg,
+                        calibration=self._camera_calibration,
+                        pixel_already_undistorted=bool(getattr(self._box_detector, "is_calibrated", False)),
                     )
                     offset_label = f"fwd={est.forward_m:+.2f}m right={est.right_m:+.2f}m @{self._assumed_altitude_m:.1f}m"
+            with self._lock:
+                self._latest_box_roi = detected_roi
 
             exp_us = frame.metadata.get("ExposureTime")
             gain = frame.metadata.get("AnalogueGain")
@@ -311,12 +325,21 @@ class PreviewPipeline:
         while not self._stop_event.is_set():
             with self._lock:
                 frame = self._latest_frame
+                box_roi = self._latest_box_roi
             if frame is None or frame.timestamp_mono <= last_processed_mono:
                 self._stop_event.wait(0.02)
                 continue
 
             last_processed_mono = frame.timestamp_mono
-            res = self._scanner.scan_frame(frame.image)
+            res = None
+            if box_roi is not None:
+                pad_px = max(24, int(max(box_roi[2], box_roi[3]) * 0.25))
+                try:
+                    res = self._scanner.scan_roi(frame.image, box_roi, padding_px=pad_px)
+                except Exception:
+                    res = None
+            if res is None:
+                res = self._scanner.scan_frame(frame.image)
             if res is not None:
                 with self._lock:
                     self._latest_qr = res
@@ -419,13 +442,40 @@ def _detect_lan_ip() -> str:
         return "<pi-ip>"
 
 
+def check_bench_preview_allowed(
+    lock_path: Path,
+    env: Mapping[str, str] | None = None,
+    is_tty: bool | None = None,
+) -> tuple[bool, str]:
+    """Ensure live_preview only starts on bench (never from systemd or during active MissionManager)."""
+    env_map = os.environ if env is None else env
+    tty = sys.stdin.isatty() if is_tty is None else is_tty
+
+    if (
+        env_map.get("DRONE_SYSTEMD_SERVICE") == "1"
+        or env_map.get("SYSTEMD_EXEC_PID") is not None
+        or (bool(env_map.get("INVOCATION_ID")) and not tty)
+    ):
+        return (
+            False,
+            "REFUSED: tools/live_preview.py is BENCH-ONLY and must NEVER be started by systemd.",
+        )
+
+    active, pid = read_active_mission_lock(lock_path)
+    if active:
+        pid_note = f"pid={pid}" if pid is not None else "active lockfile"
+        return (
+            False,
+            f"REFUSED: MissionManager is currently running ({pid_note}, lock={lock_path}). "
+            "Stop the mission before launching live_preview.",
+        )
+
+    return (True, "OK")
+
+
 def main(argv: list[str] | None = None) -> int:
     """Start local MJPEG live preview server until Ctrl+C."""
     args = parse_args(argv)
-
-    if cv2 is None:
-        print("ERROR: OpenCV (cv2) is required. Run inside the Pi .venv.", file=sys.stderr)
-        return 1
 
     try:
         settings = load_settings(args.config)
@@ -434,10 +484,28 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Configuration error: {exc}", file=sys.stderr)
         return 2
 
+    allowed, reason = check_bench_preview_allowed(settings.logging.log_dir / "mission_active.lock")
+    if not allowed:
+        print(reason, file=sys.stderr)
+        return 3
+
+    if cv2 is None:
+        print("ERROR: OpenCV (cv2) is required. Run inside the Pi .venv.", file=sys.stderr)
+        return 1
+
+    lan_ip = _detect_lan_ip()
+    print("=" * 80)
+    print(f"WARNING [BENCH-ONLY]: Opening an unauthenticated LAN HTTP port on {args.host}:{args.port}!")
+    print(f"Anyone on the local network can view http://{lan_ip}:{args.port}/.")
+    print("Keep disabled before flight and never run on the competition field.")
+    print("=" * 80)
+
     run_log = setup_logging(settings.logging, run_tag="live_preview")
+    LOGGER.warning("BENCH-ONLY live_preview opening LAN port %s:%d", args.host, args.port)
     camera = DownwardCamera(cam_cfg)
     scanner = QRScanner(settings.vision)
-    box_detector = None if args.no_boxes else create_box_detector(settings.vision)
+    calib = load_camera_calibration(settings.project.camera_calib_config)
+    box_detector = None if args.no_boxes else create_box_detector(settings.vision, calibration=calib)
     box_tracker = (
         None
         if args.no_boxes
@@ -456,6 +524,7 @@ def main(argv: list[str] | None = None) -> int:
         camera_cfg=cam_cfg,
         assumed_altitude_m=args.alt,
         camera_yaw_offset_deg=settings.vision.camera_yaw_offset_deg,
+        camera_calibration=calib,
     )
     server: ThreadingHTTPServer | None = None
 
@@ -466,7 +535,6 @@ def main(argv: list[str] | None = None) -> int:
         server = ThreadingHTTPServer((args.host, args.port), handler_cls)
         server.daemon_threads = True
 
-        lan_ip = _detect_lan_ip()
         print(f"Live camera preview started (log: {run_log.name})")
         print(f"Open in your laptop browser:  http://{lan_ip}:{args.port}/")
         print(f"(or http://{socket.gethostname()}.local:{args.port}/ — press Ctrl+C to stop)")

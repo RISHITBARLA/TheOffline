@@ -180,18 +180,18 @@ class CoverageAndSearchPlannerTest(unittest.TestCase):
             min_altitude_m=2.0,
             max_altitude_m=15.0,
             max_horizontal_speed_mps=4.0,
-            min_battery_voltage_v=14.0,
             min_battery_remaining_pct=20,
         )
 
     def test_unset_todo_limits_fail_loudly_without_guessing(self) -> None:
         bdef = _make_rectangle_polygon_gps(self.origin, 30.0, 20.0)
         bm = BoundaryManager(bdef, margin_m=2.0, origin=self.origin)
+        unset_nav = dataclasses.replace(self.settings.navigation, search_altitude_m=None, search_speed_mps=None)
         with self.assertRaises(ConfigError):
             SearchPlanner(
                 boundary=bm,
                 camera_cfg=self.settings.camera,
-                nav_cfg=self.settings.navigation,
+                nav_cfg=unset_nav,
                 safety_cfg=self.settings.safety,
             )
 
@@ -296,7 +296,13 @@ class CoverageAndSearchPlannerTest(unittest.TestCase):
         found_status = planner.evaluate_status(cur, elapsed_search_s=10.0, target_found=True)
         self.assertEqual(found_status.outcome, SearchOutcome.TARGET_FOUND)
 
-        low_v_status = planner.evaluate_status(cur, elapsed_search_s=10.0, battery_voltage_v=13.9)
+        assert self.safety_ready.min_battery_voltage_v is not None
+        assert self.safety_ready.battery_full_voltage_v is not None
+        low_v_status = planner.evaluate_status(
+            cur,
+            elapsed_search_s=10.0,
+            battery_voltage_v=self.safety_ready.min_battery_voltage_v - 0.1,
+        )
         self.assertEqual(low_v_status.outcome, SearchOutcome.BUDGET_BATTERY_LOW)
 
         low_pct_status = planner.evaluate_status(cur, elapsed_search_s=10.0, battery_remaining_pct=19)
@@ -305,7 +311,7 @@ class CoverageAndSearchPlannerTest(unittest.TestCase):
         timeout_status = planner.evaluate_status(
             cur,
             elapsed_search_s=179.0,
-            battery_voltage_v=15.5,
+            battery_voltage_v=self.safety_ready.battery_full_voltage_v - 0.2,
             battery_remaining_pct=80,
             home_pos=LocalPointNE(0.0, 0.0),
         )

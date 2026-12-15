@@ -384,6 +384,21 @@ class SearchPlanner:
         """Expose underlying CoverageMap for progress reporting."""
         return self._coverage
 
+    @property
+    def boundary(self) -> BoundaryManager:
+        """Expose the active BoundaryManager backing this plan."""
+        return self._boundary
+
+    @property
+    def current_waypoint_index(self) -> int:
+        """Index of the next unreached waypoint in ``waypoints``."""
+        return self._wp_idx
+
+    @property
+    def revisit_passes_done(self) -> int:
+        """Count of revisit passes scheduled after initial coverage."""
+        return self._revisit_passes_done
+
     def update_position(
         self,
         current_pos: LocalPointNE,

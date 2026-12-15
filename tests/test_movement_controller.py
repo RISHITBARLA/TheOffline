@@ -147,11 +147,18 @@ class MovementControllerTest(unittest.TestCase):
         )
 
     def test_unset_safety_todo_limits_fail_loudly(self) -> None:
+        unset_safety = dataclasses.replace(
+            self.settings.safety,
+            max_horizontal_speed_mps=None,
+            max_vertical_speed_mps=None,
+            min_altitude_m=None,
+            max_altitude_m=None,
+        )
         with self.assertRaises(ConfigError):
             MovementController(
                 self.conn,
                 self.store,
-                self.settings.safety,  # TODO speed/alt limits are None
+                unset_safety,
                 self.ctrl_cfg,
                 self.mav_cfg,
                 self.boundary,

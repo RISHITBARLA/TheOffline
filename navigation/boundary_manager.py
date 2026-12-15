@@ -212,6 +212,16 @@ class BoundaryManager:
         return self._shape
 
     @property
+    def definition(self) -> BoundaryDefinition:
+        """Return underlying GPS ``BoundaryDefinition``."""
+        return self._def
+
+    @property
+    def outer_radius_m(self) -> float:
+        """Return raw circle radius in metres before inward safety margin (0 for polygon)."""
+        return self._outer_radius_m
+
+    @property
     def origin(self) -> GeoOrigin:
         """Return reference GPS origin used for local NE coordinates."""
         return self._origin

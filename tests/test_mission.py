@@ -155,9 +155,10 @@ class MissionManagerStateMachineTest(unittest.TestCase):
             max_vertical_speed_mps=1.0,
             min_altitude_m=2.0,
             max_altitude_m=15.0,
-            min_battery_voltage_v=14.0,
             min_battery_remaining_pct=20,
         )
+        assert self.safety_cfg.battery_full_voltage_v is not None
+        self.healthy_volt_mv = int(round((self.safety_cfg.battery_full_voltage_v - 0.2) * 1000))
         self.ctrl_cfg = dataclasses.replace(
             self.settings.control,
             command_hz=10.0,
@@ -243,7 +244,7 @@ class MissionManagerStateMachineTest(unittest.TestCase):
         self.store.handle_message(FakeMavMsg("GLOBAL_POSITION_INT", time_boot_ms=2000, lat=129716000, lon=775946000, alt=900000, relative_alt=int(alt_m * 1000), vx=0, vy=0, vz=0, hdg=0))
         self.store.handle_message(FakeMavMsg("ATTITUDE", time_boot_ms=2000, roll=0.0, pitch=0.0, yaw=0.0, rollspeed=0.0, pitchspeed=0.0, yawspeed=0.0))
         self.store.handle_message(FakeMavMsg("EKF_STATUS_REPORT", flags=1 | 2 | 4 | 8 | 16 | 32, velocity_variance=0.01, pos_horiz_variance=0.01, pos_vert_variance=0.01, compass_variance=0.01, terrain_alt_variance=0.0))
-        self.store.handle_message(FakeMavMsg("SYS_STATUS", voltage_battery=15800, current_battery=500, battery_remaining=85, load=200, drop_rate_comm=0, errors_comm=0))
+        self.store.handle_message(FakeMavMsg("SYS_STATUS", voltage_battery=self.healthy_volt_mv, current_battery=500, battery_remaining=85, load=200, drop_rate_comm=0, errors_comm=0))
 
     def _build_manager(self, tmp_dir: str, qr_rule: QrRuleConfig | None = None) -> tuple[MissionManager, StartButtonListener]:
         btn = StartButtonListener(self.mis_cfg, simulate_only=True)

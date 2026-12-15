@@ -1,0 +1,43 @@
+# Offline Autonomous Search-and-Detect Drone Service (DISABLED BY DEFAULT)
+#
+# SAFETY NOTICE:
+# - DO NOT enable this service until ALL Stage 9/10 bench (props-off) and
+#   supervised field checks have passed and competition configs are filled in.
+# - `main.py` NEVER arms or takes off; it stops at READY until pilot TX + button.
+# - `Restart=no` is intentional: an aborted or completed mission must NEVER
+#   auto-restart mid-flight.
+# - Sets DRONE_SYSTEMD_SERVICE=1 so tools/live_preview.py refuses to run under systemd.
+#
+# HOW TO INSTALL & ENABLE (run on Raspberry Pi ONLY when field-ready):
+#   sudo cp /home/drone/autonomous_drone/systemd/drone-mission.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable drone-mission.service
+#   sudo systemctl start drone-mission.service
+#
+# HOW TO DISABLE (recommended for bench / calibration / preview work):
+#   sudo systemctl disable --now drone-mission.service
+#
+# INSPECT LOGS:
+#   journalctl -u drone-mission.service -f
+
+[Unit]
+Description=Offline Autonomous Search-and-Detect Drone Companion Service
+After=multi-user.target local-fs.target
+Wants=local-fs.target
+
+[Service]
+Type=simple
+User=drone
+Group=drone
+WorkingDirectory=/home/drone/autonomous_drone
+Environment=PYTHONUNBUFFERED=1
+Environment=DRONE_SYSTEMD_SERVICE=1
+ExecStart=/home/drone/autonomous_drone/.venv/bin/python -u /home/drone/autonomous_drone/main.py
+Restart=no
+TimeoutStopSec=15
+KillSignal=SIGINT
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

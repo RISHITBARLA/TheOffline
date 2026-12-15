@@ -120,22 +120,44 @@ class MovementController:
         mavlink_cfg: MavlinkConfig,
         boundary: BoundaryManager | None,
         allow_unbounded: bool = False,
+        allow_pending_boundary: bool = False,
+        allow_pending_limits: bool = False,
     ) -> None:
-        if boundary is None and not allow_unbounded:
-            raise ConfigError("MovementController requires a BoundaryManager unless allow_unbounded=True.")
+        if boundary is None and not allow_unbounded and not allow_pending_boundary:
+            raise ConfigError(
+                "MovementController requires a BoundaryManager unless allow_unbounded=True or allow_pending_boundary=True."
+            )
 
-        max_h, max_v, min_alt, max_alt = validate_movement_safety_limits(safety_cfg)
         self._conn = connection
         self._telemetry = telemetry
         self._safety = safety_cfg
         self._control = control_cfg
         self._mav_cfg = mavlink_cfg
         self._boundary = boundary
+        self._allow_unbounded = bool(allow_unbounded)
 
-        self._max_horiz_speed = max_h
-        self._max_vert_speed = max_v
-        self._min_alt_m = min_alt
-        self._max_alt_m = max_alt
+        if allow_pending_limits:
+            try:
+                max_h, max_v, min_alt, max_alt = validate_movement_safety_limits(safety_cfg)
+                self._limits_configured = True
+                self._max_horiz_speed: float | None = max_h
+                self._max_vert_speed: float | None = max_v
+                self._min_alt_m: float | None = min_alt
+                self._max_alt_m: float | None = max_alt
+            except ConfigError:
+                self._limits_configured = False
+                self._max_horiz_speed = None
+                self._max_vert_speed = None
+                self._min_alt_m = None
+                self._max_alt_m = None
+        else:
+            max_h, max_v, min_alt, max_alt = validate_movement_safety_limits(safety_cfg)
+            self._limits_configured = True
+            self._max_horiz_speed = max_h
+            self._max_vert_speed = max_v
+            self._min_alt_m = min_alt
+            self._max_alt_m = max_alt
+
         self._max_yaw_rate_rad_s = math.radians(control_cfg.max_yaw_rate_deg_s)
 
         self._min_send_interval_s = (1.0 / control_cfg.command_hz) * 0.85
@@ -171,6 +193,8 @@ class MovementController:
         """Return None if movement command is allowed, otherwise a rejection reason."""
         if self._emergency_latched:
             return "EMERGENCY latched: mode changed away from GUIDED; controller will not auto-resume."
+        if not self._limits_configured:
+            return "Safety speed/altitude limits are not configured yet; movement blocked."
 
         hb = snap.heartbeat
         if hb is None or snap.heartbeat_age_s is None:
@@ -210,6 +234,11 @@ class MovementController:
         if not all(math.isfinite(val) for val in (vx_fwd, vy_right, vz_down, yaw_rate)):
             LOGGER.warning("Non-finite velocity input detected; forcing zero velocity.")
             return (0.0, 0.0, 0.0, 0.0, True, False)
+
+        assert self._max_horiz_speed is not None
+        assert self._max_vert_speed is not None
+        assert self._min_alt_m is not None
+        assert self._max_alt_m is not None
 
         speed_clamped = False
         horiz_norm = math.hypot(vx_fwd, vy_right)
@@ -280,10 +309,12 @@ class MovementController:
         snap: TelemetrySnapshot,
     ) -> tuple[bool, str]:
         """Verify current position & lookahead trajectory remain inside safe boundary."""
-        if self._boundary is None:
-            return (True, "")
         if abs(vx_fwd) < 1e-6 and abs(vy_right) < 1e-6:
             return (True, "")
+        if self._boundary is None:
+            if self._allow_unbounded:
+                return (True, "")
+            return (False, "No geofence boundary configured yet; holding zero velocity.")
 
         pos = snap.position
         yaw_rad = _extract_yaw_rad(snap)
@@ -434,6 +465,7 @@ class MovementController:
         de = target_east_m - pos.east_m
         horiz_dist = math.hypot(dn, de)
 
+        assert self._max_horiz_speed is not None
         desired_speed = min(
             self._max_horiz_speed,
             cruise_speed_mps if cruise_speed_mps is not None else self._max_horiz_speed,
@@ -489,4 +521,62 @@ class MovementController:
         self._last_vx = 0.0
         self._last_vy = 0.0
         self._last_vz = 0.0
+        return True
+
+    def request_rtl(self) -> bool:
+        """Hand control to Pixhawk hardware RTL (mode 6) and latch permanent EMERGENCY stop.
+
+        Never switches back to GUIDED; stops all Pi velocity commands so Pixhawk
+        flies home and lands uncontested.
+        """
+        snap = self._telemetry.get_snapshot()
+        if snap.heartbeat is None or snap.heartbeat_age_s is None:
+            LOGGER.error("Cannot send RTL: no autopilot heartbeat.")
+            return False
+        if snap.heartbeat_age_s > self._mav_cfg.heartbeat_timeout_s:
+            LOGGER.error("Cannot send RTL: autopilot heartbeat stale (%.2fs).", snap.heartbeat_age_s)
+            return False
+        LOGGER.warning("Requesting Pixhawk RTL (MAV_CMD_DO_SET_MODE -> RTL) and latching Pi EMERGENCY stop...")
+        self._conn.send_rtl_command()
+        self._emergency_latched = True
+        self._guided_session_active = False
+        self._last_vx = 0.0
+        self._last_vy = 0.0
+        self._last_vz = 0.0
+        return True
+
+    def set_boundary(self, boundary: BoundaryManager | None) -> None:
+        """Replace BoundaryManager ONLY when disarmed and not in an active Guided session."""
+        snap = self._telemetry.get_snapshot()
+        if self._guided_session_active or (snap.heartbeat is not None and snap.heartbeat.armed):
+            raise RuntimeError("Refusing to change geofence boundary while aircraft is armed or actively guided.")
+        self._boundary = boundary
+
+    def update_safety_limits_disarmed(self, safety_cfg: SafetyConfig) -> None:
+        """Update speed & altitude limits ONLY while disarmed and not actively guided."""
+        snap = self._telemetry.get_snapshot()
+        if self._guided_session_active or (snap.heartbeat is not None and snap.heartbeat.armed):
+            raise RuntimeError("Refusing to change speed/altitude limits while aircraft is armed or actively guided.")
+        max_h, max_v, min_alt, max_alt = validate_movement_safety_limits(safety_cfg)
+        self._safety = safety_cfg
+        self._max_horiz_speed = max_h
+        self._max_vert_speed = max_v
+        self._min_alt_m = min_alt
+        self._max_alt_m = max_alt
+        self._limits_configured = True
+
+    def request_disarmed_mode(self, mode_name: str) -> bool:
+        """Switch Pixhawk to a manual bench mode (STABILIZE/ALT_HOLD/LOITER) ONLY while DISARMED."""
+        snap = self._telemetry.get_snapshot()
+        if snap.heartbeat is None or snap.heartbeat_age_s is None:
+            LOGGER.error("Cannot switch mode: no autopilot heartbeat.")
+            return False
+        if snap.heartbeat_age_s > self._mav_cfg.heartbeat_timeout_s:
+            LOGGER.error("Cannot switch mode: autopilot heartbeat stale (%.2fs).", snap.heartbeat_age_s)
+            return False
+        if snap.heartbeat.armed or self._guided_session_active:
+            LOGGER.error("Refused mode switch to %s: aircraft is armed or in active GUIDED session.", mode_name)
+            return False
+        self._conn.send_manual_mode_disarmed(mode_name)
+        LOGGER.info("Requested disarmed manual mode %s via MAVLink.", mode_name.strip().upper())
         return True

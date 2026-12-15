@@ -8,6 +8,7 @@ the Raspberry Pi without any OS-specific path assumptions.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -165,6 +166,24 @@ class SafetyConfig:
     gps_loss_grace_s: float
     battery_low_grace_s: float
     telemetry_stale_timeout_s: float
+    battery_cells: int | None = None
+    battery_capacity_mah: int | None = None
+    battery_reserve_cell_v: float = 3.5
+    battery_full_cell_v: float = 4.2
+
+    @property
+    def battery_full_voltage_v(self) -> float | None:
+        """Estimated full-charge pack voltage (V) derived from battery_cells."""
+        if self.battery_cells is None:
+            return None
+        return round(self.battery_cells * self.battery_full_cell_v, 2)
+
+    @property
+    def battery_nominal_voltage_v(self) -> float | None:
+        """Estimated nominal pack voltage (3.7 V/cell) derived from battery_cells."""
+        if self.battery_cells is None:
+            return None
+        return round(self.battery_cells * 3.7, 2)
 
 
 @dataclass(frozen=True)
@@ -282,6 +301,21 @@ class MissionConfig:
     qr_scan_altitude_m: float | None
     qr_max_scan_attempts: int
     return_home_before_land: bool
+    status_indicator_enabled: bool = True
+    status_led_gpio: int | None = 27
+    status_buzzer_gpio: int | None = 22
+    status_buzzer_active_high: bool = True
+    recorder_enabled: bool = True
+    recorder_format: str = "jpeg"
+    recorder_fps: float = 5.0
+    recorder_jpeg_quality: int = 80
+    recorder_queue_size: int = 4
+    web_gcs_enabled: bool = True
+    web_gcs_host: str = "0.0.0.0"
+    web_gcs_port: int = 8080
+    web_gcs_fps: float = 5.0
+    web_gcs_jpeg_quality: int = 55
+    web_gcs_max_width: int = 400
 
 
 @dataclass(frozen=True)
@@ -424,6 +458,29 @@ def load_settings(
         telemetry_rates_hz=telemetry_rates,
     )
 
+    battery_cells = _optional_int(safe_raw, "battery_cells", "safety")
+    if battery_cells is not None and not (1 <= battery_cells <= 12):
+        raise ConfigError("'safety.battery_cells' must be an integer between 1 and 12 or null.")
+
+    battery_capacity_mah = _optional_int(safe_raw, "battery_capacity_mah", "safety")
+    if battery_capacity_mah is not None and battery_capacity_mah <= 0:
+        raise ConfigError("'safety.battery_capacity_mah' must be > 0 when provided.")
+
+    reserve_cell_v = _optional_float(safe_raw, "battery_reserve_cell_v", "safety")
+    reserve_cell_v = 3.5 if reserve_cell_v is None else reserve_cell_v
+    full_cell_v = _optional_float(safe_raw, "battery_full_cell_v", "safety")
+    full_cell_v = 4.2 if full_cell_v is None else full_cell_v
+    if reserve_cell_v <= 0.0 or full_cell_v <= reserve_cell_v:
+        raise ConfigError("'safety.battery_full_cell_v' must be > 'safety.battery_reserve_cell_v' > 0.")
+
+    explicit_min_batt_v = _optional_float(safe_raw, "min_battery_voltage_v", "safety")
+    if explicit_min_batt_v is not None:
+        derived_min_batt_v: float | None = explicit_min_batt_v
+    elif battery_cells is not None:
+        derived_min_batt_v = round(battery_cells * reserve_cell_v, 2)
+    else:
+        derived_min_batt_v = None
+
     safety_cfg = SafetyConfig(
         require_guided_mode=require_guided,
         guided_mode_name=_require_non_empty_str(safe_raw, "guided_mode_name", "safety"),
@@ -431,7 +488,11 @@ def load_settings(
         max_vertical_speed_mps=_optional_float(safe_raw, "max_vertical_speed_mps", "safety"),
         min_altitude_m=_optional_float(safe_raw, "min_altitude_m", "safety"),
         max_altitude_m=_optional_float(safe_raw, "max_altitude_m", "safety"),
-        min_battery_voltage_v=_optional_float(safe_raw, "min_battery_voltage_v", "safety"),
+        battery_cells=battery_cells,
+        battery_capacity_mah=battery_capacity_mah,
+        battery_reserve_cell_v=reserve_cell_v,
+        battery_full_cell_v=full_cell_v,
+        min_battery_voltage_v=derived_min_batt_v,
         min_battery_remaining_pct=_optional_int(safe_raw, "min_battery_remaining_pct", "safety"),
         min_gps_fix_type=_require_positive_int(safe_raw, "min_gps_fix_type", "safety"),
         min_satellites=_require_positive_int(safe_raw, "min_satellites", "safety"),
@@ -565,12 +626,75 @@ def load_settings(
         max_search_time_s=_optional_float(nav_raw, "max_search_time_s", "navigation"),
     )
 
+    status_ind_enabled = mis_raw.get("status_indicator_enabled", True)
+    status_buzzer_active_high = mis_raw.get("status_buzzer_active_high", True)
+    if not isinstance(status_ind_enabled, bool) or not isinstance(status_buzzer_active_high, bool):
+        raise ConfigError("'mission.status_indicator_enabled' and 'status_buzzer_active_high' must be booleans.")
+
+    led_gpio = _optional_int(mis_raw, "status_led_gpio", "mission")
+    if led_gpio is not None and led_gpio < 0:
+        raise ConfigError("'mission.status_led_gpio' must be >= 0 or null.")
+
+    buzzer_gpio = _optional_int(mis_raw, "status_buzzer_gpio", "mission")
+    if buzzer_gpio is not None and buzzer_gpio < 0:
+        raise ConfigError("'mission.status_buzzer_gpio' must be >= 0 or null.")
+
+    rec_enabled = mis_raw.get("recorder_enabled", True)
+    if not isinstance(rec_enabled, bool):
+        raise ConfigError("'mission.recorder_enabled' must be a boolean.")
+    rec_format = str(mis_raw.get("recorder_format", "jpeg")).strip().lower()
+    if rec_format not in {"jpeg", "avi"}:
+        raise ConfigError("'mission.recorder_format' must be 'jpeg' or 'avi'.")
+    rec_fps = mis_raw.get("recorder_fps", 5.0)
+    if isinstance(rec_fps, bool) or not isinstance(rec_fps, (int, float)) or rec_fps <= 0:
+        raise ConfigError("'mission.recorder_fps' must be > 0.")
+    rec_quality = mis_raw.get("recorder_jpeg_quality", 80)
+    if isinstance(rec_quality, bool) or not isinstance(rec_quality, int) or not (10 <= rec_quality <= 100):
+        raise ConfigError("'mission.recorder_jpeg_quality' must be an integer in [10, 100].")
+    rec_qsize = mis_raw.get("recorder_queue_size", 4)
+    if isinstance(rec_qsize, bool) or not isinstance(rec_qsize, int) or rec_qsize < 1:
+        raise ConfigError("'mission.recorder_queue_size' must be an integer >= 1.")
+
+    web_gcs_enabled = mis_raw.get("web_gcs_enabled", True)
+    if not isinstance(web_gcs_enabled, bool):
+        raise ConfigError("'mission.web_gcs_enabled' must be a boolean.")
+    web_gcs_host = str(mis_raw.get("web_gcs_host", "0.0.0.0")).strip()
+    if not web_gcs_host:
+        raise ConfigError("'mission.web_gcs_host' cannot be empty.")
+    web_gcs_port = mis_raw.get("web_gcs_port", 8080)
+    if isinstance(web_gcs_port, bool) or not isinstance(web_gcs_port, int) or not (1 <= web_gcs_port <= 65535):
+        raise ConfigError("'mission.web_gcs_port' must be an integer in [1, 65535].")
+    web_gcs_fps = mis_raw.get("web_gcs_fps", 5.0)
+    if isinstance(web_gcs_fps, bool) or not isinstance(web_gcs_fps, (int, float)) or web_gcs_fps <= 0:
+        raise ConfigError("'mission.web_gcs_fps' must be > 0.")
+    web_gcs_jpeg_quality = mis_raw.get("web_gcs_jpeg_quality", 55)
+    if isinstance(web_gcs_jpeg_quality, bool) or not isinstance(web_gcs_jpeg_quality, int) or not (10 <= web_gcs_jpeg_quality <= 100):
+        raise ConfigError("'mission.web_gcs_jpeg_quality' must be an integer in [10, 100].")
+    web_gcs_max_width = mis_raw.get("web_gcs_max_width", 400)
+    if isinstance(web_gcs_max_width, bool) or not isinstance(web_gcs_max_width, int) or web_gcs_max_width < 160:
+        raise ConfigError("'mission.web_gcs_max_width' must be an integer >= 160.")
+
     mission_cfg = MissionConfig(
         control_loop_hz=_require_positive_number(mis_raw, "control_loop_hz", "mission"),
         start_button_gpio=_require_positive_int(mis_raw, "start_button_gpio", "mission"),
         start_button_hold_s=_require_positive_number(mis_raw, "start_button_hold_s", "mission"),
         start_button_pull_up=btn_pull_up,
         start_button_bounce_s=_require_positive_number(mis_raw, "start_button_bounce_s", "mission"),
+        status_indicator_enabled=status_ind_enabled,
+        status_led_gpio=led_gpio if "status_led_gpio" in mis_raw else 27,
+        status_buzzer_gpio=buzzer_gpio if "status_buzzer_gpio" in mis_raw else 22,
+        status_buzzer_active_high=status_buzzer_active_high,
+        recorder_enabled=rec_enabled,
+        recorder_format=rec_format,
+        recorder_fps=float(rec_fps),
+        recorder_jpeg_quality=rec_quality,
+        recorder_queue_size=rec_qsize,
+        web_gcs_enabled=web_gcs_enabled,
+        web_gcs_host=web_gcs_host,
+        web_gcs_port=web_gcs_port,
+        web_gcs_fps=float(web_gcs_fps),
+        web_gcs_jpeg_quality=web_gcs_jpeg_quality,
+        web_gcs_max_width=web_gcs_max_width,
         results_dir=resolve_project_path(
             _require_non_empty_str(mis_raw, "results_dir", "mission"), root
         ),
@@ -607,3 +731,113 @@ def load_secondary_configs(settings: AppSettings) -> dict[str, dict[str, Any]]:
         "qr_rule": load_json_file(settings.project.qr_rule_config),
         "camera_calib": load_json_file(settings.project.camera_calib_config),
     }
+
+
+def find_pending_competition_configs(
+    settings: AppSettings,
+    secondary: dict[str, dict[str, Any]] | None = None,
+    check_secondary: bool = True,
+) -> list[str]:
+    """Return human-readable errors for any competition config values still null/invalid.
+
+    Refuses READY until boundary, QR extraction regex, altitude limits, and speed limits
+    are explicitly configured and mutually consistent.
+    """
+    missing: list[str] = []
+
+    if check_secondary:
+        sec = secondary if secondary is not None else load_secondary_configs(settings)
+        b_raw = sec.get("boundary", {})
+        shape = b_raw.get("shape")
+        if shape is None:
+            missing.append("config/boundary.json -> shape ('polygon' or 'circle' is still null)")
+        elif shape == "polygon":
+            verts = (b_raw.get("polygon") or {}).get("vertices")
+            if not isinstance(verts, list) or len(verts) < 3:
+                missing.append("config/boundary.json -> polygon.vertices needs >= 3 [lat, lon] points")
+        elif shape == "circle":
+            circ = b_raw.get("circle") or {}
+            if circ.get("center_lat") is None or circ.get("center_lon") is None or not circ.get("radius_m"):
+                missing.append("config/boundary.json -> circle center_lat/center_lon/radius_m incomplete")
+        else:
+            missing.append(f"config/boundary.json -> invalid shape {shape!r}")
+
+        q_raw = sec.get("qr_rule", {})
+        regex_val = q_raw.get("regex")
+        if regex_val is None or not str(regex_val).strip():
+            missing.append("config/qr_rule.json -> regex (two-digit extraction pattern is still null)")
+        else:
+            try:
+                re.compile(str(regex_val))
+            except re.error as exc:
+                missing.append(f"config/qr_rule.json -> invalid regex ({exc})")
+
+    safe = settings.safety
+    if safe.max_horizontal_speed_mps is None or safe.max_horizontal_speed_mps <= 0:
+        missing.append("config/settings.json -> safety.max_horizontal_speed_mps is null or <= 0")
+    if safe.max_vertical_speed_mps is None or safe.max_vertical_speed_mps <= 0:
+        missing.append("config/settings.json -> safety.max_vertical_speed_mps is null or <= 0")
+    if safe.min_altitude_m is None or safe.min_altitude_m <= 0:
+        missing.append("config/settings.json -> safety.min_altitude_m is null or <= 0")
+    if safe.max_altitude_m is None or safe.max_altitude_m <= 0:
+        missing.append("config/settings.json -> safety.max_altitude_m is null or <= 0")
+    if (
+        safe.min_altitude_m is not None
+        and safe.max_altitude_m is not None
+        and safe.max_altitude_m <= safe.min_altitude_m
+    ):
+        missing.append("config/settings.json -> safety.max_altitude_m must be > safety.min_altitude_m")
+    if safe.min_battery_voltage_v is None or safe.min_battery_voltage_v <= 0:
+        missing.append("config/settings.json -> safety.min_battery_voltage_v (or battery_cells) is null")
+
+    nav = settings.navigation
+    if nav.boundary_margin_m is None or nav.boundary_margin_m < 0:
+        missing.append("config/settings.json -> navigation.boundary_margin_m is null or < 0")
+    if nav.search_altitude_m is None or nav.search_altitude_m <= 0:
+        missing.append("config/settings.json -> navigation.search_altitude_m is null or <= 0")
+    if (
+        nav.search_altitude_m is not None
+        and safe.min_altitude_m is not None
+        and safe.max_altitude_m is not None
+        and not (safe.min_altitude_m <= nav.search_altitude_m <= safe.max_altitude_m)
+    ):
+        missing.append(
+            "config/settings.json -> navigation.search_altitude_m must lie within [min_altitude_m, max_altitude_m]"
+        )
+    if nav.search_speed_mps is None or nav.search_speed_mps <= 0:
+        missing.append("config/settings.json -> navigation.search_speed_mps is null or <= 0")
+    if (
+        nav.search_speed_mps is not None
+        and safe.max_horizontal_speed_mps is not None
+        and nav.search_speed_mps > safe.max_horizontal_speed_mps
+    ):
+        missing.append(
+            "config/settings.json -> navigation.search_speed_mps cannot exceed safety.max_horizontal_speed_mps"
+        )
+
+    qr_alt = settings.mission.qr_scan_altitude_m
+    if qr_alt is not None and safe.min_altitude_m is not None and safe.max_altitude_m is not None:
+        if not (safe.min_altitude_m <= qr_alt <= safe.max_altitude_m):
+            missing.append(
+                "config/settings.json -> mission.qr_scan_altitude_m must lie within [min_altitude_m, max_altitude_m]"
+            )
+
+    return missing
+
+
+def validate_competition_ready_config(
+    settings: AppSettings,
+    secondary: dict[str, dict[str, Any]] | None = None,
+    check_secondary: bool = True,
+) -> None:
+    """Raise ConfigError listing all null/invalid competition parameters."""
+    missing = find_pending_competition_configs(
+        settings,
+        secondary=secondary,
+        check_secondary=check_secondary,
+    )
+    if missing:
+        bullet_list = "\n  - ".join(missing)
+        raise ConfigError(
+            "Refusing to enter READY while competition config values are unset or invalid:\n  - " + bullet_list
+        )

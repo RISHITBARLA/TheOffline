@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from core.config_loader import load_settings
-from tools.live_preview import PreviewPipeline, annotate_preview_frame
+from core.runtime_lock import acquire_mission_lock, release_mission_lock
+from tools.live_preview import PreviewPipeline, annotate_preview_frame, check_bench_preview_allowed
 from vision.box_detection import BoxCandidate, ConfirmedBoxResult
 from vision.camera import CapturedFrame
 from vision.qr_scanner import QRDecodeResult
@@ -105,6 +108,37 @@ class LivePreviewTest(unittest.TestCase):
         self.assertEqual(result["payload"], "STILL-99")
         self.assertEqual(result["width"], 4056)
         self.assertEqual(result["height"], 3040)
+
+    def test_refuses_when_mission_manager_running_or_under_systemd(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_path = Path(tmp) / "mission_active.lock"
+
+            ok_idle, _ = check_bench_preview_allowed(lock_path, env={}, is_tty=True)
+            self.assertTrue(ok_idle)
+
+            # Active mission lock belonging to current live PID must refuse
+            acquire_mission_lock(lock_path)
+            try:
+                ok_active, msg_active = check_bench_preview_allowed(lock_path, env={}, is_tty=True)
+                self.assertFalse(ok_active)
+                self.assertIn("MissionManager is currently running", msg_active)
+            finally:
+                release_mission_lock(lock_path)
+
+            # Dead/stale PID lock must not brick bench preview
+            lock_path.write_text('{"pid": 99999999}', encoding="utf-8")
+            ok_stale, _ = check_bench_preview_allowed(lock_path, env={}, is_tty=True)
+            self.assertTrue(ok_stale)
+
+            # Running under systemd environment variables must refuse
+            for bad_env, tty_flag in (
+                ({"DRONE_SYSTEMD_SERVICE": "1"}, True),
+                ({"SYSTEMD_EXEC_PID": "1234"}, True),
+                ({"INVOCATION_ID": "deadbeef"}, False),
+            ):
+                ok_sys, msg_sys = check_bench_preview_allowed(lock_path, env=bad_env, is_tty=tty_flag)
+                self.assertFalse(ok_sys)
+                self.assertIn("systemd", msg_sys)
 
 
 if __name__ == "__main__":

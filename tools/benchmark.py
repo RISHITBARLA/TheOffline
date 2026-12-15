@@ -116,7 +116,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     run_log = setup_logging(settings.logging, run_tag="benchmark")
-    detector = create_box_detector(settings.vision)
+    detector = create_box_detector(settings.vision, calib_path=settings.project.camera_calib_config)
     tracker = BoxConfirmationTracker(
         required_hits=settings.vision.confirmation_frames,
         window_size=settings.vision.confirmation_window,

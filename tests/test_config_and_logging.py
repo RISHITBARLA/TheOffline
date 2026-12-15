@@ -23,10 +23,21 @@ class ConfigAndLoggingTest(unittest.TestCase):
         self.assertTrue(settings.safety.require_guided_mode)
         self.assertIn("GLOBAL_POSITION_INT", settings.mavlink.telemetry_rates_hz)
         self.assertIn("EKF_STATUS_REPORT", settings.mavlink.telemetry_rates_hz)
+        self.assertEqual(settings.safety.battery_cells, 3)
+        self.assertEqual(settings.safety.battery_capacity_mah, 5200)
+        self.assertAlmostEqual(settings.safety.min_battery_voltage_v or 0.0, 10.5, places=2)
+        self.assertAlmostEqual(settings.safety.battery_full_voltage_v or 0.0, 12.6, places=2)
+        self.assertEqual(settings.safety.max_horizontal_speed_mps, 3.0)
+        self.assertEqual(settings.safety.max_vertical_speed_mps, 1.5)
+        self.assertEqual(settings.safety.min_altitude_m, 1.5)
+        self.assertEqual(settings.safety.max_altitude_m, 20.0)
+        self.assertEqual(settings.navigation.boundary_margin_m, 2.0)
+        self.assertEqual(settings.navigation.search_altitude_m, 4.0)
+        self.assertEqual(settings.navigation.search_speed_mps, 2.0)
 
         secondary = load_secondary_configs(settings)
         self.assertIsNone(secondary["boundary"]["shape"])
-        self.assertIsNone(secondary["qr_rule"]["regex"])
+        self.assertEqual(secondary["qr_rule"]["regex"], r"^(\d{2})$")
         self.assertIsNone(secondary["camera_calib"]["camera_matrix"])
 
     def test_rejects_non_offline_or_disabled_guided_guard(self) -> None:

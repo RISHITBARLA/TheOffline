@@ -358,6 +358,34 @@ class QRScanner:
 
         crop = image[y0:y1, x0:x1]
         res = self.scan_frame(crop)
+        if res is None and cv2 is not None and hasattr(crop, "dtype"):
+            # Oblique perspective views compress one axis; deskew vertically/horizontally cleanly
+            crop_h, crop_w = int(crop.shape[0]), int(crop.shape[1])
+            if 16 <= crop_h <= 1200 and 16 <= crop_w <= 1200:
+                for fx, fy, tag in ((1.0, 2.0, "stretch_y"), (1.7, 1.0, "stretch_x")):
+                    stretched = cv2.resize(crop, None, fx=fx, fy=fy, interpolation=cv2.INTER_CUBIC)
+                    s_res = self.scan_frame(stretched)
+                    if s_res is not None:
+                        s_bbox = (
+                            (
+                                int(round(s_res.bbox[0] / fx)),
+                                int(round(s_res.bbox[1] / fy)),
+                                max(1, int(round(s_res.bbox[2] / fx))),
+                                max(1, int(round(s_res.bbox[3] / fy))),
+                            )
+                            if s_res.bbox is not None
+                            else None
+                        )
+                        s_poly = [(int(round(px / fx)), int(round(py / fy))) for px, py in s_res.polygon]
+                        res = QRDecodeResult(
+                            payload=s_res.payload,
+                            decoder=s_res.decoder,
+                            variant=f"{s_res.variant}_{tag}",
+                            bbox=s_bbox,
+                            polygon=s_poly,
+                            decode_time_ms=s_res.decode_time_ms,
+                        )
+                        break
         if res is None:
             return None
 

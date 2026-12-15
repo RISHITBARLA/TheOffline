@@ -42,12 +42,15 @@ class FailsafeWatchdogTest(unittest.TestCase):
             min_gps_fix_type=3,
             min_satellites=6,
             max_hdop=2.0,
-            min_battery_voltage_v=14.0,
             min_battery_remaining_pct=20,
             gps_loss_grace_s=1.0,
             battery_low_grace_s=1.0,
             telemetry_stale_timeout_s=2.0,
         )
+        assert self.safety_cfg.min_battery_voltage_v is not None
+        assert self.safety_cfg.battery_full_voltage_v is not None
+        self.healthy_volt_mv = int(round((self.safety_cfg.battery_full_voltage_v - 0.2) * 1000))
+        self.low_volt_mv = int(round((self.safety_cfg.min_battery_voltage_v - 0.5) * 1000))
         self.store = TelemetryStore(target_system=1)
         self._push_healthy()
 
@@ -57,10 +60,12 @@ class FailsafeWatchdogTest(unittest.TestCase):
         fix_type: int = 3,
         sats: int = 10,
         hdop: float = 1.0,
-        volt_mv: int = 15800,
+        volt_mv: int | None = None,
         rem_pct: int = 80,
         ekf_flags: int = 1 | 2 | 4 | 8 | 16 | 32,
     ) -> None:
+        if volt_mv is None:
+            volt_mv = self.healthy_volt_mv
         mode_map = {"STABILIZE": 0, "GUIDED": 4, "LOITER": 5, "RTL": 6, "LAND": 9}
         self.store.handle_message(
             FakeMavMsg("HEARTBEAT", src_sys=1, type=2, autopilot=3, base_mode=0x80, custom_mode=mode_map[mode], system_status=4)
@@ -126,13 +131,22 @@ class FailsafeWatchdogTest(unittest.TestCase):
 
     def test_low_battery_debounces_and_triggers_hold_and_land(self) -> None:
         wd = FailsafeWatchdog(self.safety_cfg, self.mav_cfg)
-        self._push_healthy(volt_mv=13500, rem_pct=15)
+        self._push_healthy(volt_mv=self.low_volt_mv, rem_pct=15)
         t0 = time.monotonic()
         self.assertFalse(wd.evaluate(self.store.get_snapshot(), MissionState.SEARCHING, now_mono=t0).triggered)
         dec = wd.evaluate(self.store.get_snapshot(), MissionState.SEARCHING, now_mono=t0 + 1.1)
         self.assertTrue(dec.triggered)
         self.assertEqual(dec.reason, FailsafeReason.LOW_BATTERY)
         self.assertEqual(dec.action, FailsafeAction.HOLD_AND_LAND)
+
+    def test_sitl_helper_rejects_non_sitl_ports(self) -> None:
+        from tools.sim_only.sitl_helper import SitlOnlyError, validate_sitl_port
+
+        validate_sitl_port("tcp:127.0.0.1:5762")
+        validate_sitl_port("udp:127.0.0.1:14550")
+        for bad_port in ("/dev/serial0", "/dev/ttyAMA0", "udp:192.168.26.28:14550", "tcp:10.0.0.5:5762", "tcp:127.0.0.1.evil:5762"):
+            with self.assertRaises(SitlOnlyError):
+                validate_sitl_port(bad_port)
 
     def test_watchdog_wired_into_mission_manager_transitions_to_failsafe(self) -> None:
         safety = dataclasses.replace(
@@ -184,8 +198,8 @@ class FailsafeWatchdogTest(unittest.TestCase):
                 btn.trigger_simulated_hold()
                 self.assertEqual(mgr.step(), MissionState.SEARCHING)
 
-                # Trigger low battery past grace period
-                self._push_healthy(volt_mv=13200, rem_pct=10)
+                # Trigger low battery past grace period (derived from config battery_cells)
+                self._push_healthy(volt_mv=self.low_volt_mv, rem_pct=10)
                 mgr.step()
                 time.sleep(0.08)
                 self.assertEqual(mgr.step(), MissionState.FAILSAFE)

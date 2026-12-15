@@ -220,6 +220,24 @@ class AutopilotVersionState:
 
 
 @dataclass(frozen=True)
+class RcChannelsState:
+    """Latest PWM values from MAVLink RC_CHANNELS (read-only TX diagnostics)."""
+
+    chancount: int
+    channels_raw: tuple[int, ...]
+    rssi: int | None
+    timestamp_mono: float
+
+    @property
+    def chan3_throttle_us(self) -> int | None:
+        return self.channels_raw[2] if len(self.channels_raw) >= 3 else None
+
+    @property
+    def chan5_mode_us(self) -> int | None:
+        return self.channels_raw[4] if len(self.channels_raw) >= 5 else None
+
+
+@dataclass(frozen=True)
 class TelemetrySnapshot:
     """Consistent, thread-safe snapshot of all latest telemetry fields."""
 
@@ -233,6 +251,7 @@ class TelemetrySnapshot:
     autopilot_version: AutopilotVersionState | None
     last_statustext: str | None
     message_counts: dict[str, int] = field(default_factory=dict)
+    rc: RcChannelsState | None = None
 
     @property
     def heartbeat_age_s(self) -> float | None:
@@ -266,6 +285,7 @@ class TelemetryStore:
         self._battery: BatteryState | None = None
         self._ekf: EkfState | None = None
         self._autopilot_version: AutopilotVersionState | None = None
+        self._rc: RcChannelsState | None = None
         self._statustexts: deque[str] = deque(maxlen=20)
         self._counts: Counter[str] = Counter()
 
@@ -307,6 +327,8 @@ class TelemetryStore:
             self._handle_system_time(msg)
         elif msg_type == "AUTOPILOT_VERSION":
             self._handle_autopilot_version(msg, now_mono)
+        elif msg_type == "RC_CHANNELS":
+            self._handle_rc_channels(msg, now_mono)
         elif msg_type == "STATUSTEXT":
             self._handle_statustext(msg)
 
@@ -494,6 +516,18 @@ class TelemetryStore:
         with self._lock:
             self._autopilot_version = info
 
+    def _handle_rc_channels(self, msg: Any, now_mono: float) -> None:
+        raw_vals = tuple(int(getattr(msg, f"chan{i}_raw", 0)) for i in range(1, 9))
+        rssi_raw = int(getattr(msg, "rssi", 255))
+        rc = RcChannelsState(
+            chancount=int(getattr(msg, "chancount", 0)),
+            channels_raw=raw_vals,
+            rssi=None if rssi_raw == 255 else rssi_raw,
+            timestamp_mono=now_mono,
+        )
+        with self._lock:
+            self._rc = rc
+
     def _handle_statustext(self, msg: Any) -> None:
         text = _decode_statustext(getattr(msg, "text", ""))
         severity = int(getattr(msg, "severity", 6))
@@ -521,6 +555,7 @@ class TelemetryStore:
                 autopilot_version=self._autopilot_version,
                 last_statustext=self._statustexts[-1] if self._statustexts else None,
                 message_counts=dict(self._counts),
+                rc=self._rc,
             )
 
     def get_mode(self) -> str | None:
@@ -558,6 +593,11 @@ class TelemetryStore:
         with self._lock:
             return self._ekf
 
+    def get_rc(self) -> RcChannelsState | None:
+        """Return latest RC_CHANNELS PWM snapshot."""
+        with self._lock:
+            return self._rc
+
     def heartbeat_age_s(self) -> float | None:
         """Return seconds since last autopilot heartbeat, or None if unseen."""
         with self._lock:
@@ -579,10 +619,12 @@ class TelemetryService:
         connection: PixhawkConnection,
         config: MavlinkConfig,
         store: TelemetryStore | None = None,
+        enable_gcs_heartbeat: bool = True,
     ) -> None:
         self._connection = connection
         self._config = config
         self.store = store if store is not None else TelemetryStore()
+        self._enable_gcs_heartbeat = enable_gcs_heartbeat
         self._stop_event = threading.Event()
         self._rx_thread: threading.Thread | None = None
         self._hb_thread: threading.Thread | None = None
@@ -612,14 +654,18 @@ class TelemetryService:
             name="mavlink-rx",
             daemon=True,
         )
-        self._hb_thread = threading.Thread(
-            target=self._gcs_heartbeat_loop,
-            name="mavlink-gcs-hb",
-            daemon=True,
-        )
         self._rx_thread.start()
-        self._hb_thread.start()
-        LOGGER.info("TelemetryService started (GCS heartbeat=%.1f Hz).", self._config.gcs_heartbeat_hz)
+        if self._enable_gcs_heartbeat:
+            self._hb_thread = threading.Thread(
+                target=self._gcs_heartbeat_loop,
+                name="mavlink-gcs-hb",
+                daemon=True,
+            )
+            self._hb_thread.start()
+            LOGGER.info("TelemetryService started (GCS heartbeat=%.1f Hz).", self._config.gcs_heartbeat_hz)
+        else:
+            self._hb_thread = None
+            LOGGER.info("TelemetryService started (RX-only; GCS heartbeat disabled).")
 
     def stop(self, join_timeout_s: float = 2.0) -> None:
         """Signal background threads to stop and wait cleanly for exit."""

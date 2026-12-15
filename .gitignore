@@ -13,6 +13,16 @@ logs/*
 !logs/.gitkeep
 results/*
 !results/.gitkeep
+data/map_tiles/*
+!data/map_tiles/.gitkeep
+data/box_photos/positives/*
+!data/box_photos/positives/.gitkeep
+data/box_photos/negatives/*
+!data/box_photos/negatives/.gitkeep
+*.onnx
+*.bin
+*.param
+models/box_detector/*.xml
 *.jpg
 *.jpeg
 *.png
@@ -23,6 +33,12 @@ results/*
 *.avi
 *.mp4
 *.h264
+dataset*/
+raw_data/
+raw_captures/
+mined_*/
+runs/
+*.pt
 
 # Temporary / OS files
 .DS_Store

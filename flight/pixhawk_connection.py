@@ -40,8 +40,16 @@ MAV_AUTOPILOT_INVALID = 8
 MAV_STATE_ACTIVE = 4
 MAV_FRAME_BODY_OFFSET_NED = 9
 MAV_CMD_NAV_LAND = 21
+MAV_CMD_DO_SET_MODE = 176
 MAV_CMD_SET_MESSAGE_INTERVAL = 511
 MAV_CMD_REQUEST_MESSAGE = 512
+MAV_MODE_FLAG_CUSTOM_MODE_ENABLED = 1
+ARDUPILOT_CUSTOM_MODE_RTL = 6
+DISARMED_MANUAL_MODES: dict[str, int] = {
+    "STABILIZE": 0,
+    "ALT_HOLD": 2,
+    "LOITER": 5,
+}
 
 # Position target type masks (ArduPilot Copter Guided Mode docs):
 #   Ignore pos (1+2+4=7) + ignore accel (64+128+256=448) + ignore yaw (1024) = 1479
@@ -67,6 +75,7 @@ MESSAGE_NAME_TO_ID: dict[str, int] = {
     "ATTITUDE": 30,
     "LOCAL_POSITION_NED": 32,
     "GLOBAL_POSITION_INT": 33,
+    "RC_CHANNELS": 65,
     "AUTOPILOT_VERSION": 148,
     "EKF_STATUS_REPORT": 193,
 }
@@ -137,6 +146,11 @@ class PixhawkConnection:
         self._endpoint: HeartbeatEndpoint | None = None
         self._last_rx_err_text: str | None = None
         self._last_rx_err_mono: float = 0.0
+
+    @property
+    def port(self) -> str:
+        """Return configured MAVLink URI or serial device path."""
+        return self._config.port
 
     @property
     def is_connected(self) -> bool:
@@ -378,6 +392,28 @@ class PixhawkConnection:
             results[msg_name] = self.request_message_interval(msg_name, rate_hz, on_message=on_message)
         return results
 
+    def send_configured_telemetry_intervals_nonblocking(self) -> None:
+        """Send MAV_CMD_SET_MESSAGE_INTERVAL packets without reading serial RX (thread-safe alongside TelemetryService)."""
+        master = self._require_master()
+        target_sys, target_comp = self._target_ids()
+        for msg_name, rate_hz in self._config.telemetry_rates_hz.items():
+            msg_id = resolve_message_id(msg_name)
+            interval_us = -1.0 if rate_hz <= 0.0 else float(int(round(1_000_000.0 / rate_hz)))
+            with self._tx_lock:
+                master.mav.command_long_send(
+                    target_sys,
+                    target_comp,
+                    MAV_CMD_SET_MESSAGE_INTERVAL,
+                    0,
+                    float(msg_id),
+                    interval_us,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                )
+
     def request_autopilot_version(self) -> None:
         """Send a read-only MAV_CMD_REQUEST_MESSAGE for AUTOPILOT_VERSION (msg 148)."""
         master = self._require_master()
@@ -396,6 +432,19 @@ class PixhawkConnection:
                 0.0,
                 0.0,
                 0.0,
+            )
+
+    def request_param_read(self, param_name: str) -> None:
+        """Send a strictly read-only MAVLink PARAM_REQUEST_READ for `param_name`."""
+        master = self._require_master()
+        target_sys, target_comp = self._target_ids()
+        encoded = param_name.strip().upper().encode("ascii")[:16]
+        with self._tx_lock:
+            master.mav.param_request_read_send(
+                target_sys,
+                target_comp,
+                encoded,
+                -1,
             )
 
     def _target_ids(self) -> tuple[int, int]:
@@ -452,6 +501,57 @@ class PixhawkConnection:
                 0,
                 0.0,
                 0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            )
+
+    def send_rtl_command(self) -> None:
+        """Send MAV_CMD_DO_SET_MODE (176) requesting ArduCopter RTL mode (custom_mode=6).
+
+        Safety: This method ONLY ever requests RTL (never GUIDED, arming, or takeoff).
+        """
+        master = self._require_master()
+        target_sys, target_comp = self._target_ids()
+        with self._tx_lock:
+            master.mav.command_long_send(
+                target_sys,
+                target_comp,
+                MAV_CMD_DO_SET_MODE,
+                0,
+                float(MAV_MODE_FLAG_CUSTOM_MODE_ENABLED),
+                float(ARDUPILOT_CUSTOM_MODE_RTL),
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            )
+
+    def send_manual_mode_disarmed(self, mode_name: str) -> None:
+        """Send MAV_CMD_DO_SET_MODE (176) for STABILIZE, ALT_HOLD, or LOITER only.
+
+        Safety: Explicitly refuses GUIDED or any other mode so software can NEVER
+        switch the autopilot into GUIDED autonomously.
+        """
+        key = mode_name.strip().upper()
+        if key not in DISARMED_MANUAL_MODES:
+            raise ValueError(
+                f"Disarmed mode switch only permits {sorted(DISARMED_MANUAL_MODES)}, refused {mode_name!r}."
+            )
+        custom_mode = DISARMED_MANUAL_MODES[key]
+        master = self._require_master()
+        target_sys, target_comp = self._target_ids()
+        with self._tx_lock:
+            master.mav.command_long_send(
+                target_sys,
+                target_comp,
+                MAV_CMD_DO_SET_MODE,
+                0,
+                float(MAV_MODE_FLAG_CUSTOM_MODE_ENABLED),
+                float(custom_mode),
                 0.0,
                 0.0,
                 0.0,

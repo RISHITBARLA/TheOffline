@@ -1,147 +1,204 @@
 # Autonomous Search-and-Detect Drone (Offline)
 
-Companion computer software for a Raspberry Pi 4 (`drone`) wired to a Pixhawk 2.4.8 (`TELEM2` -> `/dev/serial0`) on an S500 quadcopter running ArduCopter. Everything runs **100% offline** (no internet, no cloud APIs, no runtime downloads).
+Companion computer software for a **Raspberry Pi 4 (`drone`)** wired to a **Pixhawk 2.4.8** (`TELEM2` -> `/dev/serial0`) running **ArduCopter** on an **S500 quadcopter**. Everything runs **100% offline** (no internet, no cloud APIs, no runtime downloads).
+
+> [!CAUTION]
+> **Not flight-ready out of the box.** Default competition configuration files intentionally block `READY` (`exit 2`) until real boundary coordinates, QR rules, speed/altitude limits, camera calibration, props-off bench failsafe checks ([docs/BENCH_TEST_CHECKLIST.md](docs/BENCH_TEST_CHECKLIST.md)), Pixhawk failsafe parameter configuration, and low-altitude tethered tests are completed.
+
+---
 
 ## Non-Negotiable Safety Rules
 
-1. **No motor/ESC/PWM control from the Pi** — Pixhawk handles all flight stabilization.
-2. **Never arm or take off from software** — Pilot arms and takes off with the RC transmitter. A unit test (`tests/test_safety_no_arming.py`) enforces that no arming/takeoff command exists anywhere in the codebase.
-3. **GUIDED mode guard** — Movement commands (added in Stage 7) are only sent while Pixhawk reports `GUIDED`. Any mode switch triggers immediate stop (`EMERGENCY` state).
-4. **Guided velocity-only control** — Uses `SET_POSITION_TARGET_LOCAL_NED` (velocity-only mask, body-offset frame) at 5–10 Hz with speed clamping and boundary checks.
-5. **Non-blocking vision** — Vision runs in its own thread/process, passing results via queue.
-6. **Never disarm mid-air** — Stopping means zero-velocity hold or `LAND`.
-7. **Props-off and SITL first** — Nothing is flight-ready until tested props-off and in ArduPilot SITL.
+1. **No motor/ESC/PWM control from the Pi** — The Pixhawk handles all flight stabilization.
+2. **Never arm or take off from software** — Only the RC pilot arms and climbs. [tests/test_safety_no_arming.py](tests/test_safety_no_arming.py) fails if any arming, takeoff, motor-output, or `rc_channels_override` code exists in runtime folders (`tools/sim_only/` is strictly SITL-gated and explicitly allow-listed by exact path).
+3. **`GUIDED`-mode velocity-only control** — Uses `SET_POSITION_TARGET_LOCAL_NED` (velocity-only type mask, `MAV_FRAME_BODY_OFFSET_NED`) at 5–10 Hz. No preloaded GPS waypoints or position targets.
+4. **Immediate permanent `EMERGENCY` on pilot override** — Leaving `GUIDED` halts commands immediately and latches `EMERGENCY`; software never switches mode back by itself.
+5. **Clamped & boundary-checked motion** — Horizontal speed, vertical speed, altitude floor/ceiling, and inward boundary lookahead are checked before every velocity command; boundary violations command zero velocity.
+6. **Non-blocking architecture** — Camera capture, OpenCV box detection, QR burst scanning, SD-card recording, and LED/buzzer feedback run in daemon threads with bounded queues so nothing blocks the 10 Hz flight-control loop.
+7. **Never disarm mid-air** — Stopping means zero-velocity hold or `LAND`.
 
 ---
 
-## Project Layout (Current: Stages 1–9)
+## Hardware Summary
+
+| Subsystem | Confirmed Configuration |
+|---|---|
+| Airframe & Autopilot | S500 quadcopter, Pixhawk 2.4.8 (`ArduCopter 4.7.2` on real board) |
+| Companion Computer | Raspberry Pi 4 (`drone`, Raspberry Pi OS 64-bit) |
+| MAVLink UART | Pi `/dev/serial0` <-> Pixhawk `TELEM2` (`57600` default in `config/settings.json`; update if `SERIAL2_BAUD` is raised) |
+| Downward Camera | Sony IMX477 + 6 mm CS lens (`~55 x 45` deg FOV, fixed manual focus, `sensor_output_size: [2028, 1520]`, `camera_auto_detect=0` + `dtoverlay=imx477` in `/boot/firmware/config.txt`) |
+| Battery Config | 3S 5200 mAh LiPo (`battery_cells: 3`, `battery_reserve_cell_v: 3.5` -> `10.50 V` reserve, `12.60 V` full) |
+| Operator GPIO | Start button `GPIO17` (`1.0 s` hold), Status LED `GPIO27`, Status buzzer `GPIO22` |
+
+---
+
+## Project Layout (Stages 1–11 Complete)
 
 | File / Folder | Plain-Language Purpose |
 |---|---|
-| `main.py` | Safe startup skeleton that checks config and initializes logging (never arms or flies). |
-| `config/settings.json` | Central config file for UART baud rate, telemetry rates, control loop, camera, vision, navigation, and safety limits (`TODO` marks unknowns). |
-| `config/boundary.json` | Search area boundary in GPS coordinates (`polygon` or `circle`) — `TODO` until competition rules are known. |
-| `config/qr_rule.json` | Regex rule to extract the required 2-digit number from a QR string — `TODO` until format is known. |
-| `config/camera_calib.json` | Camera calibration matrix (`TODO`, populated in later calibration tool). |
-| `core/config_loader.py` | Reads and validates JSON config files and converts relative paths safely for Linux/Pi. |
-| `core/logging_setup.py` | Offline logger using monotonic uptime (`time.monotonic()`), Pixhawk boot/GPS time, and sequential run log files (safe without a Pi battery clock). |
-| `flight/pixhawk_connection.py` | MAVLink link manager: opens `/dev/serial0`, waits for Pixhawk `HEARTBEAT`, sends 1 Hz GCS `HEARTBEAT`, requests telemetry rates, and sends velocity/LAND packets. |
-| `flight/telemetry.py` | Background threads that read MAVLink messages and decode GPS, position, attitude, flight mode, armed status, battery, and EKF health safely. |
-| `flight/movement_controller.py` | Stage 7 Guided-mode velocity controller (`SET_POSITION_TARGET_LOCAL_NED`, `BODY_OFFSET_NED`), speed/altitude clamping, boundary lookahead check, rate limiting, hold, yaw, and permanent EMERGENCY latch if mode leaves `GUIDED`. |
-| `flight/failsafe.py` | Stage 9 Pi-side debounced watchdogs for heartbeat loss, mode override, GPS/EKF quality degradation, telemetry staleness, and low battery reserve. |
-| `navigation/geo.py` | WGS84 GPS-to-local North/East metre conversions, distances, and bearings matching `LOCAL_POSITION_NED`. |
-| `navigation/boundary_manager.py` | Loads polygon or circle GPS boundaries, enforces inward safety margins, and validates safe points/segments/velocity lookahead. |
-| `navigation/coverage_map.py` | Tracks camera ground-footprint grid coverage inside the safe boundary and returns unvisited cells for revisit passes. |
-| `navigation/search_planner.py` | Generates onboard lawn-mower search strips, schedules revisit waypoints, and enforces battery/time budgets and completion criteria. |
-| `vision/camera.py` | Downward IMX477 `Picamera2` wrapper: fast `640x480` detection stream (with optional background queue), on-demand `4056x3040` full-res still capture, and manual exposure support. |
-| `vision/qr_scanner.py` | Multi-variant QR decoder (`pyzbar` first, OpenCV fallback; `gray`, `CLAHE`, `upscale`, `Otsu`), burst voting across frames, and pixels-per-module altitude helper. |
-| `vision/box_detection.py` | Stage 5 classical OpenCV box + white A3 paper detector (with clean `BoxDetector` interface for future YOLO/NCNN), 3-of-5 frame tracker, and pixel-to-ground offset estimator. |
-| `mission/qr_payload_parser.py` | Config-driven two-digit extractor using `config/qr_rule.json` (raises `NotImplementedError` until filled in). |
-| `mission/mission_states.py` | Defines the 14 mission states, allowed transitions, and queue event objects. |
-| `mission/start_button.py` | Reads GPIO17 (`gpiozero.Button`, hold 1 s) and pushes a start event to a queue for the state machine to evaluate. |
-| `mission/result_logger.py` | Crash-safe atomic writer (`flush` + `os.fsync` + `os.replace`) saving raw QR payload, 2 digits, timestamp, GPS/local position, and evidence JPEG to `results/`. |
-| `mission/mission_manager.py` | Non-blocking 10 Hz mission state machine coordinating telemetry, vision thread queue, start button, alignment, async QR burst scanning, and emergency/failsafe stops. |
-| `tools/link_check.py` | Stage 2 standalone diagnostic script to test the Pi <-> Pixhawk link and print live telemetry + message rates. |
-| `tools/camera_test.py` | Stage 3 diagnostic script to stream `640x480`, measure FPS, test manual exposure, save sample frames, and capture a `4056x3040` full-resolution still. |
-| `tools/qr_test.py` | Stage 4 diagnostic script to compute expected QR pixels-per-module by altitude and test live or image-file QR burst decoding. |
-| `tools/benchmark.py` | Stage 5 FPS and latency benchmark script for box detection (synthetic CPU or live camera + QR ROI) on the Pi. |
-| `tools/live_preview.py` | Bench-only LAN MJPEG stream (`http://<pi-ip>:8080`) showing live 640x480 camera video with real-time box/A3 & QR overlays. |
-| `tools/sitl_movement_test.py` | Stage 7 ArduPilot SITL movement test script (pilot arms/takes off in MAVProxy; script verifies clamping, hold, yaw, and boundary stop). |
-| `tools/sitl_failsafe_scenarios.py` | Stage 9 ArduPilot SITL test runner for all 7 failure modes (`boundary_reached`, `low_battery`, `gps_failure`, `pi_crash`, `mavlink_loss`, `rc_loss`, `pilot_override`). |
-| `tests/` | Automated unit and safety tests (including the no-arming enforcement test). |
-| `logs/`, `results/` | Runtime log files and saved mission results. |
-| `models/box_detector/`, `systemd/` | Package structure prepared for future NCNN model and Stage 10 systemd service. |
+| `main.py` | Full autonomous mission runner (`--check-config`, `--validate-ready`, `--gcs-setup`, `--standby-geofence`, `--gcs-port`, `--no-web-gcs`, `--simulate-gpio`), strict `TODO` readiness gate, EKF origin alignment, Web GCS startup, and graceful `SIGINT`/`SIGTERM` shutdown. Never arms or takes off. |
+| `config/settings.json` | Central config for MAVLink, telemetry rates, safety (`battery_cells`, speed/altitude limits), camera, vision, navigation, and mission GPIO/recorder settings (`null` marks pending competition limits). |
+| `config/boundary.json` | Permitted search area (`polygon` corners or `circle` center + radius) — `null` until competition GPS boundary is supplied. |
+| `config/qr_rule.json` | Config-driven regex and capture group extracting the exact 2-digit number from decoded QR strings. |
+| `config/camera_calib.json` | IMX477 camera matrix & distortion coefficients generated by `tools/calibrate_camera.py`. |
+| `core/config_loader.py` | Loads/validates JSON configs, derives battery reserve voltage, and checks `find_pending_competition_configs()` / `validate_competition_ready_config()`. |
+| `core/logging_setup.py` | Offline logger safe without a Pi RTC (`mono=+...s | px_boot=... | gps=...`) writing sequential `logs/<tag>_run_XXXX.log` and rolling `logs/drone.log`. |
+| `core/runtime_lock.py` | File lock (`logs/mission_active.lock`) preventing bench tools (`live_preview.py`) from colliding with the flight mission on camera/UART. |
+| `flight/pixhawk_connection.py` | MAVLink wrapper over `/dev/serial0` (heartbeat wait, 1 Hz GCS heartbeat, interval requests, velocity & `LAND` packets). |
+| `flight/telemetry.py` | Background MAVLink reader maintaining thread-safe `TelemetrySnapshot` (mode, armed, GPS, local/global pos, attitude, battery, EKF, `STATUSTEXT`). |
+| `flight/movement_controller.py` | `GUIDED` `BODY_OFFSET_NED` velocity controller with speed/altitude clamping, slew-rate limiting, boundary lookahead, and permanent `EMERGENCY` latch. |
+| `flight/failsafe.py` | Debounced Pi-side watchdogs (`MODE_CHANGE`, `HEARTBEAT_LOSS`, `GPS_QUALITY_LOSS`, `LOW_BATTERY`, `TELEMETRY_STALE`). |
+| `navigation/geo.py` | WGS84 GPS <-> local North/East metre math and `estimate_ekf_origin(...)` aligning GPS boundaries to ArduPilot EKF origin. |
+| `navigation/boundary_manager.py` | Polygon/circle boundary loader, inward safety margin (`Shapely` / ray-casting), and point/segment/velocity lookahead checks. |
+| `navigation/coverage_map.py` | Rotated downward-camera ground-footprint tracker & coverage grid snapshot. |
+| `navigation/search_planner.py` | Lawnmower strip generator inside the safe polygon/circle, unvisited-pocket revisit planner, and time/battery budget tracker. |
+| `vision/camera.py` | `Picamera2` IMX477 wrapper (`640x480` fast stream + non-blocking queue, `4056x3040` still capture, manual exposure support). |
+| `vision/box_detection.py` | Classical OpenCV box + white A3 sheet detector, `CameraCalibration` undistort/projection, 3-of-5 confirmation tracker, and NCNN detector hook. |
+| `vision/qr_scanner.py` | Offline QR decoder (`pyzbar` + OpenCV fallback; `gray`, `CLAHE`, `upscale`, `Otsu`), ROI cropping, burst consensus voting, and pixels-per-module calculator. |
+| `vision/recorder.py` | Non-blocking background SD-card recorder saving annotated `640x480` JPEG sequences (`logs/runs/run_XXXX/`) + `metadata.jsonl` with mini coverage map. |
+| `mission/mission_states.py` | 14 mission states (`BOOT` -> `SELF_CHECK` -> `READY` -> `ARMED` -> `AWAIT_START` -> `SEARCHING` -> `BOX_DETECTED` -> `TARGET_ALIGNMENT` -> `QR_SCANNING` -> `RESULT_VALIDATION` -> `MISSION_COMPLETE` -> `RETURN_OR_LAND` / `FAILSAFE` / `EMERGENCY`). |
+| `mission/qr_payload_parser.py` | Strictly enforces `config/qr_rule.json` regex to extract the two-digit number. |
+| `mission/start_button.py` | `GPIO17` 1.0 s hold button listener feeding a thread-safe event queue. |
+| `mission/status_indicator.py` | Non-blocking `GPIO27` LED + `GPIO22` buzzer state indicator + 3-beep QR decode burst (fails safe if GPIO unavailable). |
+| `mission/result_logger.py` | Atomic writer (`flush` + `os.fsync` + `os.replace`) persisting `results/result_XXXX.json` + `result_XXXX.jpg`. |
+| `mission/mission_manager.py` | 10 Hz non-blocking state machine integrating telemetry, vision, failsafe watchdogs, recorder, GPIO buttons/indicators, and Web GCS command/geofence queues. |
+| `mission/web_gcs.py` | Stage 11 offline low-latency HTTP + 1-slot MJPEG Ground Control Station (`http://10.42.0.1:8080`): live camera/detections, 2D plan/coverage map, disarmed geofence editor (circle, polygon, clickable grid), and `start_mission`/`hold`/`return_guided`/`rtl`/`land_now` buttons. |
+| `scripts/offline_mode.sh` | Disables (`--block`) or re-enables (`--unblock`) Pi Wi-Fi and Bluetooth via `rfkill` when radios must stay off. |
+| `scripts/wifi_hotspot_5g.sh` | Configures Raspberry Pi `wlan0` as a dedicated 5 GHz Wi-Fi Access Point (`DroneGCS-5G`, static IP `10.42.0.1/24`), avoiding 2.4 GHz RC interference and phone-hotspot lag. |
+| `systemd/drone-mission.service` | Auto-start systemd unit (**disabled by default**, `Restart=no`, `KillSignal=SIGINT`, `DRONE_SYSTEMD_SERVICE=1`). |
+| `docs/BENCH_TEST_CHECKLIST.md` | Props-off Pixhawk parameter audit & 6 live failsafe bench tests checklist. |
+| `docs/COMPETITION_DAY_SOP.md` | Pre-flight competition checklist (config checks, battery/failsafe checks, props last, radio settings, pilot briefing). |
+| `tools/` | Bench/diagnostic scripts (`link_check.py`, `read_pixhawk_params.py`, `bench_failsafe_check.py`, `camera_test.py`, `calibrate_camera.py`, `qr_test.py`, `benchmark.py`, `live_preview.py`, `field_capture.py`, `detector_eval.py`, `cache_offline_tiles.py`, `review_run.py`, `sitl_movement_test.py`, `sitl_failsafe_scenarios.py`, `sim_only/sitl_helper.py`). |
+| `data/map_tiles/` | Optional offline satellite/OSM XYZ tiles pre-downloaded via `python -m tools.cache_offline_tiles` for the Web GCS background map. |
+| `tests/` | Automated unit, safety, calibration, vision, watchdog, Stage 10, and Stage 11 Web GCS tests. |
 
 ---
 
-## Raspberry Pi 4 Setup (Run Once on the Pi)
+## How to Monitor Drone Progress (During Flight & After Landing)
 
-1. Install required system packages (camera, OpenCV, ZBar QR library, GPIO):
+Because competition operation is **100% offline** (and `scripts/offline_mode.sh` turns off Pi Wi-Fi/Bluetooth on competition day), there is no cloud dashboard—and `tools/live_preview.py` refuses to run while `main.py` is active so nothing interferes with the downward camera. Instead, use the right channel for each situation:
 
+### 1. Live in the air (Competition-legal, 100% Offline)
+- **Pi Status LED (`GPIO27`) & Buzzer (`GPIO22`)** ([mission/status_indicator.py](mission/status_indicator.py)):
+  - `SELF_CHECK`: double blink
+  - `READY`: slow blink (`0.8 s` ON / `0.8 s` OFF) — safe for pilot to arm
+  - `ARMED`: double pulse
+  - `AWAIT_START`: prompt blink + periodic short chirp every `~3 s` — waiting for `GPIO17` 1 s button hold
+  - `SEARCHING`: fast blink (`0.2 s` ON / `0.2 s` OFF)
+  - `BOX_DETECTED`: solid steady LED
+  - `TARGET_ALIGNMENT`: long ON / short OFF
+  - `QR_SCANNING`: rapid strobe (`0.08 s`)
+  - **QR Decoded & Saved**: **3 quick beeps** (`QR_DECODED_BEEP_BURST`) -> `RETURN_OR_LAND` (slow `2 s` chirp)
+  - `FAILSAFE` / `EMERGENCY`: continuous rapid alarm beeps (`0.15 s` / `0.08 s`)
+- **Optional Ground Station Telemetry (`TELEM1` + Mission Planner / QGroundControl):**
+  - The Pi only uses Pixhawk `TELEM2`, leaving `TELEM1` free for a separate offline telemetry radio (if permitted by competition rules). Mission Planner / QGC shows real-time GPS map track, mode (`GUIDED` / `LAND` / `RTL`), altitude, speed, and battery voltage.
+
+### 2. Live Offline Web GCS over Pi 5 GHz Wi-Fi Hotspot (Stage 11)
+When local Wi-Fi is allowed (and you are using a 2.4 GHz RC transmitter such as FlySky FS-i6S):
+- Switch the Pi into 5 GHz Access Point mode (1 direct hop, `10.42.0.1/24`, channel `36` non-DFS):
+  ```bash
+  chmod +x scripts/wifi_hotspot_5g.sh
+  sudo bash scripts/wifi_hotspot_5g.sh up
+  ```
+- Connect your laptop to Wi-Fi `DroneGCS-5G` (password `DroneOffline5G`), run `python main.py --gcs-setup` (if setting speeds, altitudes, QR rule, or geofence in the browser) or `python main.py` (once configured), and open **`http://10.42.0.1:8080`**.
+- The UI provides a 1-slot low-latency downward camera feed (`<= 400 px`, 5 fps), live Box/QR overlays, 2D lawnmower plan & coverage map, **disarmed-only Flight Limits & QR Rule editor**, **disarmed Geofence editor** (circle with radius/diameter, polygon corners, clickable metre grid), and safety-gated buttons (`Start Mission`, `Hold`, `Resume`, `Return Home (Guided)`, `RTL (Pixhawk)`, `Land Here`).
+- Restore normal router Wi-Fi later with `sudo bash scripts/wifi_hotspot_5g.sh down`.
+
+For SSH / systemd log tailing when on Wi-Fi:
 ```bash
-sudo apt update
-sudo apt install -y python3-venv python3-picamera2 python3-opencv libzbar0 python3-gpiozero
+journalctl -u drone-mission.service -f
+# or tail the rolling log:
+tail -f ~/autonomous_drone/logs/drone.log
 ```
+- *(Ground bench only, props off, `main.py` stopped)* View standalone full-size preview in browser (`http://<pi-ip>:8080`):
+  ```bash
+  python -m tools.live_preview --alt 3.0
+  ```
 
-2. Ensure UART is enabled and Linux login console on `/dev/serial0` is disabled:
-   - Run `sudo raspi-config` -> **Interface Options** -> **Serial Port**:
-     - *"Would you like a login shell to be accessible over serial?"* -> **No**
-     - *"Would you like the serial port hardware to be enabled?"* -> **Yes**
-   - Reboot if prompted (`sudo reboot`), and confirm `/dev/serial0` exists (`ls -l /dev/serial0`) and your user is in the `dialout` group (`groups`, or `sudo usermod -aG dialout $USER`).
+### 3. Immediately After Landing (Logs, Atomic Results & Frame Replay)
+Every flight writes durable offline records on the Pi SD card:
+- **Decoded QR result (`results/result_XXXX.json` + `result_XXXX.jpg`)**: Contains `raw_payload`, `two_digit_code`, timestamps, GPS coordinates, and full-res evidence photo.
+- **Full text log (`logs/mission_run_XXXX.log`)**: Timestamped record (`mono=+... | px_boot=... | gps=...`) of every decision, detection, command guard, and failsafe event.
+- **Annotated frame replay (`logs/runs/run_XXXX/`)**:
+  ```bash
+  # Summarize all recorded flights on the Pi
+  python -m tools.review_run --list
 
-3. Create the Python virtual environment with `--system-site-packages` (so `picamera2` and `cv2` from `apt` remain visible):
+  # Print JSON summary of the latest run
+  python -m tools.review_run --summary
 
-```bash
-cd ~/autonomous_drone
-python3 -m venv --system-site-packages .venv
-source .venv/bin/activate
-pip install --upgrade pip
-pip install -r requirements.txt
-```
+  # Export an offline self-contained HTML scrubber you can open in any browser
+  python -m tools.review_run --export-html logs/latest_run.html
+  ```
+  Copy results back to Windows from PowerShell to view in a browser or inspect logs:
+  ```powershell
+  scp -r drone@192.168.26.28:~/autonomous_drone/results ./pi_results_backup/
+  scp drone@192.168.26.28:~/autonomous_drone/logs/latest_run.html ./
+  ```
 
 ---
 
-## Copying Files From Windows Laptop to Pi
+## Raspberry Pi 4 Setup (Run Once on Pi)
 
-From PowerShell on Windows (inside `c:\Users\brish\OneDrive\Desktop\TheOffline`):
+1. Install required OS packages:
+   ```bash
+   sudo apt update
+   sudo apt install -y python3-venv python3-picamera2 python3-opencv libzbar0 python3-gpiozero
+   ```
+2. Configure UART & camera in `raspi-config` / `/boot/firmware/config.txt`:
+   - Serial login shell **No**, Serial port hardware **Yes** (`ls -l /dev/serial0` -> `ttyS0`, user in `dialout`).
+   - For IMX477 reliability: `camera_auto_detect=0` and `dtoverlay=imx477` in `/boot/firmware/config.txt`, then reboot.
+3. Create venv with system site packages:
+   ```bash
+   cd ~/autonomous_drone
+   python3 -m venv --system-site-packages .venv
+   source .venv/bin/activate
+   pip install --upgrade pip
+   pip install -r requirements.txt
+   ```
+
+---
+
+## Copying Project from Windows to Raspberry Pi
+
+Run in PowerShell inside `c:\Users\brish\OneDrive\Desktop\TheOffline`:
 
 ```powershell
-scp -r main.py requirements.txt README.md config core flight navigation vision mission models tools tests systemd pi@drone.local:~/autonomous_drone/
+scp -r main.py requirements.txt README.md .gitignore config core data docs flight navigation vision mission models scripts tools tests systemd drone@192.168.26.28:~/autonomous_drone/
 ```
-
-*(Replace `pi` with your Raspberry Pi username if different; if `drone.local` does not resolve, use the Pi's IP address instead.)*
 
 ---
 
-## Running Stage 1 & Stage 2 Tests on the Pi
+## Essential Commands on the Pi
 
 ```bash
 cd ~/autonomous_drone
 source .venv/bin/activate
 
-# 1. Run unit & safety tests (no Pixhawk needed)
-python3 -m unittest discover -s tests -v
+# 1. Run all 89 unit, safety, vision, calibration & Stage 10 tests (0 skipped on Pi)
+python -m unittest discover -s tests -v
 
-# 2. Validate Stage 1 config and offline logger
-python3 main.py --check-config
+# 2. Check config schema & see remaining null competition TODO values
+python main.py --check-config
 
-# 3. Run Stage 2 read-only Pixhawk link check (uses config/settings.json baud)
-python3 -m tools.link_check --duration 10
+# 3. Strict readiness gate (exits 0 only when all competition fields are populated)
+python main.py --validate-ready
 
-# Optional: override baud rate if SERIAL2_BAUD on Pixhawk is raised:
-python3 -m tools.link_check --baud 115200 --duration 10
-```
+# 4. Props-off Pixhawk 2.4.8 parameter audit & live bench failsafe monitor
+python -m tools.read_pixhawk_params
+python -m tools.bench_failsafe_check
 
----
+# 5. Camera calibration, outdoor capture & box detector accuracy check
+python -m tools.calibrate_camera --help
+python -m tools.field_capture --no-pixhawk --alt 4.0 --duration 15
+python -m tools.detector_eval --labels logs/field_captures/session_0001/labels_template.json
 
-## ArduPilot SITL Setup & Stage 7 Verification (Ubuntu / WSL2 / Pi)
+# 6. Enable systemd auto-start ONLY after all ground & safety checks pass (disabled by default)
+# sudo cp systemd/drone-mission.service /etc/systemd/system/
+# sudo systemctl daemon-reload
+# sudo systemctl enable drone-mission.service
 
-1. Install ArduPilot SITL once (in Ubuntu/WSL2 or Linux):
-
-```bash
-git clone --recurse-submodules https://github.com/ArduPilot/ardupilot.git
-cd ardupilot
-Tools/environment_install/install-prereqs-ubuntu.sh -y
-. ~/.profile
-```
-
-2. Launch ArduCopter SITL forwarding MAVLink to UDP `127.0.0.1:14550`:
-
-```bash
-cd ~/ardupilot/ArduCopter
-sim_vehicle.py -v ArduCopter --console --map --out=udp:127.0.0.1:14550
-```
-
-3. In the MAVProxy terminal (simulating pilot RC control):
-
-```text
-mode guided
-arm throttle
-takeoff 5
-```
-
-4. In a second terminal inside `autonomous_drone`:
-
-```bash
-python3 -m tools.sitl_movement_test --port udp:127.0.0.1:14550
+# 7. Competition-field radio lock (do NOT run while logged in over Wi-Fi SSH)
+# chmod +x scripts/offline_mode.sh
+# sudo bash scripts/offline_mode.sh
 ```

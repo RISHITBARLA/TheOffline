@@ -1,8 +1,7 @@
 {
-  "_todo": "TODO: Unknown until competition briefing. Provide the regex pattern and capture group for the required 2-digit number.",
-  "_warning": "NEVER assume 'last two digits'. Until regex is configured, the QR extractor will raise NotImplementedError.",
-  "regex": null,
+  "_comment": "Default QR rule matches plain 2-digit QR codes (e.g. '12'). Change regex in Web GCS or here if competition uses a prefix like ^COMP:(\\d{2})$.",
+  "regex": "^(\\d{2})$",
   "capture_group": 1,
   "case_sensitive": true,
-  "example_payload": null
+  "example_payload": "12"
 }
