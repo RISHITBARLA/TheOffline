@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import tempfile
 import unittest
 import urllib.error
@@ -29,6 +30,7 @@ from mission.start_button import StartButtonListener
 from mission.web_gcs import (
     LatestPreviewBuffer,
     WebGcsServer,
+    inspect_offline_tiles,
     parse_geofence_payload,
     parse_vcgencmd_throttled,
 )
@@ -987,6 +989,104 @@ class WebGcsUnitAndIntegrationTest(unittest.TestCase):
                 self.assertTrue(done_st["flight_metrics"]["timer_completed"])
             finally:
                 gcs.stop()
+
+    def test_offline_tiles_cwd_independence_coverage_check_and_missing_message(self) -> None:
+        repo_tiles = Path(__file__).resolve().parent.parent / "data" / "map_tiles"
+        inv_inside = inspect_offline_tiles(repo_tiles, drone_gps=(17.2830574, 78.5529811))
+        if inv_inside["tiles_count"] > 0:
+            self.assertTrue(inv_inside["tiles_cached"])
+            self.assertTrue(inv_inside["tiles_covers_drone"])
+            self.assertLess(inv_inside["tiles_distance_km"], 0.1)
+            inv_far = inspect_offline_tiles(repo_tiles, drone_gps=(12.9716, 77.5946))
+            self.assertFalse(inv_far["tiles_covers_drone"])
+            self.assertGreater(inv_far["tiles_distance_km"], 100.0)
+
+        self._push_telem(mode="STABILIZE", armed=False, alt_m=0.0)
+        self.store.handle_message(
+            FakeMavMsg("GLOBAL_POSITION_INT", time_boot_ms=2000, lat=172830574, lon=785529811, alt=500000, relative_alt=0, vx=0, vy=0, vz=0, hdg=0)
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            other_cwd = root / "elsewhere"
+            other_cwd.mkdir(parents=True, exist_ok=True)
+            tiles_dir = root / "tiles"
+            tile_file = tiles_dir / "18" / "188294" / "118422.jpg"
+            tile_file.parent.mkdir(parents=True, exist_ok=True)
+            jpg_bytes = b"\xff\xd8\xff\xe0FAKE_JPG_TILE\xff\xd9"
+            tile_file.write_bytes(jpg_bytes)
+            (tiles_dir / "index.json").write_text(
+                json.dumps(
+                    {
+                        "source": "satellite",
+                        "center_lat": 17.2830574,
+                        "center_lon": 78.5529811,
+                        "radius_km": 3.0,
+                        "min_zoom": 14,
+                        "max_zoom": 18,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            proj = dataclasses.replace(
+                self.settings.project,
+                boundary_config=root / "boundary.json",
+                qr_rule_config=root / "qr_rule.json",
+            )
+            mis = dataclasses.replace(self.settings.mission, results_dir=root / "results", recorder_enabled=False)
+            log_cfg = dataclasses.replace(self.settings.logging, log_dir=root / "logs")
+            settings = dataclasses.replace(self.settings, project=proj, mission=mis, logging=log_cfg)
+            movement = MovementController(
+                self.conn, self.store, self.safety_cfg, self.ctrl_cfg, self.mav_cfg, boundary=None, allow_pending_boundary=True
+            )
+            fake_cam = mock.MagicMock()
+            fake_cam.is_open = True
+            btn = StartButtonListener(mis, simulate_only=True)
+            mgr = MissionManager(
+                settings=settings,
+                telemetry=self.store,
+                movement=movement,
+                boundary=None,
+                search_planner=None,
+                camera=fake_cam,
+                box_detector=mock.MagicMock(),
+                box_tracker=BoxConfirmationTracker(3, 5, 90.0),
+                qr_scanner=mock.MagicMock(),
+                qr_rule=QrRuleConfig(r"^(\d{2})$", 1, True, "12"),
+                start_button=btn,
+                result_logger=ResultLogger(root / "results", image_encoder=lambda *_: b"JPG"),
+                lock_path=root / "mission.lock",
+                allow_pending_boundary=True,
+            )
+
+            prev_cwd = Path.cwd()
+            try:
+                os.chdir(other_cwd)
+                gcs = WebGcsServer(mgr, mis, host="127.0.0.1", port=0, tiles_dir=tiles_dir)
+                gcs.start()
+                try:
+                    addr = gcs.server_address
+                    assert addr is not None
+                    base_url = f"http://127.0.0.1:{addr[1]}"
+
+                    _, html_b = _http_get_bytes(f"{base_url}/")
+                    html = html_b.decode("utf-8")
+                    self.assertIn("tile missing", html)
+                    self.assertNotIn("http://", html)
+                    self.assertNotIn("https://", html)
+
+                    t_code, t_body = _http_get_bytes(f"{base_url}/tiles/18/188294/118422.png")
+                    self.assertEqual(t_code, 200)
+                    self.assertEqual(t_body, jpg_bytes)
+
+                    st_code, st = _http_json(f"{base_url}/api/status")
+                    self.assertEqual(st_code, 200)
+                    self.assertEqual(st["map"]["tiles_count"], 1)
+                    self.assertTrue(st["map"]["tiles_covers_drone"])
+                finally:
+                    gcs.stop()
+            finally:
+                os.chdir(prev_cwd)
 
 
 if __name__ == "__main__":

@@ -41,7 +41,7 @@ from mission.qr_payload_parser import load_qr_rule
 from mission.result_logger import ResultLogger
 from mission.start_button import StartButtonListener
 from mission.status_indicator import StatusIndicator
-from mission.web_gcs import WebGcsServer
+from mission.web_gcs import WebGcsServer, inspect_offline_tiles
 from navigation.boundary_manager import BoundaryManager, load_boundary_definition
 from navigation.geo import GeoOrigin, estimate_ekf_origin
 from navigation.search_planner import SearchPlanner
@@ -400,6 +400,17 @@ def main(argv: list[str] | None = None) -> int:
                 print("All competition config values are populated and valid for READY.")
             if calib_missing:
                 print("  - [optional] config/camera_calib.json -> run tools/calibrate_camera.py")
+            tile_info = inspect_offline_tiles(settings.project_root / "data" / "map_tiles")
+            if tile_info["tiles_count"] > 0:
+                print(
+                    f"Offline map tiles OK: {tile_info['tiles_count']} files "
+                    f"(zooms={tile_info['tiles_zooms']}) in {tile_info['tiles_dir']}."
+                )
+            else:
+                print(
+                    f"Offline map tiles WARNING: 0 tiles in {tile_info['tiles_dir']} "
+                    "(gitignored; run cache_offline_tiles.py on laptop and scp to Pi)."
+                )
             return 0
         finally:
             close_logging()

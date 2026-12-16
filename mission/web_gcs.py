@@ -345,6 +345,94 @@ class LatestPreviewBuffer:
 
 
 _TILE_PATH_RE = re.compile(r"^/tiles/(\d{1,2})/(\d{1,7})/(\d{1,7})(?:\.(?:png|jpg|jpeg))?$")
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+_DEFAULT_TILES_DIR = _REPO_ROOT / "data" / "map_tiles"
+_TILE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg"})
+
+
+def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    r_km = 6371.0
+    p1 = math.radians(lat1)
+    p2 = math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2.0) ** 2 + math.cos(p1) * math.cos(p2) * (math.sin(dl / 2.0) ** 2)
+    return 2.0 * r_km * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
+
+
+def inspect_offline_tiles(
+    tiles_dir: Path,
+    drone_gps: tuple[float, float] | None = None,
+) -> dict[str, Any]:
+    """Inspect cached offline map tiles and verify whether ``drone_gps`` falls inside coverage."""
+    resolved = tiles_dir.resolve()
+    meta: dict[str, Any] | None = None
+    idx_path = resolved / "index.json"
+    if idx_path.is_file():
+        try:
+            parsed = json.loads(idx_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                meta = parsed
+        except Exception:
+            meta = None
+
+    tiles_count = 0
+    zooms: list[int] = []
+    if resolved.is_dir():
+        for z_dir in sorted(resolved.iterdir(), key=lambda p: int(p.name) if p.name.isdigit() else 999):
+            if not (z_dir.is_dir() and z_dir.name.isdigit()):
+                continue
+            z_count = 0
+            for x_dir in z_dir.iterdir():
+                if not x_dir.is_dir():
+                    continue
+                for fpath in x_dir.iterdir():
+                    if fpath.is_file() and fpath.suffix.lower() in _TILE_EXTENSIONS:
+                        z_count += 1
+            if z_count > 0:
+                zooms.append(int(z_dir.name))
+                tiles_count += z_count
+
+    covers_drone: bool | None = None
+    dist_km: float | None = None
+    if (
+        drone_gps is not None
+        and meta is not None
+        and isinstance(meta.get("center_lat"), (int, float))
+        and isinstance(meta.get("center_lon"), (int, float))
+        and isinstance(meta.get("radius_km"), (int, float))
+    ):
+        d_lat, d_lon = float(drone_gps[0]), float(drone_gps[1])
+        if d_lat != 0.0 or d_lon != 0.0:
+            dist_km = round(
+                _haversine_km(d_lat, d_lon, float(meta["center_lat"]), float(meta["center_lon"])),
+                3,
+            )
+            covers_drone = dist_km <= float(meta["radius_km"])
+
+    return {
+        "tiles_dir": str(resolved),
+        "tiles_cached": tiles_count > 0,
+        "tiles_count": tiles_count,
+        "tiles_zooms": zooms,
+        "tiles_meta": meta,
+        "tiles_distance_km": dist_km,
+        "tiles_covers_drone": covers_drone,
+    }
+
+
+def resolve_tiles_dir(tiles_dir: str | Path | None) -> Path:
+    """Resolve offline map tile directory independent of caller working directory."""
+    if tiles_dir is None:
+        return _DEFAULT_TILES_DIR.resolve()
+    p = Path(tiles_dir)
+    if p.is_absolute():
+        return p.resolve()
+    cwd_candidate = Path.cwd() / p
+    repo_candidate = _REPO_ROOT / p
+    if cwd_candidate.is_dir():
+        return cwd_candidate.resolve()
+    return repo_candidate.resolve()
 
 
 class WebGcsServer:
@@ -358,13 +446,16 @@ class WebGcsServer:
         host: str | None = None,
         port: int | None = None,
         cv2_mod: Any = None,
-        tiles_dir: str | Path = "data/map_tiles",
+        tiles_dir: str | Path | None = None,
     ) -> None:
         self._manager = mission_manager
         self._config = config
         self._host = host if host is not None else config.web_gcs_host
         self._port = int(port if port is not None else config.web_gcs_port)
-        self._tiles_dir = Path(tiles_dir)
+        self._tiles_dir = resolve_tiles_dir(tiles_dir)
+        self._tile_info_lock = threading.Lock()
+        self._tile_info_cache: dict[str, Any] | None = None
+        self._tile_info_mono: float = 0.0
         self._preview = LatestPreviewBuffer(
             fps=config.web_gcs_fps,
             jpeg_quality=config.web_gcs_jpeg_quality,
@@ -397,22 +488,20 @@ class WebGcsServer:
         """Non-blocking callback passed into ``MissionManager.set_preview_callback``."""
         self._preview.submit_packet(packet)
 
+    def _refresh_tile_inventory(self, force: bool = False) -> dict[str, Any]:
+        now = time.monotonic()
+        with self._tile_info_lock:
+            if force or self._tile_info_cache is None or (now - self._tile_info_mono) >= 5.0:
+                self._tile_info_cache = inspect_offline_tiles(self._tiles_dir)
+                self._tile_info_mono = now
+            return dict(self._tile_info_cache)
+
     def _has_cached_tiles(self) -> bool:
-        if not self._tiles_dir.is_dir():
-            return False
-        if (self._tiles_dir / "index.json").is_file():
-            return True
-        return any(p.is_dir() and p.name.isdigit() for p in self._tiles_dir.iterdir())
+        return bool(self._refresh_tile_inventory().get("tiles_cached", False))
 
     def _load_tiles_meta(self) -> dict[str, Any] | None:
-        idx_path = self._tiles_dir / "index.json"
-        if not idx_path.is_file():
-            return None
-        try:
-            parsed = json.loads(idx_path.read_text(encoding="utf-8"))
-            return parsed if isinstance(parsed, dict) else None
-        except Exception:
-            return None
+        meta = self._refresh_tile_inventory().get("tiles_meta")
+        return meta if isinstance(meta, dict) else None
 
     def _sample_pi_health(self) -> dict[str, Any]:
         cpu_pct: float | None = None
@@ -477,6 +566,25 @@ class WebGcsServer:
         """Start background preview encoder and HTTP server thread."""
         if self._started:
             return
+        tile_summary = self._refresh_tile_inventory(force=True)
+        if tile_summary["tiles_count"] > 0:
+            meta = tile_summary.get("tiles_meta") or {}
+            LOGGER.info(
+                "Offline map tiles self-check OK: %d tile files across zooms %s in %s (center=%s,%s radius=%skm).",
+                tile_summary["tiles_count"],
+                tile_summary["tiles_zooms"],
+                tile_summary["tiles_dir"],
+                meta.get("center_lat", "?"),
+                meta.get("center_lon", "?"),
+                meta.get("radius_km", "?"),
+            )
+        else:
+            LOGGER.warning(
+                "Offline map tiles self-check: 0 tiles found in %s (data/map_tiles is gitignored; "
+                "run cache_offline_tiles.py on laptop and scp data/map_tiles to Pi).",
+                tile_summary["tiles_dir"],
+            )
+
         self._preview.start()
         self._manager.set_preview_callback(self.submit_frame)
 
@@ -521,11 +629,45 @@ class WebGcsServer:
 
                 if path == "/api/status":
                     snap_out = gcs._manager.get_gcs_snapshot()
-                    tiles_ok = gcs._has_cached_tiles()
-                    tiles_meta = gcs._load_tiles_meta()
+                    pos_d = snap_out.get("telemetry", {}).get("position", {})
+                    gps_d = snap_out.get("telemetry", {}).get("gps", {})
+                    d_lat = pos_d.get("lat_deg") if isinstance(pos_d, dict) else None
+                    d_lon = pos_d.get("lon_deg") if isinstance(pos_d, dict) else None
+                    if (d_lat is None or d_lon is None) and isinstance(gps_d, dict):
+                        d_lat = gps_d.get("lat_deg")
+                        d_lon = gps_d.get("lon_deg")
+                    drone_gps = (
+                        (float(d_lat), float(d_lon))
+                        if (isinstance(d_lat, (int, float)) and isinstance(d_lon, (int, float)))
+                        else None
+                    )
+                    tile_inv = gcs._refresh_tile_inventory()
+                    if drone_gps is not None and tile_inv.get("tiles_meta") is not None:
+                        meta = tile_inv["tiles_meta"]
+                        if (
+                            isinstance(meta.get("center_lat"), (int, float))
+                            and isinstance(meta.get("center_lon"), (int, float))
+                            and isinstance(meta.get("radius_km"), (int, float))
+                            and (drone_gps[0] != 0.0 or drone_gps[1] != 0.0)
+                        ):
+                            dist_km = round(
+                                _haversine_km(
+                                    drone_gps[0],
+                                    drone_gps[1],
+                                    float(meta["center_lat"]),
+                                    float(meta["center_lon"]),
+                                ),
+                                3,
+                            )
+                            tile_inv["tiles_distance_km"] = dist_km
+                            tile_inv["tiles_covers_drone"] = dist_km <= float(meta["radius_km"])
                     if isinstance(snap_out.get("map"), dict):
-                        snap_out["map"]["tiles_cached"] = tiles_ok
-                        snap_out["map"]["tiles_meta"] = tiles_meta
+                        snap_out["map"]["tiles_cached"] = tile_inv["tiles_cached"]
+                        snap_out["map"]["tiles_count"] = tile_inv["tiles_count"]
+                        snap_out["map"]["tiles_zooms"] = tile_inv["tiles_zooms"]
+                        snap_out["map"]["tiles_meta"] = tile_inv["tiles_meta"]
+                        snap_out["map"]["tiles_covers_drone"] = tile_inv["tiles_covers_drone"]
+                        snap_out["map"]["tiles_distance_km"] = tile_inv["tiles_distance_km"]
                     if isinstance(snap_out.get("vision"), dict):
                         snap_out["vision"]["stream_fps"] = gcs._preview.stream_fps
                     snap_out["system"] = gcs._get_pi_health()

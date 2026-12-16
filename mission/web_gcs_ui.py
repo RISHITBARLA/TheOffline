@@ -1017,9 +1017,9 @@ _INDEX_HTML = """<!doctype html>
       let entry = tileCache.get(key);
       if (!entry) {
         const img = new Image();
-        entry = { img, status: 'loading' };
+        entry = { img, status: 'loading', key };
         img.onload = () => { entry.status = 'ready'; drawMap(); };
-        img.onerror = () => { entry.status = 'missing'; };
+        img.onerror = () => { entry.status = 'missing'; drawMap(); };
         img.src = `/tiles/${z}/${x}/${y}.png`;
         tileCache.set(key, entry);
       }
@@ -1375,6 +1375,7 @@ _INDEX_HTML = """<!doctype html>
       const mdata = latestState && latestState.map;
       const gpsRef = activeGpsReference();
       let tilesDrawn = 0;
+      const missingTiles = [];
 
       // Offline pre-cached Web Mercator satellite tiles anchored to view center
       if (gpsRef && mdata && mdata.tiles_cached) {
@@ -1399,6 +1400,8 @@ _INDEX_HTML = """<!doctype html>
               const sy = cy + ((ty * 256.0) - refWy) * metersPerWorldPx * scale;
               ctx.drawImage(ent.img, sx, sy, tileScreenSize + 0.5, tileScreenSize + 0.5);
               tilesDrawn++;
+            } else if (ent.status === 'missing') {
+              missingTiles.push(`${z}/${tx}/${ty}`);
             }
           }
         }
@@ -1406,6 +1409,13 @@ _INDEX_HTML = """<!doctype html>
           ctx.fillStyle = 'rgba(7, 11, 16, 0.22)';
           ctx.fillRect(0, 0, w, h);
         }
+      } else if (gpsRef) {
+        const z = halfM <= 140 ? 18 : 17;
+        const nPow = Math.pow(2, z);
+        const cTx = Math.floor(((gpsRef.lon + 180.0) / 360.0) * nPow);
+        const latR = Math.max(-85.0511, Math.min(85.0511, gpsRef.lat)) * Math.PI / 180.0;
+        const cTy = Math.floor((1.0 - Math.log(Math.tan(latR) + 1.0 / Math.cos(latR)) / Math.PI) / 2.0 * nPow);
+        missingTiles.push(`${z}/${cTx}/${cTy}`);
       }
 
       // Metric grid lines
@@ -1622,8 +1632,16 @@ _INDEX_HTML = """<!doctype html>
       ctx.font = '11px monospace';
       let hudText = 'Indoors / No GPS 3D Fix yet - Grid active for click preview';
       let hudColor = '#fbbf24';
-      if (gpsRef) {
-        const tileNote = tilesDrawn > 0 ? 'Offline Sat Map' : (mdata && mdata.tiles_cached ? 'No tile at zoom' : 'No offline tiles');
+      if (missingTiles.length > 0) {
+        const extra = missingTiles.length > 1 ? ` (+${missingTiles.length - 1})` : '';
+        hudText = `tile missing ${missingTiles[0]}${extra} | count=${mdata && mdata.tiles_count != null ? mdata.tiles_count : 0}`;
+        if (mdata && mdata.tiles_covers_drone === false) {
+          hudText += ` (outside ${mdata.tiles_distance_km}km from cache!)`;
+        }
+        hudColor = '#fca5a5';
+      } else if (gpsRef) {
+        const cntStr = mdata && mdata.tiles_count != null ? `${mdata.tiles_count} tiles` : 'tiles';
+        const tileNote = tilesDrawn > 0 ? `Offline Sat (${cntStr})` : (mdata && mdata.tiles_cached ? 'Loading tiles...' : 'No offline tiles');
         hudText = `${gpsRef.source}: ${gpsRef.lat.toFixed(6)}, ${gpsRef.lon.toFixed(6)} | ${tileNote}`;
         hudColor = tilesDrawn > 0 ? '#86efac' : '#93c5fd';
       }
