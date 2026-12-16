@@ -91,6 +91,71 @@ def parse_vcgencmd_throttled(raw_text: str | None) -> dict[str, Any]:
     }
 
 
+def finalize_preflight_checklist(
+    base_checks: list[dict[str, Any]],
+    tile_inv: Mapping[str, Any],
+    sys_health: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Combine mission preflight checks with offline map tiles and Pi under-voltage checks into 11 GO/NO-GO rows."""
+    t_count = int(tile_inv.get("tiles_count") or 0)
+    t_zooms = tile_inv.get("tiles_zooms") or []
+    t_covers = tile_inv.get("tiles_covers_drone")
+    t_dist = tile_inv.get("tiles_distance_km")
+    tiles_go = bool(t_count > 0 and (t_covers is not False))
+    if t_count == 0:
+        tiles_detail = "0 cached tiles found"
+    elif t_covers is False:
+        tiles_detail = f"{t_count} tiles cached, but drone is {t_dist}km outside coverage"
+    else:
+        tiles_detail = f"{t_count} tiles cached (z={t_zooms})"
+
+    tiles_row = {
+        "id": "tiles_present",
+        "label": "Offline Map Tiles",
+        "go": tiles_go,
+        "detail": tiles_detail,
+    }
+
+    uv_now = bool(sys_health.get("under_voltage_now"))
+    uv_past = bool(sys_health.get("under_voltage_occurred"))
+    thr_now = bool(sys_health.get("throttled_now"))
+    uv_go = not (uv_now or uv_past or thr_now)
+    thr_hex = sys_health.get("throttled_hex")
+    uv_detail = (
+        f"FLAGGED ({thr_hex or 'under-voltage'}) - check 5V BEC"
+        if not uv_go
+        else (f"OK ({thr_hex})" if thr_hex else "OK (no vcgencmd flags)")
+    )
+    uv_row = {
+        "id": "no_under_voltage",
+        "label": "No Under-Voltage",
+        "go": uv_go,
+        "detail": uv_detail,
+    }
+
+    ordered: list[dict[str, Any]] = []
+    inserted_tiles = False
+    for item in base_checks:
+        ordered.append(dict(item))
+        if item.get("id") == "drone_inside_fence":
+            ordered.append(tiles_row)
+            inserted_tiles = True
+    if not inserted_tiles:
+        ordered.append(tiles_row)
+    ordered.append(uv_row)
+
+    go_count = sum(1 for c in ordered if c.get("go"))
+    total_checks = len(ordered)
+    no_go_count = total_checks - go_count
+    return {
+        "overall_go": no_go_count == 0,
+        "go_count": go_count,
+        "no_go_count": no_go_count,
+        "total_checks": total_checks,
+        "checks": ordered,
+    }
+
+
 def parse_geofence_payload(
     payload: Mapping[str, Any],
     fallback_origin: GeoOrigin | None = None,
@@ -692,7 +757,10 @@ class WebGcsServer:
                         snap_out["map"]["tiles_distance_km"] = tile_inv["tiles_distance_km"]
                     if isinstance(snap_out.get("vision"), dict):
                         snap_out["vision"]["stream_fps"] = gcs._preview.stream_fps
-                    snap_out["system"] = gcs._get_pi_health()
+                    sys_health = gcs._get_pi_health()
+                    snap_out["system"] = sys_health
+                    base_pf = snap_out.pop("preflight_base", [])
+                    snap_out["preflight"] = finalize_preflight_checklist(base_pf, tile_inv, sys_health)
                     self._send_json(HTTPStatus.OK, snap_out)
                     return
 

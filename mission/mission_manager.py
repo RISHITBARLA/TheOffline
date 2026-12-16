@@ -24,6 +24,7 @@ import logging
 import math
 import queue
 import re
+import shutil
 import threading
 import time
 from collections import deque
@@ -1056,6 +1057,25 @@ class MissionManager:
                 "indoor_ready": indoor_ready,
                 "outdoor_ready": outdoor_ready,
             },
+            "preflight_base": self._build_base_preflight(
+                snap=snap,
+                required_fresh_ok=required_fresh_ok,
+                stale_reasons=stale_reasons,
+                gps_ok=gps_ok,
+                ekf_ok_bool=ekf_ok_bool,
+                batt_ok=batt_ok,
+                stale_batt=bool(stale_map.get("battery", True)),
+                per_cell_v=per_cell_v,
+                cam_ok=cam_ok,
+                measured_cam_fps=measured_cam_fps,
+                cam_status=cam_status,
+                qr_rule_ok=qr_rule_ok,
+                geofence_ok=geofence_ok,
+                bm=bm,
+                planner=planner,
+                drone_inside_safe=drone_inside_safe,
+                distance_to_fence_m=distance_to_fence_m,
+            ),
             "flight_config": {
                 "max_horizontal_speed_mps": self._settings.safety.max_horizontal_speed_mps,
                 "max_vertical_speed_mps": self._settings.safety.max_vertical_speed_mps,
@@ -2164,6 +2184,138 @@ class MissionManager:
         self._movement.hold_position()
         if not self._land_requested:
             self._land_requested = self._movement.request_land()
+
+    def _build_base_preflight(
+        self,
+        *,
+        snap: TelemetrySnapshot,
+        required_fresh_ok: bool,
+        stale_reasons: list[str],
+        gps_ok: bool,
+        ekf_ok_bool: bool,
+        batt_ok: bool,
+        stale_batt: bool,
+        per_cell_v: float | None,
+        cam_ok: bool,
+        measured_cam_fps: float,
+        cam_status: dict[str, Any] | None,
+        qr_rule_ok: bool,
+        geofence_ok: bool,
+        bm: BoundaryManager | None,
+        planner: SearchPlanner | None,
+        drone_inside_safe: bool | None,
+        distance_to_fence_m: float | None,
+    ) -> list[dict[str, Any]]:
+        gps = snap.gps
+        bat = snap.battery
+        ekf = snap.ekf
+        cam_backend = str(getattr(self._settings.camera, "backend", "legacy")).strip().lower()
+        min_cam_fps = 20.0 if cam_backend == "fast" else 10.0
+        cam_go = bool(cam_ok and measured_cam_fps >= min_cam_fps)
+
+        det_alive_fn = getattr(self._box_detector, "is_alive", None)
+        det_proc_ok = bool(det_alive_fn()) if callable(det_alive_fn) else True
+        vis_thread_ok = True if self._vision_thread is None else self._vision_thread.is_alive()
+        det_go = bool(self._box_detector is not None and det_proc_ok and vis_thread_ok)
+
+        disk_go = False
+        disk_detail = "Disk check unavailable"
+        try:
+            target_dir = self._settings.logging.log_dir
+            if not target_dir.exists():
+                target_dir = self._settings.project_root
+            du = shutil.disk_usage(target_dir)
+            free_mb = du.free / (1024.0 * 1024.0)
+            used_pct = (100.0 * du.used / du.total) if du.total > 0 else 100.0
+            disk_go = bool(free_mb >= 500.0 and used_pct < 90.0)
+            disk_detail = f"{free_mb / 1024.0:.1f} GB free ({used_pct:.1f}% used)"
+        except OSError as exc:
+            disk_detail = f"Disk check error: {exc}"
+
+        return [
+            {
+                "id": "telemetry_fresh",
+                "label": "Telemetry Fresh",
+                "go": bool(required_fresh_ok),
+                "detail": "All 5 required MAVLink streams fresh" if required_fresh_ok else ", ".join(stale_reasons),
+            },
+            {
+                "id": "gps_ekf",
+                "label": "GPS / EKF",
+                "go": bool(gps_ok and ekf_ok_bool),
+                "detail": (
+                    f"{gps.fix_type_name if gps else 'NO_GPS'}, "
+                    f"{gps.satellites_visible if (gps and gps.satellites_visible is not None) else 0} sats, "
+                    f"HDOP {gps.hdop if (gps and gps.hdop is not None) else '--'}, "
+                    f"EKF {'OK' if ekf_ok_bool else ('WAIT' if ekf is not None else 'MISSING')}"
+                ),
+            },
+            {
+                "id": "battery",
+                "label": "Battery",
+                "go": bool(batt_ok and not stale_batt),
+                "detail": (
+                    f"{bat.voltage_v:.2f}V ({per_cell_v:.2f}V/cell)"
+                    if (bat and bat.voltage_v is not None and per_cell_v is not None)
+                    else (f"{bat.voltage_v:.2f}V" if (bat and bat.voltage_v is not None) else "No battery telemetry")
+                ),
+            },
+            {
+                "id": "camera_fps",
+                "label": "Camera FPS",
+                "go": cam_go,
+                "detail": (
+                    f"{measured_cam_fps:.1f} FPS (min {min_cam_fps:.0f}, "
+                    f"{(cam_status or {}).get('profile', cam_backend)})"
+                ),
+            },
+            {
+                "id": "detector_alive",
+                "label": "Detector Alive",
+                "go": det_go,
+                "detail": (
+                    f"{self._settings.vision.box_detector_backend} @ {self._yolo_fps:.1f} FPS"
+                    if det_go
+                    else f"{self._settings.vision.box_detector_backend} offline"
+                ),
+            },
+            {
+                "id": "qr_rule",
+                "label": "QR Rule",
+                "go": bool(qr_rule_ok),
+                "detail": self._qr_rule.regex if qr_rule_ok else "Regex unset",
+            },
+            {
+                "id": "fence_set",
+                "label": "Fence Set",
+                "go": bool(geofence_ok),
+                "detail": (
+                    f"{bm.shape} ({len(planner.waypoints)} waypoints)"
+                    if (geofence_ok and bm is not None and planner is not None)
+                    else "Not configured"
+                ),
+            },
+            {
+                "id": "drone_inside_fence",
+                "label": "Drone Inside Fence",
+                "go": bool(drone_inside_safe is True),
+                "detail": (
+                    f"INSIDE (+{distance_to_fence_m:.1f}m margin)"
+                    if (drone_inside_safe is True and distance_to_fence_m is not None)
+                    else (
+                        f"OUTSIDE ({distance_to_fence_m:.1f}m)"
+                        if (drone_inside_safe is False and distance_to_fence_m is not None)
+                        else "Waiting for fence + local NED position"
+                    )
+                ),
+            },
+            {
+                "id": "disk_space",
+                "label": "Disk Space",
+                "go": disk_go,
+                "detail": disk_detail,
+            },
+        ]
 
     def _evaluate_telemetry_freshness(
         self,

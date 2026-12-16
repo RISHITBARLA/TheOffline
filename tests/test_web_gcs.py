@@ -1088,6 +1088,109 @@ class WebGcsUnitAndIntegrationTest(unittest.TestCase):
             finally:
                 os.chdir(prev_cwd)
 
+    def test_preflight_go_no_go_11_checks_and_ui_tab(self) -> None:
+        self._push_telem(mode="STABILIZE", armed=False, alt_m=0.0)
+        self.store.handle_message(
+            FakeMavMsg("GLOBAL_POSITION_INT", time_boot_ms=2000, lat=172830574, lon=785529811, alt=500000, relative_alt=0, vx=0, vy=0, vz=0, hdg=0)
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tiles_dir = root / "tiles"
+            tile_file = tiles_dir / "18" / "188294" / "118422.png"
+            tile_file.parent.mkdir(parents=True, exist_ok=True)
+            tile_file.write_bytes(b"\x89PNG\r\n\x1a\nFAKE")
+            (tiles_dir / "index.json").write_text(
+                json.dumps({"center_lat": 17.2830574, "center_lon": 78.5529811, "radius_km": 3.0}),
+                encoding="utf-8",
+            )
+            proj = dataclasses.replace(
+                self.settings.project,
+                boundary_config=root / "boundary.json",
+                qr_rule_config=root / "qr_rule.json",
+            )
+            mis = dataclasses.replace(self.settings.mission, results_dir=root / "results", recorder_enabled=False)
+            log_cfg = dataclasses.replace(self.settings.logging, log_dir=root / "logs")
+            settings = dataclasses.replace(self.settings, project=proj, mission=mis, logging=log_cfg)
+            movement = MovementController(
+                self.conn, self.store, self.safety_cfg, self.ctrl_cfg, self.mav_cfg, boundary=None, allow_pending_boundary=True
+            )
+            fake_cam = mock.MagicMock()
+            fake_cam.is_open = True
+            fake_cam.get_status.return_value = {"backend": "fast", "profile": "primary_2028x1520_YUV420_40fps", "measured_fps": 39.8}
+            btn = StartButtonListener(mis, simulate_only=True)
+            mgr = MissionManager(
+                settings=settings,
+                telemetry=self.store,
+                movement=movement,
+                boundary=None,
+                search_planner=None,
+                camera=fake_cam,
+                box_detector=mock.MagicMock(),
+                box_tracker=BoxConfirmationTracker(3, 5, 90.0),
+                qr_scanner=mock.MagicMock(),
+                qr_rule=QrRuleConfig(r"^(\d{2})$", 1, True, "12"),
+                start_button=btn,
+                result_logger=ResultLogger(root / "results", image_encoder=lambda *_: b"JPG"),
+                lock_path=root / "mission.lock",
+                allow_pending_boundary=True,
+            )
+            mgr.step()
+
+            gcs = WebGcsServer(mgr, mis, host="127.0.0.1", port=0, tiles_dir=tiles_dir)
+            gcs.start()
+            try:
+                addr = gcs.server_address
+                assert addr is not None
+                base_url = f"http://127.0.0.1:{addr[1]}"
+
+                _, h_bytes = _http_get_bytes(f"{base_url}/")
+                html = h_bytes.decode("utf-8")
+                self.assertIn("mainTabPreflight", html)
+                self.assertIn("Pre-Flight GO / NO-GO", html)
+                self.assertIn("preflightTableBody", html)
+                self.assertNotIn("http://", html)
+                self.assertNotIn("https://", html)
+
+                _http_json(
+                    f"{base_url}/api/geofence",
+                    {"shape": "grid_cells", "cell_size_m": 5, "cells": [[r, c] for r in range(-2, 2) for c in range(-2, 2)]},
+                )
+                _, st_go = _http_json(f"{base_url}/api/status")
+                pf = st_go["preflight"]
+                expected_ids = [
+                    "telemetry_fresh",
+                    "gps_ekf",
+                    "battery",
+                    "camera_fps",
+                    "detector_alive",
+                    "qr_rule",
+                    "fence_set",
+                    "drone_inside_fence",
+                    "tiles_present",
+                    "disk_space",
+                    "no_under_voltage",
+                ]
+                self.assertEqual([c["id"] for c in pf["checks"]], expected_ids)
+                self.assertTrue(pf["overall_go"], pf)
+                self.assertEqual(pf["go_count"], 11)
+
+                with mock.patch.object(
+                    gcs,
+                    "_get_pi_health",
+                    return_value={"cpu_percent": 20.0, "temp_c": 45.0, "under_voltage_now": True, "throttled_hex": "0x50005", "power_ok": False},
+                ):
+                    _, st_uv = _http_json(f"{base_url}/api/status")
+                    by_id = {c["id"]: c for c in st_uv["preflight"]["checks"]}
+                    self.assertFalse(st_uv["preflight"]["overall_go"])
+                    self.assertFalse(by_id["no_under_voltage"]["go"])
+
+                self.store.handle_message(FakeMavMsg("LOCAL_POSITION_NED", time_boot_ms=3000, x=50.0, y=0.0, z=0.0, vx=0, vy=0, vz=0))
+                _, st_out = _http_json(f"{base_url}/api/status")
+                by_id_out = {c["id"]: c for c in st_out["preflight"]["checks"]}
+                self.assertFalse(by_id_out["drone_inside_fence"]["go"])
+            finally:
+                gcs.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

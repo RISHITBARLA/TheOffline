@@ -722,6 +722,10 @@ _INDEX_HTML = """<!doctype html>
         <section class="card">
           <div class="main-tabs">
             <button id="mainTabMap" class="main-tab-btn active" onclick="selectMainTab('map')">Live Map &amp; Geofence</button>
+            <button id="mainTabPreflight" class="main-tab-btn" onclick="selectMainTab('preflight')">
+              <span>Pre-Flight GO / NO-GO</span>
+              <span id="preflightTabPill" class="pill warn" style="padding:1px 6px;font-size:10px;">NO-GO</span>
+            </button>
             <button id="mainTabSetup" class="main-tab-btn" onclick="selectMainTab('setup')">
               <span>Flight Limits &amp; QR Setup</span>
               <span id="setupPendingPill" class="pill good" style="padding:1px 6px;font-size:10px;">OK</span>
@@ -835,7 +839,24 @@ _INDEX_HTML = """<!doctype html>
             <div id="fenceStatus" class="status-msg mono"></div>
           </div>
 
-          <!-- TAB 2: FLIGHT LIMITS & QR SETUP -->
+          <!-- TAB 2: PRE-FLIGHT GO / NO-GO -->
+          <div id="mainPanelPreflight" class="main-panel">
+            <div id="preflightOverallBanner" class="banner alert mono">NO-GO: Waiting for pre-flight checks...</div>
+            <div style="overflow-x:auto;">
+              <table style="width:100%;border-collapse:collapse;font-size:12px;">
+                <thead>
+                  <tr style="border-bottom:1px solid var(--border);color:var(--muted);text-align:left;">
+                    <th style="padding:6px 8px;">Check</th>
+                    <th style="padding:6px 8px;width:90px;">Status</th>
+                    <th style="padding:6px 8px;">Measured / Detail</th>
+                  </tr>
+                </thead>
+                <tbody id="preflightTableBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- TAB 3: FLIGHT LIMITS & QR SETUP -->
           <div id="mainPanelSetup" class="main-panel">
             <div class="card-head">
               <h3><span>Flight Limits &amp; QR Rule</span><span id="cfgLockBadge" class="pill">EDITABLE</span></h3>
@@ -939,7 +960,7 @@ _INDEX_HTML = """<!doctype html>
 
     function selectMainTab(name) {
       activeMainTab = name;
-      ['map', 'setup', 'logs'].forEach(t => {
+      ['map', 'preflight', 'setup', 'logs'].forEach(t => {
         const cap = t.charAt(0).toUpperCase() + t.slice(1);
         document.getElementById('mainTab' + cap).classList.toggle('active', t === name);
         document.getElementById('mainPanel' + cap).classList.toggle('active', t === name);
@@ -2596,6 +2617,35 @@ _INDEX_HTML = """<!doctype html>
           } else {
             pend.style.display = 'none';
           }
+        }
+
+        // Pre-Flight GO / NO-GO checklist (11 checks)
+        const pf = d.preflight;
+        if (pf && Array.isArray(pf.checks)) {
+          const pfPill = document.getElementById('preflightTabPill');
+          const pfBanner = document.getElementById('preflightOverallBanner');
+          if (pf.overall_go) {
+            pfPill.className = 'pill good';
+            pfPill.textContent = `GO ${pf.go_count}/${pf.total_checks}`;
+            pfBanner.className = 'banner found mono';
+            pfBanner.textContent = `GO — ALL ${pf.total_checks} PRE-FLIGHT CHECKS PASSED (ready for RC TX arm & Start Mission inside fence)`;
+          } else {
+            pfPill.className = 'pill danger';
+            pfPill.textContent = `NO-GO (${pf.no_go_count})`;
+            pfBanner.className = 'banner alert mono';
+            pfBanner.textContent = `NO-GO — ${pf.no_go_count} OF ${pf.total_checks} CHECKS REQUIRE ATTENTION`;
+          }
+          document.getElementById('preflightTableBody').innerHTML = pf.checks.map(item => {
+            const pillCls = item.go ? 'pill good' : 'pill danger';
+            const pillTxt = item.go ? 'GO' : 'NO-GO';
+            const lbl = String(item.label || item.id).replace(/</g, '&lt;');
+            const det = String(item.detail || '--').replace(/</g, '&lt;');
+            return `<tr style="border-bottom:1px solid #16212e;">
+              <td style="padding:6px 8px;font-weight:700;">${lbl}</td>
+              <td style="padding:6px 8px;"><span class="${pillCls}">${pillTxt}</span></td>
+              <td class="mono" style="padding:6px 8px;color:var(--muted);">${det}</td>
+            </tr>`;
+          }).join('');
         }
 
         // Diagnostics Tab
