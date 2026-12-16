@@ -279,6 +279,12 @@ class VisionConfig:
     camera_pitch_deg: float = 0.0
     detector_multiprocess: bool = False
     detector_cpu_cores: tuple[int, ...] = (1, 2, 3)
+    qr_step_down_altitudes_m: tuple[float, ...] = (9.0, 7.0, 5.0, 4.0, 3.0, 2.0)
+    qr_min_sharpness: float = 40.0
+    qr_box_highlight_clip_pct: float = 0.08
+    box_length_m: float = 0.40
+    box_width_m: float = 0.30
+    box_height_m: float = 0.25
 
 
 @dataclass(frozen=True)
@@ -640,6 +646,33 @@ def load_settings(
         raise ConfigError("'vision.detector_cpu_cores' must be a non-empty list of non-negative CPU core indices.")
     det_cores = tuple(raw_cores)
 
+    raw_step_alts = vis_raw.get("qr_step_down_altitudes_m", [9.0, 7.0, 5.0, 4.0, 3.0, 2.0])
+    if (
+        not isinstance(raw_step_alts, list)
+        or not raw_step_alts
+        or any(isinstance(a, bool) or not isinstance(a, (int, float)) or float(a) <= 0.0 for a in raw_step_alts)
+    ):
+        raise ConfigError("'vision.qr_step_down_altitudes_m' must be a non-empty list of positive altitudes (m).")
+    qr_step_alts = tuple(float(a) for a in raw_step_alts)
+
+    raw_min_sharp = vis_raw.get("qr_min_sharpness", 40.0)
+    if isinstance(raw_min_sharp, bool) or not isinstance(raw_min_sharp, (int, float)) or float(raw_min_sharp) < 0.0:
+        raise ConfigError("'vision.qr_min_sharpness' must be a number >= 0.")
+
+    raw_clip_pct = vis_raw.get("qr_box_highlight_clip_pct", 0.08)
+    if (
+        isinstance(raw_clip_pct, bool)
+        or not isinstance(raw_clip_pct, (int, float))
+        or not (0.0 < float(raw_clip_pct) < 1.0)
+    ):
+        raise ConfigError("'vision.qr_box_highlight_clip_pct' must be in (0.0, 1.0).")
+
+    def _vis_dim(key: str, default: float) -> float:
+        val = vis_raw.get(key, default)
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or float(val) <= 0.0:
+            raise ConfigError(f"'vision.{key}' must be a positive number (metres).")
+        return float(val)
+
     vision_cfg = VisionConfig(
         qr_size_m=_require_positive_number(vis_raw, "qr_size_m", "vision"),
         qr_default_modules=_require_positive_int(vis_raw, "qr_default_modules", "vision"),
@@ -676,6 +709,12 @@ def load_settings(
         camera_pitch_deg=float(cam_pitch_deg),
         detector_multiprocess=det_mp,
         detector_cpu_cores=det_cores,
+        qr_step_down_altitudes_m=qr_step_alts,
+        qr_min_sharpness=float(raw_min_sharp),
+        qr_box_highlight_clip_pct=float(raw_clip_pct),
+        box_length_m=_vis_dim("box_length_m", 0.40),
+        box_width_m=_vis_dim("box_width_m", 0.30),
+        box_height_m=_vis_dim("box_height_m", 0.25),
     )
 
     yaw_aligned = nav_raw.get("yaw_aligned_strips", False)

@@ -22,13 +22,20 @@ from mission.qr_payload_parser import (
     extract_two_digit_code,
     load_qr_rule,
 )
+from tools.bench_qr_crop_vs_still import run_qr_crop_vs_still_benchmark
+from vision.fast_camera import FastCamera
 from vision.qr_scanner import (
     QRBurstVoter,
     QRDecodeResult,
     QRScanner,
+    QrAttemptRecord,
     build_image_variants,
+    compute_blur_score,
+    compute_effective_ppm,
     decode_burst,
+    deskew_box_top_qr,
     estimate_qr_pixels_per_module,
+    estimate_slant_range_m,
     format_qr_resolution_report,
 )
 
@@ -253,6 +260,88 @@ class QrScannerAndPpmTest(unittest.TestCase):
         self.assertEqual(fake_img.last_slice, (slice(280, 420), slice(180, 320)))
         self.assertEqual(res.bbox, (190, 295, 40, 40))
         self.assertEqual(res.polygon, [(190, 295), (230, 335)])
+
+    def test_zxing_first_priority_before_pyzbar_and_opencv(self) -> None:
+        calls: list[str] = []
+
+        def fake_zxing(img: object) -> list[tuple[str, tuple[int, int, int, int] | None, list[tuple[int, int]]]]:
+            calls.append(f"zxing:{img}")
+            if img == "img_gray":
+                return [("ZX-19", (5, 5, 20, 20), [(5, 5), (25, 5), (25, 25), (5, 25)])]
+            return []
+
+        def fake_pyzbar(img: object) -> list[tuple[str, tuple[int, int, int, int] | None, list[tuple[int, int]]]]:
+            calls.append(f"pyzbar:{img}")
+            return [("ZB-19", None, [])]
+
+        scanner = QRScanner(
+            self.vis_cfg,
+            variant_builder=self._dummy_variants,
+            pyzbar_decoder=fake_pyzbar,
+            opencv_decoder=lambda img: calls.append(f"cv:{img}") or [],
+            zxing_decoder=fake_zxing,
+        )
+        res = scanner.scan_frame("dummy")
+        self.assertIsNotNone(res)
+        assert res is not None
+        self.assertEqual(res.decoder, "zxingcpp")
+        self.assertEqual(res.payload, "ZX-19")
+        self.assertEqual(calls, ["zxing:img_gray"])
+
+    @unittest.skipIf(cv2 is None or np is None, "OpenCV/NumPy required for deskew & blur tests")
+    def test_deskew_blur_rejection_slant_ppm_and_roi_highlight_metering(self) -> None:
+        assert np is not None and cv2 is not None
+        # Blur rejection: uniform flat image has score 0 vs sharp checkerboard
+        flat = np.full((120, 120), 128, dtype=np.uint8)
+        sharp = flat.copy()
+        cv2.rectangle(sharp, (20, 20), (100, 100), 250, -1)
+        cv2.rectangle(sharp, (35, 35), (85, 85), 10, -1)
+        self.assertLess(compute_blur_score(flat), 5.0)
+        self.assertGreater(compute_blur_score(sharp), 100.0)
+
+        # Perspective deskew warps an oblique white rectangle cleanly into square crop
+        oblique = np.full((240, 320), 60, dtype=np.uint8)
+        pts = np.array([[70, 50], [250, 75], [220, 195], [45, 175]], dtype=np.int32)
+        cv2.fillPoly(oblique, [pts], 240)
+        cv2.rectangle(oblique, (115, 95), (175, 145), 15, -1)
+        warped = deskew_box_top_qr(oblique, out_size=240)
+        self.assertIsNotNone(warped)
+        assert warped is not None
+        self.assertEqual(warped.shape, (240, 240))
+
+        # Blur check rejects uniform crop in scan_roi without crashing
+        scanner = QRScanner(
+            self.vis_cfg,
+            pyzbar_decoder=lambda _: [("SHOULD_NOT_DECODE", None, [])],
+            opencv_decoder=lambda _: [],
+            zxing_decoder=lambda _: [],
+        )
+        self.assertIsNone(scanner.scan_roi(flat, (0, 0, 120, 120), padding_px=0, min_sharpness=40.0))
+
+        # Slant range + PPM estimation at 5m, 45 deg pitch on 2028px main stream
+        slant = estimate_slant_range_m(5.0, camera_pitch_deg=45.0)
+        self.assertIsNotNone(slant)
+        assert slant is not None
+        self.assertAlmostEqual(slant, 5.0 / math.cos(math.radians(45.0)), places=4)
+        ppm_2028 = compute_effective_ppm(slant, qr_size_m=0.27, qr_modules=29, image_width_px=2028, hfov_deg=55.0)
+        self.assertIsNotNone(ppm_2028)
+        assert ppm_2028 is not None
+        self.assertGreater(ppm_2028, 2.0)
+
+        # Box-ROI sunlight highlight clipping pushes FastCamera gain/exposure DOWN
+        cam = FastCamera(self.settings.camera)
+        cam.set_metering_roi((100, 100, 80, 80), highlight_clip_pct=0.05)
+        lores_y = np.full((480, 640), 90, dtype=np.uint8)
+        lores_y[100:180, 100:180] = 252  # clipped sunlit white label inside box ROI
+        ctrl_out = cam._exposure_ctrl.update(252.0, now_mono=10.0)
+        self.assertIsNotNone(ctrl_out)
+        assert ctrl_out is not None
+        self.assertLess(ctrl_out["AnalogueGain"], 2.0)
+
+        # Synthetic crop vs still benchmark CLI runs cleanly
+        bench_res = run_qr_crop_vs_still_benchmark(frames=3, stills=2, altitude_m=5.0, synthetic=True)
+        self.assertEqual(bench_res["main_y_crop"]["frames_tested"], 3)
+        self.assertEqual(bench_res["full_still_4056"]["stills_tested"], 2)
 
 
 if __name__ == "__main__":

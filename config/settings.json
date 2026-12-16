@@ -147,12 +147,19 @@
     "camera_yaw_offset_deg": 0.0,
     "camera_pitch_deg": 45.0,
     "detector_multiprocess": true,
-    "detector_cpu_cores": [1, 2, 3]
+    "detector_cpu_cores": [1, 2, 3],
+    "_measure_todo": "TODO: Replace box_length_m/width_m/height_m and qr_size_m with exact field measurements (cm).",
+    "qr_step_down_altitudes_m": [9.0, 7.0, 5.0, 4.0, 3.0, 2.0],
+    "qr_min_sharpness": 40.0,
+    "qr_box_highlight_clip_pct": 0.08,
+    "box_length_m": 0.40,
+    "box_width_m": 0.30,
+    "box_height_m": 0.25
   },
   "navigation": {
     "_comment": "Stage 6 search planning & boundary margin defaults; adjust per field size in Web GCS.",
     "boundary_margin_m": 2.0,
-    "search_altitude_m": 4.0,
+    "search_altitude_m": 5.5,
     "search_speed_mps": 2.0,
     "strip_overlap_ratio": 0.2,
     "coverage_cell_size_m": 1.0,

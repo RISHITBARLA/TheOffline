@@ -849,7 +849,7 @@ _INDEX_HTML = """<!doctype html>
                 <label>Max Climb/Drop (m/s) <input id="cfgMaxV" type="number" step="0.1" placeholder="1.5"></label>
                 <label>Fence Safety Margin (m) <input id="cfgMargin" type="number" step="0.5" placeholder="2.0"></label>
                 <label>Min Alt (m) <input id="cfgMinAlt" type="number" step="0.5" placeholder="1.5"></label>
-                <label>Search Alt (m) <input id="cfgSearchAlt" type="number" step="0.5" placeholder="4.0"></label>
+                <label>Search Alt (m) <input id="cfgSearchAlt" type="number" step="0.5" placeholder="5.5"></label>
                 <label>Max Alt (m) <input id="cfgMaxAlt" type="number" step="0.5" placeholder="20.0"></label>
                 <label>QR Scan Alt (m) <input id="cfgQrAlt" type="number" step="0.5" placeholder="2.0"></label>
                 <label>Max Search Time (s) <input id="cfgMaxTime" type="number" step="10" placeholder="300"></label>

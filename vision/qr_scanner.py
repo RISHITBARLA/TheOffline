@@ -35,6 +35,11 @@ except ImportError:  # pragma: no cover - installed in Pi venv
     np = None
 
 try:
+    import zxingcpp
+except ImportError:  # pragma: no cover - installed on Pi via pip zxing-cpp
+    zxingcpp = None
+
+try:
     from pyzbar import pyzbar
     from pyzbar.pyzbar import ZBarSymbol
 except ImportError:  # pragma: no cover - installed in Pi venv + apt libzbar0
@@ -90,6 +95,152 @@ class QrResolutionEstimate:
     qr_width_px: float
     pixels_per_module: float
     meets_min_ppm: bool
+
+
+@dataclass(frozen=True)
+class QrAttemptRecord:
+    """Structured telemetry record for a single long-range or step-down QR decode attempt."""
+
+    timestamp_mono: float
+    altitude_m: float | None
+    slant_range_m: float | None
+    pixels_per_module: float | None
+    blur_score: float
+    decoder: str | None
+    variant: str | None
+    source_stream: str
+    payload: str | None
+    outcome: str  # "decoded" | "blurred" | "unreadable"
+    decode_time_ms: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "t_mono": round(self.timestamp_mono, 2),
+            "altitude_m": None if self.altitude_m is None else round(self.altitude_m, 2),
+            "slant_range_m": None if self.slant_range_m is None else round(self.slant_range_m, 2),
+            "ppm": None if self.pixels_per_module is None else round(self.pixels_per_module, 2),
+            "blur": round(self.blur_score, 1),
+            "decoder": self.decoder,
+            "variant": self.variant,
+            "stream": self.source_stream,
+            "payload": self.payload,
+            "outcome": self.outcome,
+            "ms": round(self.decode_time_ms, 1),
+        }
+
+
+def compute_blur_score(image: Any) -> float:
+    """Return Laplacian variance sharpness score of an image/crop (0.0 if unavailable)."""
+    if cv2 is None or np is None or not hasattr(image, "shape"):
+        return 0.0
+    shape = getattr(image, "shape", ())
+    if len(shape) < 2 or int(shape[0]) < 8 or int(shape[1]) < 8:
+        return 0.0
+    gray = _to_grayscale(image)
+    lap = cv2.Laplacian(gray, cv2.CV_32F)
+    return float(np.var(lap))
+
+
+def estimate_slant_range_m(
+    altitude_m: float | None,
+    camera_pitch_deg: float = 45.0,
+    horiz_offset_m: float | None = None,
+) -> float | None:
+    """Estimate slant range (m) from camera to box along the pitched sightline."""
+    if altitude_m is None or altitude_m <= 0.0:
+        return None
+    if horiz_offset_m is not None and horiz_offset_m >= 0.0:
+        return math.hypot(float(altitude_m), float(horiz_offset_m))
+    cos_p = max(0.15, math.cos(math.radians(abs(float(camera_pitch_deg)))))
+    return float(altitude_m) / cos_p
+
+
+def compute_effective_ppm(
+    slant_range_m: float | None,
+    qr_size_m: float,
+    qr_modules: int,
+    image_width_px: int,
+    hfov_deg: float = 55.0,
+) -> float | None:
+    """Estimate QR pixels-per-module at a given slant range ``slant_range_m``."""
+    if slant_range_m is None or slant_range_m <= 0.0 or qr_size_m <= 0.0 or qr_modules <= 0 or image_width_px <= 0:
+        return None
+    ground_w = 2.0 * float(slant_range_m) * math.tan(math.radians(hfov_deg / 2.0))
+    gsd = ground_w / float(image_width_px)
+    return (float(qr_size_m) / max(1e-9, gsd)) / float(qr_modules)
+
+
+def _order_quad_points(pts: Any) -> Any:
+    """Order 4 corner points consistently as (top-left, top-right, bottom-right, bottom-left)."""
+    s = pts.sum(axis=1)
+    diff = np.diff(pts, axis=1).reshape(-1)
+    tl = pts[int(np.argmin(s))]
+    br = pts[int(np.argmax(s))]
+    tr = pts[int(np.argmin(diff))]
+    bl = pts[int(np.argmax(diff))]
+    return np.array([tl, tr, br, bl], dtype=np.float32)
+
+
+def deskew_box_top_qr(image: Any, out_size: int = 360) -> Any | None:
+    """Detect an oblique bright quad/label on the box top and perspective-warp it square."""
+    if cv2 is None or np is None or not hasattr(image, "shape"):
+        return None
+    shape = getattr(image, "shape", ())
+    if len(shape) < 2:
+        return None
+    h, w = int(shape[0]), int(shape[1])
+    if h < 24 or w < 24:
+        return None
+    gray = _to_grayscale(image)
+    crop_area = float(h * w)
+
+    # Highlight bright white paper label / top face, then find dominant 4-corner contour
+    _, thresh = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    best_quad: Any = None
+    best_area = 0.0
+    for cnt in contours:
+        area = float(cv2.contourArea(cnt))
+        if area < 0.08 * crop_area or area > 0.94 * crop_area:
+            continue
+        peri = cv2.arcLength(cnt, True)
+        approx = cv2.approxPolyDP(cnt, 0.04 * peri, True)
+        if len(approx) == 4 and cv2.isContourConvex(approx):
+            if area > best_area:
+                best_area = area
+                best_quad = approx.reshape(4, 2).astype(np.float32)
+        elif area > best_area:
+            rect = cv2.minAreaRect(cnt)
+            box = cv2.boxPoints(rect).astype(np.float32)
+            rw, rh = rect[1]
+            if min(rw, rh) > 12.0 and (max(rw, rh) / max(1.0, min(rw, rh))) <= 2.4:
+                best_area = area
+                best_quad = box
+
+    if best_quad is None:
+        return None
+
+    ordered = _order_quad_points(best_quad)
+    pad = max(12, int(round(out_size * 0.06)))
+    dst = np.array(
+        [
+            [pad, pad],
+            [out_size - 1 - pad, pad],
+            [out_size - 1 - pad, out_size - 1 - pad],
+            [pad, out_size - 1 - pad],
+        ],
+        dtype=np.float32,
+    )
+    mat = cv2.getPerspectiveTransform(ordered, dst)
+    warped = cv2.warpPerspective(
+        gray,
+        mat,
+        (out_size, out_size),
+        flags=cv2.INTER_CUBIC,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=255,
+    )
+    return warped
 
 
 def estimate_qr_pixels_per_module(
@@ -257,7 +408,7 @@ def _polygon_to_bbox(points: list[tuple[int, int]]) -> tuple[int, int, int, int]
 
 
 class QRScanner:
-    """Multi-variant QR code decoder using pyzbar first and OpenCV QRCodeDetector fallback."""
+    """Multi-variant QR code decoder using zxing-cpp first, then pyzbar, then OpenCV fallback."""
 
     def __init__(
         self,
@@ -265,12 +416,49 @@ class QRScanner:
         variant_builder: Callable[[Any, VisionConfig], list[tuple[str, Any, float]]] | None = None,
         pyzbar_decoder: Callable[[Any], list[tuple[str, tuple[int, int, int, int] | None, list[tuple[int, int]]]]] | None = None,
         opencv_decoder: Callable[[Any], list[tuple[str, tuple[int, int, int, int] | None, list[tuple[int, int]]]]] | None = None,
+        zxing_decoder: Callable[[Any], list[tuple[str, tuple[int, int, int, int] | None, list[tuple[int, int]]]]] | None = None,
     ) -> None:
         self._config = config
         self._variant_builder = variant_builder or build_image_variants
+        self._has_custom_zxing = zxing_decoder is not None
+        self._zxing_decoder = zxing_decoder or self._default_zxing_decode
         self._pyzbar_decoder = pyzbar_decoder or self._default_pyzbar_decode
         self._opencv_decoder = opencv_decoder or self._default_opencv_decode
         self._cv_detector: Any = None
+
+    def _default_zxing_decode(
+        self,
+        img: Any,
+    ) -> list[tuple[str, tuple[int, int, int, int] | None, list[tuple[int, int]]]]:
+        if zxingcpp is None or not hasattr(img, "shape"):
+            return []
+        try:
+            qr_fmt = getattr(getattr(zxingcpp, "BarcodeFormat", None), "QRCode", None)
+            if hasattr(zxingcpp, "read_barcodes"):
+                items = zxingcpp.read_barcodes(img, formats=qr_fmt) if qr_fmt is not None else zxingcpp.read_barcodes(img)
+            elif hasattr(zxingcpp, "read_barcode"):
+                one = zxingcpp.read_barcode(img, formats=qr_fmt) if qr_fmt is not None else zxingcpp.read_barcode(img)
+                items = [one] if one is not None else []
+            else:
+                items = []
+        except Exception as exc:
+            LOGGER.debug("zxingcpp decode exception: %s", exc)
+            return []
+
+        results: list[tuple[str, tuple[int, int, int, int] | None, list[tuple[int, int]]]] = []
+        for item in items:
+            text = str(getattr(item, "text", "") or "").strip()
+            if not text:
+                continue
+            pos = getattr(item, "position", None)
+            poly: list[tuple[int, int]] = []
+            if pos is not None:
+                for attr in ("top_left", "top_right", "bottom_right", "bottom_left"):
+                    pt = getattr(pos, attr, None)
+                    if pt is not None:
+                        poly.append((int(round(pt.x)), int(round(pt.y))))
+            results.append((text, _polygon_to_bbox(poly), poly))
+        return results
 
     def _default_pyzbar_decode(
         self,
@@ -343,6 +531,7 @@ class QRScanner:
         padding_px: int | None = None,
         *,
         fast_preview: bool = False,
+        min_sharpness: float | None = None,
     ) -> QRDecodeResult | None:
         """Crop a region of interest ``(x, y, w, h)`` before decoding and map coordinates back."""
         shape = getattr(image, "shape", None)
@@ -359,7 +548,24 @@ class QRScanner:
             return None
 
         crop = image[y0:y1, x0:x1]
+        if min_sharpness is not None and min_sharpness > 0.0 and hasattr(crop, "dtype"):
+            if compute_blur_score(crop) < float(min_sharpness):
+                return None
+
         res = self.scan_frame(crop, fast_preview=fast_preview)
+        if res is None and not fast_preview and cv2 is not None and hasattr(crop, "dtype"):
+            warped = deskew_box_top_qr(crop)
+            if warped is not None:
+                w_res = self.scan_frame(warped)
+                if w_res is not None:
+                    res = QRDecodeResult(
+                        payload=w_res.payload,
+                        decoder=w_res.decoder,
+                        variant=f"{w_res.variant}_deskew",
+                        bbox=(0, 0, max(1, x1 - x0), max(1, y1 - y0)),
+                        polygon=[],
+                        decode_time_ms=w_res.decode_time_ms,
+                    )
         if res is None and not fast_preview and cv2 is not None and hasattr(crop, "dtype"):
             # Oblique perspective views compress one axis; deskew vertically/horizontally cleanly
             crop_h, crop_w = int(crop.shape[0]), int(crop.shape[1])
@@ -407,22 +613,25 @@ class QRScanner:
         )
 
     def scan_frame(self, image: Any, *, fast_preview: bool = False) -> QRDecodeResult | None:
-        """Attempt QR decode across variants using pyzbar first, then OpenCV fallback.
+        """Attempt QR decode across variants using zxing-cpp -> pyzbar -> OpenCV fallback.
 
-        When ``fast_preview=True``, only decodes raw grayscale with pyzbar (falling back to
-        OpenCV only when pyzbar is unavailable) to keep Raspberry Pi preview CPU low (~10 ms).
+        When ``fast_preview=True``, decodes raw grayscale only to keep Raspberry Pi CPU low (~10 ms).
         """
         started = time.monotonic()
         if fast_preview:
             variants = [("gray", _to_grayscale(image), 1.0)]
-            decoders: tuple[tuple[str, Callable[[Any], list[tuple[str, tuple[int, int, int, int] | None, list[tuple[int, int]]]]]], ...] = (
-                (("pyzbar", self._pyzbar_decoder),)
-                if pyzbar is not None
-                else (("opencv", self._opencv_decoder),)
-            )
+            fast_list: list[tuple[str, Callable[[Any], list[tuple[str, tuple[int, int, int, int] | None, list[tuple[int, int]]]]]]] = []
+            if zxingcpp is not None or self._has_custom_zxing:
+                fast_list.append(("zxingcpp", self._zxing_decoder))
+            if pyzbar is not None:
+                fast_list.append(("pyzbar", self._pyzbar_decoder))
+            if not fast_list:
+                fast_list.append(("opencv", self._opencv_decoder))
+            decoders = tuple(fast_list)
         else:
             variants = self._variant_builder(image, self._config)
             decoders = (
+                ("zxingcpp", self._zxing_decoder),
                 ("pyzbar", self._pyzbar_decoder),
                 ("opencv", self._opencv_decoder),
             )

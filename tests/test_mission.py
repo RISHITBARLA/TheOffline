@@ -421,7 +421,7 @@ class MissionManagerStateMachineTest(unittest.TestCase):
             # Configure 45-deg forward camera + 2.0m close QR scan altitude + short box_lost_timeout
             mgr._settings = dataclasses.replace(
                 mgr._settings,
-                vision=dataclasses.replace(mgr._settings.vision, camera_pitch_deg=45.0),
+                vision=dataclasses.replace(mgr._settings.vision, camera_pitch_deg=45.0, qr_step_down_altitudes_m=(2.0,)),
                 mission=dataclasses.replace(
                     mgr._settings.mission,
                     qr_scan_altitude_m=2.0,
@@ -518,6 +518,98 @@ class MissionManagerStateMachineTest(unittest.TestCase):
             btn.trigger_simulated_hold()
             self.assertEqual(mgr.step(), MissionState.AWAIT_START)
             self.assertIn("Start Mission blocked", mgr.status_reason)
+
+    def test_step_down_qr_scan_reduces_standoff_and_stops_at_first_valid_consensus(self) -> None:
+        self._push_telem(mode="GUIDED", armed=True, alt_m=5.5, north_m=0.0, east_m=0.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr, btn = self._build_manager(tmp)
+            mgr._settings = dataclasses.replace(
+                mgr._settings,
+                vision=dataclasses.replace(
+                    mgr._settings.vision,
+                    camera_pitch_deg=45.0,
+                    qr_step_down_altitudes_m=(9.0, 7.0, 5.0, 4.0, 3.0, 2.0),
+                    qr_burst_frames=2,
+                    qr_burst_min_votes=2,
+                ),
+                mission=dataclasses.replace(mgr._settings.mission, qr_scan_altitude_m=None),
+            )
+            # First two step hovers (5.0m & 4.0m) are unreadable (None), 3.0m decodes COMP:42
+            # (Each unreadable frame invokes scan_roi + scan_frame = 2 calls -> 4 calls per 2-frame hover)
+            scan_calls = {"n": 0}
+
+            def _step_decode(*_args, **_kwargs):
+                scan_calls["n"] += 1
+                if scan_calls["n"] <= 8:
+                    return None
+                return QRDecodeResult(
+                    payload="COMP:42",
+                    decoder="zxingcpp",
+                    variant="gray",
+                    bbox=(100, 100, 120, 120),
+                    decode_time_ms=8.0,
+                )
+
+            self.fake_qr_scanner.scan_roi.side_effect = _step_decode
+            self.fake_qr_scanner.scan_frame.side_effect = _step_decode
+
+            for _ in range(4):
+                mgr.step()
+            btn.trigger_simulated_hold()
+            self.assertEqual(mgr.step(), MissionState.SEARCHING)
+
+            # Box at (10.0, 0.0)
+            cand = BoxCandidate(bbox=(290, 210, 60, 60), center_px=(320.0, 240.0), confidence=0.95, source="yolo_ncnn")
+            mgr._vision_queue.put(
+                VisionDetectionEvent(
+                    timestamp_mono=time.monotonic(),
+                    box_state=ConfirmedBoxResult(True, 3, 5, True, cand),
+                    ground_offset=GroundOffsetEstimate(10.0, 0.0, 10.0, 5.5, north_m=10.0, east_m=0.0),
+                    frame_width=640,
+                    frame_height=480,
+                )
+            )
+            self.assertEqual(mgr.step(), MissionState.BOX_DETECTED)
+            # Search at 5.5m clamps step-down schedule to <= 5.5m -> [5.0, 4.0, 3.0, 2.0]
+            self.assertEqual(mgr._qr_step_altitudes, [5.0, 4.0, 3.0, 2.0])
+            time.sleep(0.08)
+            self.assertEqual(mgr.step(), MissionState.TARGET_ALIGNMENT)
+
+            # Arrive at 5.0m step -> standoff = 5.0m -> N=5.0, alt=5.0
+            self._push_telem(mode="GUIDED", armed=True, alt_m=5.0, north_m=5.0, east_m=0.0)
+            self.assertEqual(mgr.step(), MissionState.QR_SCANNING)
+            for _ in range(25):
+                if mgr.step() == MissionState.TARGET_ALIGNMENT:
+                    break
+                time.sleep(0.02)
+            # Unreadable is NOT a decoy -> stepped down to 4.0m with closer standoff N=6.0
+            self.assertEqual(mgr.state, MissionState.TARGET_ALIGNMENT)
+            self.assertEqual(mgr._qr_step_index, 1)
+            self.assertEqual(mgr.get_gcs_snapshot()["map"]["target_approach_ne"], [6.0, 0.0])
+
+            # Arrive at 4.0m step -> unreadable again -> steps down to 3.0m with standoff N=7.0
+            self._push_telem(mode="GUIDED", armed=True, alt_m=4.0, north_m=6.0, east_m=0.0)
+            self.assertEqual(mgr.step(), MissionState.QR_SCANNING)
+            for _ in range(25):
+                if mgr.step() == MissionState.TARGET_ALIGNMENT:
+                    break
+                time.sleep(0.02)
+            self.assertEqual(mgr.state, MissionState.TARGET_ALIGNMENT)
+            self.assertEqual(mgr._qr_step_index, 2)
+            self.assertEqual(mgr.get_gcs_snapshot()["map"]["target_approach_ne"], [7.0, 0.0])
+
+            # Arrive at 3.0m step -> decodes COMP:42 -> RESULT_VALIDATION -> MISSION_COMPLETE
+            self._push_telem(mode="GUIDED", armed=True, alt_m=3.0, north_m=7.0, east_m=0.0)
+            self.assertEqual(mgr.step(), MissionState.QR_SCANNING)
+            for _ in range(25):
+                if mgr.step() == MissionState.RESULT_VALIDATION:
+                    break
+                time.sleep(0.02)
+            self.assertEqual(mgr.state, MissionState.RESULT_VALIDATION)
+            self.assertEqual(mgr.step(), MissionState.MISSION_COMPLETE)
+            assert mgr.saved_result is not None
+            self.assertEqual(mgr.saved_result.two_digit_code, "42")
+            self.assertGreaterEqual(len(mgr.get_gcs_snapshot()["qr"]["attempt_log"]), 6)
 
 
 if __name__ == "__main__":

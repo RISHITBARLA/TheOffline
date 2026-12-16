@@ -72,8 +72,17 @@ from vision.box_detection import (
     load_camera_calibration,
 )
 from vision.camera import CapturedFrame, DownwardCamera
-from vision.fast_camera import FastCamera
-from vision.qr_scanner import QRBurstVoter, QRDecodeResult, QRScanner
+from vision.fast_camera import FastCamera, crop_main_y
+from vision.qr_scanner import (
+    QRBurstVoter,
+    QRDecodeResult,
+    QRScanner,
+    QrAttemptRecord,
+    compute_blur_score,
+    compute_effective_ppm,
+    deskew_box_top_qr,
+    estimate_slant_range_m,
+)
 from vision.recorder import RecordedFrameData, RunRecorder
 
 LOGGER = logging.getLogger(__name__)
@@ -99,6 +108,38 @@ def _push_drop_oldest(q: queue.Queue[Any], item: Any) -> None:
                 q.get_nowait()
             except queue.Empty:
                 pass
+
+
+def build_qr_step_down_schedule(
+    configured_steps: tuple[float, ...] | list[float],
+    current_alt_m: float | None,
+    min_alt_m: float | None,
+    max_alt_m: float | None,
+    qr_scan_alt_m: float | None = None,
+) -> list[float]:
+    """Build strictly descending clamped QR step-down altitudes (never above current/max or below min)."""
+    lo = 0.5 if min_alt_m is None else max(0.5, float(min_alt_m))
+    hi = 50.0 if max_alt_m is None else max(lo, float(max_alt_m))
+
+    clamped = sorted({round(float(a), 2) for a in configured_steps if lo - 1e-6 <= float(a) <= hi + 1e-6}, reverse=True)
+    if qr_scan_alt_m is not None and (lo - 1e-6 <= float(qr_scan_alt_m) <= hi + 1e-6):
+        q_alt = round(float(qr_scan_alt_m), 2)
+        if q_alt not in clamped:
+            clamped.append(q_alt)
+            clamped = sorted(set(clamped), reverse=True)
+
+    if current_alt_m is not None and current_alt_m > 0.0:
+        cap = float(current_alt_m) + 0.5
+        below_or_near = [a for a in clamped if a <= cap]
+        if below_or_near:
+            clamped = below_or_near
+        elif clamped:
+            clamped = [clamped[-1]]
+
+    if not clamped:
+        fallback = qr_scan_alt_m if qr_scan_alt_m is not None else (current_alt_m if current_alt_m is not None else lo)
+        clamped = [round(max(lo, min(hi, float(fallback))), 2)]
+    return clamped
 
 
 class MissionManager:
@@ -202,6 +243,10 @@ class MissionManager:
 
         self._qr_scan_in_progress = False
         self._qr_attempts = 0
+        self._qr_step_altitudes: list[float] = []
+        self._qr_step_index: int = 0
+        self._step_move_start_mono: float | None = None
+        self._qr_attempt_log: deque[dict[str, Any]] = deque(maxlen=60)
         self._pending_qr_event: QrScanCompletedEvent | None = None
         self._saved_result: SavedMissionResult | None = None
         self._decoded_qr_text: str | None = None
@@ -719,7 +764,7 @@ class MissionManager:
         if climb_rate_mps is None and snap.vfr_hud is not None:
             climb_rate_mps = snap.vfr_hud.climb_mps
         if self._state in {MissionState.BOX_DETECTED, MissionState.TARGET_ALIGNMENT, MissionState.QR_SCANNING}:
-            target_alt_m = self._settings.mission.qr_scan_altitude_m or self._settings.navigation.search_altitude_m
+            target_alt_m = self._current_qr_target_alt_m(snap)
         else:
             target_alt_m = self._settings.navigation.search_altitude_m
         ground_speed = (
@@ -1114,6 +1159,9 @@ class MissionManager:
                 "two_digit_code": self._decoded_two_digit,
                 "saved_result_id": self._saved_result.result_id if self._saved_result else None,
                 "qr_attempts": self._qr_attempts,
+                "step_altitudes_m": list(self._qr_step_altitudes),
+                "step_index": self._qr_step_index,
+                "attempt_log": list(self._qr_attempt_log)[-15:],
                 "live_qr_text": self._live_preview_qr.payload if self._live_preview_qr is not None else None,
                 "live_qr_code": self._live_preview_qr_code,
                 "live_qr_decoder": self._live_preview_qr.decoder if self._live_preview_qr is not None else None,
@@ -1542,7 +1590,19 @@ class MissionManager:
             self._target_approach_ne = None
             self._target_approach_yaw_rad = None
             self._target_lock_mono = None
+            self._step_move_start_mono = None
             self._box_coord_locked = False
+            self._qr_step_altitudes = []
+            self._qr_step_index = 0
+        if isinstance(self._camera, FastCamera):
+            self._camera.set_metering_roi(None)
+
+    def _current_qr_target_alt_m(self, snap: TelemetrySnapshot) -> float | None:
+        if self._qr_step_altitudes and 0 <= self._qr_step_index < len(self._qr_step_altitudes):
+            return self._qr_step_altitudes[self._qr_step_index]
+        if self._settings.mission.qr_scan_altitude_m is not None:
+            return self._settings.mission.qr_scan_altitude_m
+        return self._current_alt_m(snap)
 
     def _compute_approach_point_ne(
         self,
@@ -1554,7 +1614,7 @@ class MissionManager:
         pitch_deg = self._settings.vision.camera_pitch_deg
         if abs(pitch_deg) <= 1.0:
             return box_ne
-        standoff_m = max(0.0, min(5.0, target_alt_m * math.tan(math.radians(abs(pitch_deg)))))
+        standoff_m = max(0.0, min(12.0, target_alt_m * math.tan(math.radians(abs(pitch_deg)))))
         sign = -1.0 if pitch_deg > 0.0 else 1.0
         cos_y = math.cos(approach_yaw_rad)
         sin_y = math.sin(approach_yaw_rad)
@@ -1596,6 +1656,16 @@ class MissionManager:
                 locked_box = est_box
                 approach_yaw = math.atan2(de, dn) if math.hypot(dn, de) > 0.25 else yaw_r
                 self._target_lock_mono = now_mono
+                self._step_move_start_mono = now_mono
+                cur_alt = self._current_alt_m(snap)
+                self._qr_step_altitudes = build_qr_step_down_schedule(
+                    self._settings.vision.qr_step_down_altitudes_m,
+                    current_alt_m=cur_alt,
+                    min_alt_m=self._settings.safety.min_altitude_m,
+                    max_alt_m=self._settings.safety.max_altitude_m,
+                    qr_scan_alt_m=self._settings.mission.qr_scan_altitude_m,
+                )
+                self._qr_step_index = 0
             else:
                 # Only gently refine while still comfortably far away; strictly freeze close-in so cropped boxes never drift target
                 dist_to_locked = distance_ne_m(cur_pt, self._target_box_ne)
@@ -1614,7 +1684,7 @@ class MissionManager:
             self._box_coord_locked = True
 
         alt_m = self._current_alt_m(snap)
-        ref_alt = self._settings.mission.qr_scan_altitude_m or (alt_m if alt_m is not None and alt_m > 0.0 else 2.0)
+        ref_alt = self._current_qr_target_alt_m(snap) or (alt_m if alt_m is not None and alt_m > 0.0 else 2.0)
         approach_pt = self._compute_approach_point_ne(locked_box, approach_yaw, ref_alt)
         with self._nav_lock:
             self._target_approach_ne = approach_pt
@@ -1758,8 +1828,14 @@ class MissionManager:
             self._last_box_bbox = (cand.a3_sheet_bbox or cand.bbox) if cand else self._last_box_bbox
             self._lock_or_refine_box_target(snap, vision_evt.ground_offset, now_mono, initial_lock=not self._box_coord_locked)
 
+        if isinstance(self._camera, FastCamera) and self._last_box_bbox is not None:
+            self._camera.set_metering_roi(
+                self._last_box_bbox,
+                highlight_clip_pct=self._settings.vision.qr_box_highlight_clip_pct,
+            )
+
         alt_m = self._current_alt_m(snap)
-        target_alt = self._settings.mission.qr_scan_altitude_m
+        target_alt = self._current_qr_target_alt_m(snap)
         vz_down = 0.0
         alt_aligned = True
         if target_alt is not None and alt_m is not None:
@@ -1874,15 +1950,17 @@ class MissionManager:
 
         self._movement.command_velocity(vx_fwd_mps=vx, vy_right_mps=vy, vz_down_mps=vz_down)
 
-    def _step_qr_scanning(self, _snap: TelemetrySnapshot, _now_mono: float) -> None:
+    def _step_qr_scanning(self, snap: TelemetrySnapshot, now_mono: float) -> None:
         # Keep sending 10 Hz zero-velocity hold while async QR worker executes.
         self._movement.hold_position()
 
         if not self._qr_scan_in_progress:
             self._qr_scan_in_progress = True
+            cur_alt = self._current_alt_m(snap)
+            is_lowest = self._qr_step_index >= max(0, len(self._qr_step_altitudes) - 1)
             self._qr_thread = threading.Thread(
                 target=self._qr_scan_worker,
-                args=(self._last_box_bbox,),
+                args=(self._last_box_bbox, cur_alt, is_lowest),
                 name="mission-qr-scan",
                 daemon=True,
             )
@@ -1902,7 +1980,30 @@ class MissionManager:
             )
             return
 
+        # Unreadable QR is NOT a decoy: step down cleanly with closer 45-deg standoff, stopping on first valid consensus
         self._qr_attempts += 1
+        if self._box_coord_locked and self._target_box_ne is not None:
+            if self._qr_step_index + 1 < len(self._qr_step_altitudes):
+                self._qr_step_index += 1
+                next_alt = self._qr_step_altitudes[self._qr_step_index]
+                yaw_ref = self._target_approach_yaw_rad if self._target_approach_yaw_rad is not None else 0.0
+                next_approach = self._compute_approach_point_ne(self._target_box_ne, yaw_ref, next_alt)
+                with self._nav_lock:
+                    self._target_approach_ne = next_approach
+                    self._step_move_start_mono = now_mono
+                self._transition(
+                    MissionState.TARGET_ALIGNMENT,
+                    f"QR unreadable at step {self._qr_step_index}; descending to {next_alt:.1f}m with closer standoff.",
+                )
+                return
+
+            self._qr_attempts = 0
+            self._transition(
+                MissionState.RETURN_OR_LAND,
+                "QR unreadable at lowest step-down altitude; returning to launch.",
+            )
+            return
+
         if self._qr_attempts >= self._settings.mission.qr_max_scan_attempts:
             self._qr_attempts = 0
             self._clear_box_target_lock()
@@ -2216,14 +2317,13 @@ class MissionManager:
                 self._stop_event.wait(0.1)
 
     def _qr_preview_worker_loop(self) -> None:
-        """Async live-QR preview worker running off the preview and YOLO threads (~4 Hz, fast-preview mode)."""
+        """Async live-QR preview worker separated from SEARCHING (~4 Hz; uses 2028x1520 main_y ROI when available)."""
         active_preview_states = {
             MissionState.BOOT,
             MissionState.SELF_CHECK,
             MissionState.READY,
             MissionState.ARMED,
             MissionState.AWAIT_START,
-            MissionState.SEARCHING,
             MissionState.BOX_DETECTED,
             MissionState.TARGET_ALIGNMENT,
         }
@@ -2255,22 +2355,61 @@ class MissionManager:
                 box_state = self._last_box_state
                 if box_state is not None and box_state.candidate is not None:
                     roi_box = box_state.candidate.a3_sheet_bbox or box_state.candidate.bbox
-                    roi_pad = max(self._settings.vision.qr_roi_padding_px, int(max(roi_box[2], roi_box[3]) * 0.25))
-                    try:
-                        cand_qr = (
-                            self._qr_scanner.scan_roi(frame.image, roi_box, padding_px=roi_pad, fast_preview=True)
-                            if is_real_scanner
-                            else self._qr_scanner.scan_roi(frame.image, roi_box, padding_px=roi_pad)
-                        )
-                        if isinstance(cand_qr, QRDecodeResult):
-                            live_qr = cand_qr
-                    except Exception:
-                        live_qr = None
+                    if getattr(frame, "main_y", None) is not None and getattr(frame, "main_size", None) is not None:
+                        main_crop, main_xywh = crop_main_y(frame, roi_box, pad_ratio=0.25)
+                        if main_crop is not None and main_xywh is not None:
+                            try:
+                                cand_qr = (
+                                    self._qr_scanner.scan_frame(main_crop, fast_preview=True)
+                                    if is_real_scanner
+                                    else self._qr_scanner.scan_frame(main_crop)
+                                )
+                                if isinstance(cand_qr, QRDecodeResult):
+                                    sx = float(frame.width) / float(frame.main_size[0])
+                                    sy = float(frame.height) / float(frame.main_size[1])
+                                    mx, my, _, _ = main_xywh
+                                    shifted_bbox = (
+                                        (
+                                            int(round((cand_qr.bbox[0] + mx) * sx)),
+                                            int(round((cand_qr.bbox[1] + my) * sy)),
+                                            max(1, int(round(cand_qr.bbox[2] * sx))),
+                                            max(1, int(round(cand_qr.bbox[3] * sy))),
+                                        )
+                                        if cand_qr.bbox is not None
+                                        else None
+                                    )
+                                    shifted_poly = [
+                                        (int(round((px + mx) * sx)), int(round((py + my) * sy)))
+                                        for px, py in cand_qr.polygon
+                                    ]
+                                    live_qr = QRDecodeResult(
+                                        payload=cand_qr.payload,
+                                        decoder=cand_qr.decoder,
+                                        variant=f"{cand_qr.variant}_main_y",
+                                        bbox=shifted_bbox,
+                                        polygon=shifted_poly,
+                                        decode_time_ms=cand_qr.decode_time_ms,
+                                    )
+                            except Exception:
+                                live_qr = None
+                    if not isinstance(live_qr, QRDecodeResult):
+                        roi_pad = max(self._settings.vision.qr_roi_padding_px, int(max(roi_box[2], roi_box[3]) * 0.25))
+                        try:
+                            cand_qr = (
+                                self._qr_scanner.scan_roi(frame.image, roi_box, padding_px=roi_pad, fast_preview=True)
+                                if is_real_scanner
+                                else self._qr_scanner.scan_roi(frame.image, roi_box, padding_px=roi_pad)
+                            )
+                            if isinstance(cand_qr, QRDecodeResult):
+                                live_qr = cand_qr
+                        except Exception:
+                            live_qr = None
                 if not isinstance(live_qr, QRDecodeResult):
+                    scan_src = getattr(frame, "main_y", None) if getattr(frame, "main_y", None) is not None else frame.image
                     live_qr = (
-                        self._qr_scanner.scan_frame(frame.image, fast_preview=True)
+                        self._qr_scanner.scan_frame(scan_src, fast_preview=True)
                         if is_real_scanner
-                        else self._qr_scanner.scan_frame(frame.image)
+                        else self._qr_scanner.scan_frame(scan_src)
                     )
 
                 if isinstance(live_qr, QRDecodeResult):
@@ -2298,34 +2437,234 @@ class MissionManager:
                 LOGGER.exception("Error in non-blocking live QR preview worker.")
                 self._stop_event.wait(0.1)
 
-    def _qr_scan_worker(self, box_bbox_lores: tuple[int, int, int, int] | None) -> None:
-        """Capture burst of stills with ROI cropping + burst voting without blocking 10 Hz control."""
+    def _record_qr_attempt(
+        self,
+        *,
+        alt_m: float | None,
+        slant_m: float | None,
+        ppm: float | None,
+        blur_score: float,
+        stream_label: str,
+        res: QRDecodeResult | None,
+        outcome: str,
+        elapsed_ms: float,
+    ) -> None:
+        rec = QrAttemptRecord(
+            timestamp_mono=time.monotonic(),
+            altitude_m=alt_m,
+            slant_range_m=slant_m,
+            pixels_per_module=ppm,
+            blur_score=blur_score,
+            decoder=res.decoder if res is not None else None,
+            variant=res.variant if res is not None else None,
+            source_stream=stream_label,
+            payload=res.payload if res is not None else None,
+            outcome=outcome,
+            decode_time_ms=elapsed_ms,
+        )
+        self._qr_attempt_log.append(rec.to_dict())
+        LOGGER.info(
+            "QR attempt [%s]: alt=%sm slant=%sm ppm=%s blur=%.1f decoder=%s outcome=%s payload=%r (%.1fms)",
+            stream_label,
+            f"{alt_m:.2f}" if alt_m is not None else "n/a",
+            f"{slant_m:.2f}" if slant_m is not None else "n/a",
+            f"{ppm:.2f}" if ppm is not None else "n/a",
+            blur_score,
+            rec.decoder or "none",
+            outcome,
+            rec.payload,
+            elapsed_ms,
+        )
+
+    def _decode_crop_with_deskew(self, crop: Any) -> QRDecodeResult | None:
+        res = self._qr_scanner.scan_frame(crop)
+        if res is None and hasattr(crop, "dtype"):
+            warped = deskew_box_top_qr(crop)
+            if warped is not None:
+                w_res = self._qr_scanner.scan_frame(warped)
+                if w_res is not None:
+                    return QRDecodeResult(
+                        payload=w_res.payload,
+                        decoder=w_res.decoder,
+                        variant=f"{w_res.variant}_deskew",
+                        bbox=w_res.bbox,
+                        polygon=w_res.polygon,
+                        decode_time_ms=w_res.decode_time_ms,
+                    )
+        return res
+
+    def _qr_scan_worker(
+        self,
+        box_bbox_lores: tuple[int, int, int, int] | None,
+        scan_alt_m: float | None = None,
+        is_lowest_step: bool = True,
+    ) -> None:
+        """Decode QR from high-res 2028x1520 main_y box crop first, with 12MP still fallback at lowest step."""
         try:
             max_frames = self._settings.vision.qr_burst_frames
             min_votes = self._settings.vision.qr_burst_min_votes
-            voter = QRBurstVoter(window_size=max_frames, min_votes=min_votes)
+            min_sharp = float(self._settings.vision.qr_min_sharpness)
+            voter = QRBurstVoter(window_size=max(max_frames, 3), min_votes=min_votes)
             last_image: Any = None
             vote_outcome = None
+            slant_m = estimate_slant_range_m(
+                scan_alt_m,
+                camera_pitch_deg=self._settings.vision.camera_pitch_deg,
+                horiz_offset_m=(self._last_ground_offset.horizontal_distance_m if self._last_ground_offset else None),
+            )
 
-            for _ in range(max_frames):
-                if self._stop_event.is_set() or self._state != MissionState.QR_SCANNING:
-                    return
-                still = self._camera.capture_full_res_still()
-                last_image = still.image
-                res = None
-                if box_bbox_lores is not None:
-                    sx = float(still.width) / float(self._settings.camera.low_res_width)
-                    sy = float(still.height) / float(self._settings.camera.low_res_height)
-                    x, y, w, h = box_bbox_lores
-                    still_roi = (int(x * sx), int(y * sy), max(1, int(w * sx)), max(1, int(h * sy)))
-                    res = self._qr_scanner.scan_roi(still.image, still_roi)
+            if isinstance(self._camera, FastCamera):
+                self._camera.set_high_res_qr_mode(True)
+                self._camera.set_metering_roi(
+                    box_bbox_lores,
+                    highlight_clip_pct=self._settings.vision.qr_box_highlight_clip_pct,
+                )
+                try:
+                    last_ts = -1.0
+                    for _ in range(max_frames):
+                        if self._stop_event.is_set() or self._state != MissionState.QR_SCANNING:
+                            return
+                        frame = self._camera.get_sharpest(window_s=0.15) or self._camera.get_latest(timeout_s=0.08)
+                        if frame is None or (frame.timestamp_mono == last_ts):
+                            self._stop_event.wait(0.03)
+                            frame = self._camera.get_latest(timeout_s=0.08)
+                        if frame is None:
+                            continue
+                        last_ts = frame.timestamp_mono
+                        last_image = frame.image
+                        crop: Any = None
+                        stream_w = frame.main_size[0] if frame.main_size else frame.width
+                        stream_label = "main_y_crop"
+                        if frame.main_y is not None:
+                            if box_bbox_lores is not None:
+                                crop, _ = crop_main_y(frame, box_bbox_lores, pad_ratio=0.25)
+                            if crop is None:
+                                crop = frame.main_y
+                                stream_label = "main_y_full"
+                        else:
+                            crop = frame.image
+                            stream_w = frame.width
+                            stream_label = "lores_fallback"
 
-                if res is None:
-                    res = self._qr_scanner.scan_frame(still.image)
+                        ppm = compute_effective_ppm(
+                            slant_m,
+                            self._settings.vision.qr_size_m,
+                            self._settings.vision.qr_default_modules,
+                            stream_w,
+                            self._settings.camera.hfov_deg,
+                        )
+                        blur_val = compute_blur_score(crop) if hasattr(crop, "dtype") else 0.0
+                        t0 = time.monotonic()
+                        if hasattr(crop, "dtype") and min_sharp > 0.0 and blur_val < min_sharp:
+                            self._record_qr_attempt(
+                                alt_m=scan_alt_m,
+                                slant_m=slant_m,
+                                ppm=ppm,
+                                blur_score=blur_val,
+                                stream_label=stream_label,
+                                res=None,
+                                outcome="blurred",
+                                elapsed_ms=(time.monotonic() - t0) * 1000.0,
+                            )
+                            continue
 
-                vote_outcome = voter.add(res)
-                if vote_outcome.consensus_reached:
-                    break
+                        res = self._decode_crop_with_deskew(crop)
+                        elapsed_ms = (time.monotonic() - t0) * 1000.0
+                        self._record_qr_attempt(
+                            alt_m=scan_alt_m,
+                            slant_m=slant_m,
+                            ppm=ppm,
+                            blur_score=blur_val,
+                            stream_label=stream_label,
+                            res=res,
+                            outcome="decoded" if res is not None else "unreadable",
+                            elapsed_ms=elapsed_ms,
+                        )
+                        vote_outcome = voter.add(res)
+                        if vote_outcome.consensus_reached:
+                            break
+                finally:
+                    self._camera.set_high_res_qr_mode(False)
+                    self._camera.set_metering_roi(None)
+
+                if (vote_outcome is None or not vote_outcome.consensus_reached) and is_lowest_step:
+                    for _ in range(min(2, max_frames)):
+                        if self._stop_event.is_set() or self._state != MissionState.QR_SCANNING:
+                            return
+                        still = self._camera.capture_full_res_still()
+                        last_image = still.image
+                        ppm = compute_effective_ppm(
+                            slant_m,
+                            self._settings.vision.qr_size_m,
+                            self._settings.vision.qr_default_modules,
+                            still.width,
+                            self._settings.camera.hfov_deg,
+                        )
+                        blur_val = compute_blur_score(still.image) if hasattr(still.image, "dtype") else 0.0
+                        t0 = time.monotonic()
+                        res = None
+                        if box_bbox_lores is not None:
+                            sx = float(still.width) / float(self._settings.camera.low_res_width)
+                            sy = float(still.height) / float(self._settings.camera.low_res_height)
+                            x, y, w, h = box_bbox_lores
+                            still_roi = (int(x * sx), int(y * sy), max(1, int(w * sx)), max(1, int(h * sy)))
+                            res = self._qr_scanner.scan_roi(still.image, still_roi, min_sharpness=min_sharp)
+                        if res is None:
+                            res = self._qr_scanner.scan_frame(still.image)
+                        elapsed_ms = (time.monotonic() - t0) * 1000.0
+                        self._record_qr_attempt(
+                            alt_m=scan_alt_m,
+                            slant_m=slant_m,
+                            ppm=ppm,
+                            blur_score=blur_val,
+                            stream_label="still_4056",
+                            res=res,
+                            outcome="decoded" if res is not None else "unreadable",
+                            elapsed_ms=elapsed_ms,
+                        )
+                        vote_outcome = voter.add(res)
+                        if vote_outcome.consensus_reached:
+                            break
+            else:
+                for _ in range(max_frames):
+                    if self._stop_event.is_set() or self._state != MissionState.QR_SCANNING:
+                        return
+                    still = self._camera.capture_full_res_still()
+                    last_image = still.image
+                    ppm = compute_effective_ppm(
+                        slant_m,
+                        self._settings.vision.qr_size_m,
+                        self._settings.vision.qr_default_modules,
+                        still.width,
+                        self._settings.camera.hfov_deg,
+                    )
+                    blur_val = compute_blur_score(still.image) if hasattr(still.image, "dtype") else 0.0
+                    t0 = time.monotonic()
+                    res = None
+                    if box_bbox_lores is not None:
+                        sx = float(still.width) / float(self._settings.camera.low_res_width)
+                        sy = float(still.height) / float(self._settings.camera.low_res_height)
+                        x, y, w, h = box_bbox_lores
+                        still_roi = (int(x * sx), int(y * sy), max(1, int(w * sx)), max(1, int(h * sy)))
+                        res = self._qr_scanner.scan_roi(still.image, still_roi)
+
+                    if res is None:
+                        res = self._qr_scanner.scan_frame(still.image)
+
+                    elapsed_ms = (time.monotonic() - t0) * 1000.0
+                    self._record_qr_attempt(
+                        alt_m=scan_alt_m,
+                        slant_m=slant_m,
+                        ppm=ppm,
+                        blur_score=blur_val,
+                        stream_label="still_legacy",
+                        res=res,
+                        outcome="decoded" if res is not None else "unreadable",
+                        elapsed_ms=elapsed_ms,
+                    )
+                    vote_outcome = voter.add(res)
+                    if vote_outcome.consensus_reached:
+                        break
 
             winning = vote_outcome.winning_result if vote_outcome and vote_outcome.consensus_reached else None
             _push_drop_oldest(

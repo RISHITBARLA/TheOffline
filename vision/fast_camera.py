@@ -447,6 +447,26 @@ class FastCamera:
         self._fps_window_ts: deque[float] = deque(maxlen=45)
         self._profile_started_mono: float = 0.0
         self._low_fps_since_mono: float | None = None
+        self._metering_lock = threading.Lock()
+        self._metering_roi: tuple[int, int, int, int] | None = None
+        self._highlight_clip_pct: float = 0.08
+        self._last_roi_clip_frac: float | None = None
+
+    def set_metering_roi(
+        self,
+        lores_bbox: tuple[int, int, int, int] | None,
+        highlight_clip_pct: float = 0.08,
+    ) -> None:
+        """Set box-ROI (in lores pixel coords) for exposure metering to avoid sunlight white-label clipping."""
+        with self._metering_lock:
+            self._metering_roi = tuple(int(v) for v in lores_bbox) if lores_bbox is not None else None
+            self._highlight_clip_pct = max(0.01, min(0.8, float(highlight_clip_pct)))
+            if lores_bbox is None:
+                self._last_roi_clip_frac = None
+
+    def set_high_res_qr_mode(self, enabled: bool) -> None:
+        """Capture 2028x1520 ``main_y`` on every frame while hovering for high-res QR bursts."""
+        self._main_y_decimate = 1 if enabled else 4
 
     @property
     def is_open(self) -> bool:
@@ -682,10 +702,36 @@ class FastCamera:
         sharp = compute_sharpness_laplacian(lores_y, cv2_mod=self._cv2, np_mod=self._np)
         now_m = time.monotonic()
 
-        # Gain-first exposure adaptation from subsampled lores Y plane (<0.05 ms)
+        # Gain-first exposure adaptation from box-ROI (preventing sunlit white-label clipping) or full lores Y plane
         if self._np is not None and lores_y is not None:
-            mean_y = float(self._np.mean(lores_y[::4, ::4]))
-            ctrl_update = self._exposure_ctrl.update(mean_y, now_mono=now_m)
+            with self._metering_lock:
+                roi_box = self._metering_roi
+                clip_thresh = self._highlight_clip_pct
+            eff_luma: float | None = None
+            clip_frac: float | None = None
+            if roi_box is not None and len(getattr(lores_y, "shape", ())) >= 2:
+                rh, rw = int(lores_y.shape[0]), int(lores_y.shape[1])
+                rx, ry, rbw, rbh = roi_box
+                x0 = max(0, min(rw - 1, rx))
+                y0 = max(0, min(rh - 1, ry))
+                x1 = max(x0 + 1, min(rw, rx + max(1, rbw)))
+                y1 = max(y0 + 1, min(rh, ry + max(1, rbh)))
+                roi_patch = lores_y[y0:y1, x0:x1]
+                if getattr(roi_patch, "size", 0) > 0:
+                    roi_mean = float(self._np.mean(roi_patch))
+                    clip_frac = float(self._np.mean(roi_patch >= 245))
+                    # Pull exposure/gain down aggressively whenever bright label pixels clip above threshold
+                    if clip_frac > clip_thresh:
+                        eff_luma = max(
+                            roi_mean,
+                            float(self._config.fast_target_luma) * (1.0 + 3.0 * (clip_frac - clip_thresh)),
+                        )
+                    else:
+                        eff_luma = roi_mean
+            self._last_roi_clip_frac = round(clip_frac, 4) if clip_frac is not None else None
+            if eff_luma is None:
+                eff_luma = float(self._np.mean(lores_y[::4, ::4]))
+            ctrl_update = self._exposure_ctrl.update(eff_luma, now_mono=now_m)
             if ctrl_update is not None:
                 with self._cam_lock:
                     if self._picam2 is not None and self._is_open:
@@ -847,6 +893,8 @@ class FastCamera:
             "frames_captured": total_frames,
             "fallback_level": prof.level,
             "fallback_reason": self._fallback_reason,
+            "metering_roi": list(self._metering_roi) if self._metering_roi is not None else None,
+            "roi_clip_frac": self._last_roi_clip_frac,
         }
 
 
