@@ -697,7 +697,15 @@ class MissionManager:
         bat = snap.battery
         ekf = snap.ekf
 
-        yaw_deg = math.degrees(att.yaw_rad) % 360.0 if att is not None else (pos.heading_deg if pos else None)
+        yaw_deg = (
+            math.degrees(att.yaw_rad) % 360.0
+            if att is not None
+            else (
+                pos.heading_deg
+                if (pos and pos.heading_deg is not None)
+                else (float(snap.vfr_hud.heading_deg) if snap.vfr_hud is not None else None)
+            )
+        )
         alt_m = self._current_alt_m(snap)
         climb_rate_mps: float | None = None
         if pos is not None:
@@ -705,6 +713,8 @@ class MissionManager:
                 climb_rate_mps = -pos.vd_mps
             elif pos.global_vz_mps is not None:
                 climb_rate_mps = -pos.global_vz_mps
+        if climb_rate_mps is None and snap.vfr_hud is not None:
+            climb_rate_mps = snap.vfr_hud.climb_mps
         if self._state in {MissionState.BOX_DETECTED, MissionState.TARGET_ALIGNMENT, MissionState.QR_SCANNING}:
             target_alt_m = self._settings.mission.qr_scan_altitude_m or self._settings.navigation.search_altitude_m
         else:
@@ -712,8 +722,9 @@ class MissionManager:
         ground_speed = (
             math.hypot(pos.vn_mps, pos.ve_mps)
             if (pos is not None and pos.vn_mps is not None and pos.ve_mps is not None)
-            else None
+            else (snap.vfr_hud.groundspeed_mps if snap.vfr_hud is not None else None)
         )
+        ages_s, stale_map, required_fresh_ok, stale_reasons = self._evaluate_telemetry_freshness(snap)
         statustexts = (
             self._telemetry.recent_statustexts()[-5:]
             if hasattr(self._telemetry, "recent_statustexts")
@@ -1009,6 +1020,12 @@ class MissionManager:
                 "mode": hb.mode if hb else "UNKNOWN",
                 "armed": armed,
                 "heartbeat_age_s": None if snap.heartbeat_age_s is None else round(snap.heartbeat_age_s, 2),
+                "required_fresh_ok": required_fresh_ok,
+                "stale_reasons": stale_reasons,
+                "stale_timeout_s": round(self._settings.safety.telemetry_stale_timeout_s, 1),
+                "ages_s": ages_s,
+                "stale": stale_map,
+                "stream_counts": dict(snap.message_counts),
                 "gps": {
                     "fix_type": gps.fix_type if gps else 0,
                     "fix_type_name": gps.fix_type_name if gps else "NO_GPS",
@@ -1028,8 +1045,21 @@ class MissionManager:
                     "yaw_deg": round(yaw_deg, 1) if yaw_deg is not None else None,
                     "ground_speed_mps": round(ground_speed, 2) if ground_speed is not None else None,
                 },
+                "vfr_hud": (
+                    {
+                        "airspeed_mps": round(snap.vfr_hud.airspeed_mps, 2),
+                        "groundspeed_mps": round(snap.vfr_hud.groundspeed_mps, 2),
+                        "heading_deg": int(snap.vfr_hud.heading_deg),
+                        "throttle_pct": int(snap.vfr_hud.throttle_pct),
+                        "alt_m": round(snap.vfr_hud.alt_m, 2),
+                        "climb_mps": round(snap.vfr_hud.climb_mps, 2),
+                    }
+                    if snap.vfr_hud is not None
+                    else None
+                ),
                 "battery": {
                     "voltage_v": round(bat.voltage_v, 2) if (bat and bat.voltage_v is not None) else None,
+                    "current_a": round(bat.current_a, 2) if (bat and bat.current_a is not None) else None,
                     "per_cell_v": per_cell_v,
                     "cells": batt_cells,
                     "remaining_pct": bat.remaining_pct if bat else None,
@@ -1103,7 +1133,7 @@ class MissionManager:
                 "geofence_editable": geofence_editable,
             },
             "allowed_commands": {
-                "start_mission": self._state == MissionState.AWAIT_START,
+                "start_mission": self._state == MissionState.AWAIT_START and required_fresh_ok,
                 "hold": self._state in (ACTIVE_GUIDED_STATES - {MissionState.RETURN_OR_LAND}) and not self._remote_hold_active,
                 "resume": self._state in (ACTIVE_GUIDED_STATES - {MissionState.RETURN_OR_LAND}) and self._remote_hold_active,
                 "return_guided": self._state in ACTIVE_GUIDED_STATES,
@@ -1402,6 +1432,12 @@ class MissionManager:
         alt_m = self._current_alt_m(snap)
         min_alt = self._settings.safety.min_altitude_m or 0.0
         pos = snap.position
+        _, _, fresh_ok, stale_reasons = self._evaluate_telemetry_freshness(snap, now_mono=now_mono)
+        if not fresh_ok:
+            reason_txt = ", ".join(stale_reasons) if stale_reasons else "telemetry stale/missing"
+            self._status_reason = f"Start Mission blocked: {reason_txt}."
+            LOGGER.warning("Rejected start event because telemetry is stale/missing: %s", reason_txt)
+            return
         if (
             hb.mode != self._settings.safety.guided_mode_name
             or alt_m is None
@@ -1917,14 +1953,69 @@ class MissionManager:
         if not self._land_requested:
             self._land_requested = self._movement.request_land()
 
+    def _evaluate_telemetry_freshness(
+        self,
+        snap: TelemetrySnapshot,
+        now_mono: float | None = None,
+    ) -> tuple[dict[str, float | None], dict[str, bool], bool, list[str]]:
+        """Compute per-stream ages, STALE booleans, and Start-Mission freshness gate."""
+        now = snap.captured_mono if now_mono is None else float(now_mono)
+        hb_limit = max(0.5, float(self._settings.mavlink.heartbeat_timeout_s))
+        stale_limit = max(0.5, float(self._settings.safety.telemetry_stale_timeout_s))
+
+        pos = snap.position
+        raw_ages: dict[str, float | None] = {
+            "heartbeat": None if snap.heartbeat is None else max(0.0, now - snap.heartbeat.timestamp_mono),
+            "local_pos": (
+                max(0.0, now - pos.local_timestamp_mono)
+                if (pos is not None and pos.local_timestamp_mono is not None)
+                else None
+            ),
+            "global_pos": (
+                max(0.0, now - pos.global_timestamp_mono)
+                if (pos is not None and pos.global_timestamp_mono is not None)
+                else None
+            ),
+            "attitude": None if snap.attitude is None else max(0.0, now - snap.attitude.timestamp_mono),
+            "gps": None if snap.gps is None else max(0.0, now - snap.gps.timestamp_mono),
+            "battery": None if snap.battery is None else max(0.0, now - snap.battery.timestamp_mono),
+            "ekf": None if snap.ekf is None else max(0.0, now - snap.ekf.timestamp_mono),
+            "rc": None if snap.rc is None else max(0.0, now - snap.rc.timestamp_mono),
+            "vfr_hud": None if snap.vfr_hud is None else max(0.0, now - snap.vfr_hud.timestamp_mono),
+        }
+        alt_candidates = [
+            raw_ages["global_pos"] if (pos is not None and pos.relative_alt_m is not None) else None,
+            raw_ages["local_pos"] if (pos is not None and pos.down_m is not None) else None,
+            raw_ages["vfr_hud"] if snap.vfr_hud is not None else None,
+        ]
+        valid_alt_ages = [a for a in alt_candidates if a is not None]
+        raw_ages["altitude"] = min(valid_alt_ages) if valid_alt_ages else None
+
+        ages_s: dict[str, float | None] = {
+            k: (None if v is None else round(v, 2)) for k, v in raw_ages.items()
+        }
+        stale_map: dict[str, bool] = {}
+        for k, age in raw_ages.items():
+            limit = hb_limit if k == "heartbeat" else stale_limit
+            stale_map[k] = age is None or age > limit
+
+        stale_reasons: list[str] = []
+        for req_key in ("heartbeat", "local_pos", "attitude", "gps", "battery"):
+            if stale_map[req_key]:
+                age_val = raw_ages[req_key]
+                stale_reasons.append(f"{req_key}={'MISSING' if age_val is None else f'STALE({age_val:.1f}s)'}")
+        required_fresh_ok = len(stale_reasons) == 0
+        return ages_s, stale_map, required_fresh_ok, stale_reasons
+
     def _current_alt_m(self, snap: TelemetrySnapshot) -> float | None:
         pos = snap.position
-        if pos is None:
-            return None
-        if pos.relative_alt_m is not None:
-            return pos.relative_alt_m
-        if pos.down_m is not None:
-            return -pos.down_m
+        if pos is not None:
+            if pos.relative_alt_m is not None:
+                return pos.relative_alt_m
+            if pos.down_m is not None:
+                return -pos.down_m
+        if snap.vfr_hud is not None:
+            return snap.vfr_hud.alt_m
         return None
 
     def _frame_pump_loop(self) -> None:

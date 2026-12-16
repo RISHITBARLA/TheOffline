@@ -17,7 +17,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
@@ -44,6 +44,36 @@ BENCH_FAILSAFE_PARAMS: tuple[str, ...] = (
     "SYSID_MYGCS",
 )
 
+TELEM2_SERIAL_AND_MAV_PARAMS: tuple[str, ...] = (
+    "SERIAL0_PROTOCOL",
+    "SERIAL1_PROTOCOL",
+    "SERIAL2_PROTOCOL",
+    "SERIAL2_BAUD",
+    "MAV2_EXT_STAT",
+    "MAV2_EXTRA1",
+    "MAV2_EXTRA2",
+    "MAV2_EXTRA3",
+    "MAV2_POSITION",
+    "MAV2_RAW_SENS",
+    "MAV2_RC_CHAN",
+    "MAV2_OPTIONS",
+    "MAV3_EXT_STAT",
+    "MAV3_EXTRA1",
+    "MAV3_EXTRA2",
+    "MAV3_EXTRA3",
+    "MAV3_POSITION",
+    "MAV3_RAW_SENS",
+    "MAV3_RC_CHAN",
+    "MAV3_OPTIONS",
+    "SR2_EXT_STAT",
+    "SR2_EXTRA1",
+    "SR2_EXTRA2",
+    "SR2_EXTRA3",
+    "SR2_POSITION",
+    "SR2_RAW_SENS",
+    "SR2_RC_CHAN",
+)
+
 PARAM_DESCRIPTIONS: dict[str, str] = {
     "FS_THR_ENABLE": "RC throttle loss failsafe (0=Disabled, 1=RTL, 3=Land, 4=SmartRTL/RTL)",
     "FS_GCS_ENABLE": "GCS heartbeat failsafe (0=Disabled, 1=RTL, 5=Land)",
@@ -56,7 +86,69 @@ PARAM_DESCRIPTIONS: dict[str, str] = {
     "FENCE_ACTION": "Onboard fence breach action (1=RTL/Land, 4=Brake/Land)",
     "GUID_TIMEOUT": "Guided-mode velocity target timeout (seconds)",
     "SYSID_MYGCS": "Expected GCS MAVLink system ID (Pi uses settings.mavlink.source_system)",
+    "SERIAL0_PROTOCOL": "USB/SERIAL0 protocol (2 = MAVLink 2)",
+    "SERIAL1_PROTOCOL": "TELEM1/SERIAL1 protocol (2 = MAVLink 2)",
+    "SERIAL2_PROTOCOL": "TELEM2/SERIAL2 protocol (must be 2 = MAVLink 2 for Pi)",
+    "SERIAL2_BAUD": "TELEM2/SERIAL2 baud code (57 = 57600, 115 = 115200)",
+    "MAV2_EXT_STAT": "ArduPilot 4.7 stream group 2 extended status Hz (SYS_STATUS / GPS / VFR)",
+    "MAV2_EXTRA1": "ArduPilot 4.7 stream group 2 ATTITUDE Hz",
+    "MAV2_EXTRA2": "ArduPilot 4.7 stream group 2 VFR_HUD Hz",
+    "MAV2_EXTRA3": "ArduPilot 4.7 stream group 2 BATTERY_STATUS / EKF Hz",
+    "MAV2_POSITION": "ArduPilot 4.7 stream group 2 GLOBAL_POSITION_INT / LOCAL_POSITION_NED Hz",
+    "MAV2_RAW_SENS": "ArduPilot 4.7 stream group 2 raw IMU/pressure Hz",
+    "MAV2_RC_CHAN": "ArduPilot 4.7 stream group 2 RC_CHANNELS Hz",
+    "MAV2_OPTIONS": "ArduPilot 4.7 MAV2 options bitmask",
+    "MAV3_EXT_STAT": "ArduPilot 4.7 TELEM2 (when MAV3) extended status Hz (SYS_STATUS / GPS)",
+    "MAV3_EXTRA1": "ArduPilot 4.7 TELEM2 (when MAV3) ATTITUDE Hz",
+    "MAV3_EXTRA2": "ArduPilot 4.7 TELEM2 (when MAV3) VFR_HUD Hz",
+    "MAV3_EXTRA3": "ArduPilot 4.7 TELEM2 (when MAV3) BATTERY_STATUS / EKF Hz",
+    "MAV3_POSITION": "ArduPilot 4.7 TELEM2 (when MAV3) GLOBAL_POSITION_INT / LOCAL_POSITION_NED Hz",
+    "MAV3_RAW_SENS": "ArduPilot 4.7 TELEM2 (when MAV3) raw IMU/pressure Hz",
+    "MAV3_RC_CHAN": "ArduPilot 4.7 TELEM2 (when MAV3) RC_CHANNELS Hz",
+    "MAV3_OPTIONS": "ArduPilot 4.7 MAV3 options bitmask",
+    "SR2_EXT_STAT": "Legacy pre-4.7 TELEM2 extended status Hz (replaced by MAVn_EXT_STAT in 4.7)",
+    "SR2_EXTRA1": "Legacy pre-4.7 TELEM2 ATTITUDE Hz",
+    "SR2_EXTRA2": "Legacy pre-4.7 TELEM2 VFR_HUD Hz",
+    "SR2_EXTRA3": "Legacy pre-4.7 TELEM2 EKF Hz",
+    "SR2_POSITION": "Legacy pre-4.7 TELEM2 position Hz",
+    "SR2_RAW_SENS": "Legacy pre-4.7 TELEM2 raw sensors Hz",
+    "SR2_RC_CHAN": "Legacy pre-4.7 TELEM2 RC channels Hz",
 }
+
+
+def identify_telem2_mav_prefix(records: Mapping[str, RecordedParam] | dict[str, RecordedParam]) -> tuple[str, list[str]]:
+    """Determine which ArduPilot 4.7 MAVn_* (or legacy SR2_*) parameter prefix governs TELEM2/SERIAL2."""
+    notes: list[str] = []
+    has_mav3 = any(k.startswith("MAV3_") and records[k].found for k in records)
+    has_mav2 = any(k.startswith("MAV2_") and records[k].found for k in records)
+    has_sr2 = any(k.startswith("SR2_") and records[k].found for k in records)
+
+    s0 = records.get("SERIAL0_PROTOCOL")
+    s1 = records.get("SERIAL1_PROTOCOL")
+    s2 = records.get("SERIAL2_PROTOCOL")
+    if s2 and s2.found and s2.value is not None and int(round(s2.value)) not in (1, 2):
+        notes.append(f"WARNING: SERIAL2_PROTOCOL={s2.formatted_value()} (expected 2 for MAVLink 2 on TELEM2).")
+
+    if has_mav3 or has_mav2:
+        # In ArduPilot 4.7+, MAVLink instances map sequentially across ports configured as MAVLink (1 or 2).
+        mav_idx = 0
+        for p_rec in (s0, s1):
+            if p_rec is None or not p_rec.found or p_rec.value is None or int(round(p_rec.value)) in (1, 2):
+                mav_idx += 1
+        mav_idx += 1  # SERIAL2 slot
+        prefix = f"MAV{min(3, max(1, mav_idx))}_"
+        notes.append(
+            f"ArduPilot 4.7+ detected: TELEM2 (SERIAL2) uses {prefix}* parameters "
+            "(ArduPilot 4.7 renamed SRx_* -> 1-based MAVn_*)."
+        )
+        return prefix, notes
+
+    if has_sr2:
+        notes.append("Pre-4.7 firmware detected: TELEM2 uses legacy SR2_* stream parameters.")
+        return "SR2_", notes
+
+    notes.append("Could not detect MAVn_* or SR2_* stream parameters on Pixhawk.")
+    return "MAV3_", notes
 
 
 @dataclass(frozen=True)
@@ -245,6 +337,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="logs/pixhawk_failsafe_params.md",
         help="Output Markdown/text path (companion .json saved alongside)",
     )
+    parser.add_argument(
+        "--telem-streams",
+        action="store_true",
+        help="Also read ArduPilot 4.7 MAV2_*/MAV3_* (and legacy SR2_*) TELEM2 stream parameters",
+    )
     parser.add_argument("--retries", type=int, default=3, help="Read retries per parameter (default: 3)")
     return parser.parse_args(argv)
 
@@ -272,8 +369,20 @@ def main(argv: list[str] | None = None) -> int:
         conn.connect()
         endpoint = conn.wait_for_heartbeat(on_other_message=store.handle_message)
         store.set_target_system(endpoint.system_id)
-        records = read_parameters(conn, store, BENCH_FAILSAFE_PARAMS, retries=args.retries)
-        notes = assess_bench_params(records, expected_gcs_sysid=mav_cfg.source_system)
+        param_list = list(BENCH_FAILSAFE_PARAMS)
+        if args.telem_streams:
+            for pname in TELEM2_SERIAL_AND_MAV_PARAMS:
+                if pname not in param_list:
+                    param_list.append(pname)
+        records = read_parameters(conn, store, param_list, retries=args.retries)
+        notes = assess_bench_params(
+            {k: records[k] for k in BENCH_FAILSAFE_PARAMS if k in records},
+            expected_gcs_sysid=mav_cfg.source_system,
+        )
+        if args.telem_streams:
+            prefix, mav_notes = identify_telem2_mav_prefix(records)
+            notes.extend(mav_notes)
+            notes.append(f"Active TELEM2 stream prefix resolved as: {prefix}*")
         ts_str = get_drone_clock().format_timestamp()
 
         out_path = Path(args.output)

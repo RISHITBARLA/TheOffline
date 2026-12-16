@@ -19,7 +19,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 # Ensure MAVLink 2 framing is active (required for MAV_CMD_SET_MESSAGE_INTERVAL
 # and MAVLink 2 extension fields such as EKF_STATUS_REPORT).
@@ -76,9 +76,73 @@ MESSAGE_NAME_TO_ID: dict[str, int] = {
     "LOCAL_POSITION_NED": 32,
     "GLOBAL_POSITION_INT": 33,
     "RC_CHANNELS": 65,
+    "VFR_HUD": 74,
+    "BATTERY_STATUS": 147,
     "AUTOPILOT_VERSION": 148,
     "EKF_STATUS_REPORT": 193,
 }
+
+REQUIRED_TELEMETRY_STREAMS: tuple[str, ...] = (
+    "SYS_STATUS",
+    "BATTERY_STATUS",
+    "ATTITUDE",
+    "GLOBAL_POSITION_INT",
+    "LOCAL_POSITION_NED",
+    "GPS_RAW_INT",
+    "VFR_HUD",
+    "RC_CHANNELS",
+    "EKF_STATUS_REPORT",
+)
+
+
+def check_serial_port_holders(port: str, proc_root: Path = Path("/proc")) -> list[str]:
+    """Return descriptions of any OTHER process currently holding ``port`` open via ``/proc/*/fd``."""
+    if not port.startswith("/dev/") or not proc_root.is_dir():
+        return []
+    try:
+        target_resolved = str(Path(port).resolve())
+    except OSError:
+        target_resolved = port
+    target_names = {port, target_resolved}
+    my_pid = str(os.getpid())
+    holders: list[str] = []
+    try:
+        proc_entries = list(proc_root.iterdir())
+    except OSError:
+        return []
+
+    for pid_dir in proc_entries:
+        pid = pid_dir.name
+        if not pid.isdigit() or pid == my_pid:
+            continue
+        fd_dir = pid_dir / "fd"
+        try:
+            fds = list(fd_dir.iterdir())
+        except OSError:
+            continue
+        matched = False
+        for fd in fds:
+            try:
+                link_target = os.readlink(fd)
+            except OSError:
+                continue
+            if link_target in target_names:
+                matched = True
+                break
+        if matched:
+            cmdline = ""
+            try:
+                raw_cmd = (pid_dir / "cmdline").read_bytes()
+                cmdline = raw_cmd.replace(b"\x00", b" ").decode("utf-8", errors="replace").strip()
+            except OSError:
+                cmdline = ""
+            if not cmdline:
+                try:
+                    cmdline = (pid_dir / "comm").read_text(encoding="utf-8", errors="replace").strip()
+                except OSError:
+                    cmdline = "unknown"
+            holders.append(f"pid={pid} cmd={cmdline}")
+    return holders
 
 
 class PixhawkConnectionError(Exception):
@@ -138,9 +202,11 @@ class PixhawkConnection:
         self,
         config: MavlinkConfig,
         connection_factory: Callable[[str, int, int, int], Any] | None = None,
+        allow_shared_port: bool = False,
     ) -> None:
         self._config = config
         self._factory = connection_factory or _default_connection_factory
+        self._allow_shared_port = bool(allow_shared_port)
         self._master: Any = None
         self._tx_lock = threading.Lock()
         self._endpoint: HeartbeatEndpoint | None = None
@@ -175,6 +241,13 @@ class PixhawkConnection:
                 "On Raspberry Pi, verify UART is enabled (raspi-config -> Interface Options -> Serial Port) "
                 "and Pixhawk TELEM2 is wired to GPIO14/15."
             )
+        if port.startswith("/dev/") and not self._allow_shared_port:
+            holders = check_serial_port_holders(port)
+            if holders:
+                raise PixhawkConnectionError(
+                    f"Serial device '{port}' is already in use by another process: {'; '.join(holders)}. "
+                    "Stop the competing service (e.g. drone-mission.service / mavproxy / serial-getty) before starting."
+                )
 
         LOGGER.info(
             "Opening MAVLink link on '%s' (baud=%d, src_sys=%d, src_comp=%d)",
@@ -392,27 +465,70 @@ class PixhawkConnection:
             results[msg_name] = self.request_message_interval(msg_name, rate_hz, on_message=on_message)
         return results
 
-    def send_configured_telemetry_intervals_nonblocking(self) -> None:
-        """Send MAV_CMD_SET_MESSAGE_INTERVAL packets without reading serial RX (thread-safe alongside TelemetryService)."""
+    def update_endpoint_from_heartbeat(
+        self,
+        system_id: int,
+        component_id: int = 1,
+        mav_type: int = 2,
+        autopilot: int = 3,
+        mavlink_version: int = 3,
+    ) -> HeartbeatEndpoint:
+        """Update target autopilot system/component IDs upon heartbeat discovery or reconnect."""
+        endpoint = HeartbeatEndpoint(
+            system_id=int(system_id),
+            component_id=int(component_id),
+            mav_type=int(mav_type),
+            autopilot=int(autopilot),
+            mavlink_version=int(mavlink_version),
+        )
+        self._endpoint = endpoint
+        if self._master is not None:
+            self._master.target_system = endpoint.system_id
+            self._master.target_component = endpoint.component_id
+        return endpoint
+
+    def send_single_message_interval_nonblocking(self, msg_name: str, rate_hz: float) -> None:
+        """Send one MAV_CMD_SET_MESSAGE_INTERVAL (511) packet without reading serial RX."""
         master = self._require_master()
         target_sys, target_comp = self._target_ids()
-        for msg_name, rate_hz in self._config.telemetry_rates_hz.items():
-            msg_id = resolve_message_id(msg_name)
-            interval_us = -1.0 if rate_hz <= 0.0 else float(int(round(1_000_000.0 / rate_hz)))
-            with self._tx_lock:
-                master.mav.command_long_send(
-                    target_sys,
-                    target_comp,
-                    MAV_CMD_SET_MESSAGE_INTERVAL,
-                    0,
-                    float(msg_id),
-                    interval_us,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                )
+        msg_id = resolve_message_id(msg_name)
+        interval_us = -1.0 if rate_hz <= 0.0 else float(int(round(1_000_000.0 / rate_hz)))
+        with self._tx_lock:
+            master.mav.command_long_send(
+                target_sys,
+                target_comp,
+                MAV_CMD_SET_MESSAGE_INTERVAL,
+                0,
+                float(msg_id),
+                interval_us,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            )
+
+    def send_configured_telemetry_intervals_nonblocking(
+        self,
+        pace_s: float = 0.015,
+        extra_streams: Sequence[str] = REQUIRED_TELEMETRY_STREAMS,
+    ) -> list[str]:
+        """Send MAV_CMD_SET_MESSAGE_INTERVAL packets without reading serial RX (thread-safe alongside TelemetryService)."""
+        requests: dict[str, float] = {}
+        for name, rate in self._config.telemetry_rates_hz.items():
+            requests[str(name).strip().upper()] = float(rate)
+        for req_name in extra_streams:
+            key = str(req_name).strip().upper()
+            if key not in requests:
+                requests[key] = 2.0
+
+        sent: list[str] = []
+        for idx, (msg_name, rate_hz) in enumerate(requests.items()):
+            self.send_single_message_interval_nonblocking(msg_name, rate_hz)
+            sent.append(msg_name)
+            if pace_s > 0.0 and idx < len(requests) - 1:
+                time.sleep(pace_s)
+        return sent
 
     def request_autopilot_version(self) -> None:
         """Send a read-only MAV_CMD_REQUEST_MESSAGE for AUTOPILOT_VERSION (msg 148)."""

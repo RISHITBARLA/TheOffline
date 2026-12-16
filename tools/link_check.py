@@ -27,22 +27,21 @@ from core.config_loader import ConfigError, MavlinkConfig, load_settings
 from core.logging_setup import close_logging, get_drone_clock, setup_logging
 from flight.pixhawk_connection import (
     MAV_RESULT_NAMES,
+    REQUIRED_TELEMETRY_STREAMS,
     PixhawkConnection,
     PixhawkConnectionError,
+    check_serial_port_holders,
 )
 from flight.telemetry import TelemetryService, TelemetrySnapshot, TelemetryStore
+from tools.read_pixhawk_params import (
+    TELEM2_SERIAL_AND_MAV_PARAMS,
+    identify_telem2_mav_prefix,
+    read_parameters,
+)
 
 LOGGER = logging.getLogger("tools.link_check")
 
-REQUIRED_MESSAGES = (
-    "HEARTBEAT",
-    "GLOBAL_POSITION_INT",
-    "LOCAL_POSITION_NED",
-    "ATTITUDE",
-    "GPS_RAW_INT",
-    "SYS_STATUS",
-    "EKF_STATUS_REPORT",
-)
+REQUIRED_MESSAGES = ("HEARTBEAT",) + REQUIRED_TELEMETRY_STREAMS
 
 
 def _fmt_opt(value: float | int | None, fmt: str = ".2f", suffix: str = "") -> str:
@@ -120,12 +119,22 @@ def format_snapshot(snap: TelemetrySnapshot) -> str:
     else:
         ekf_str = "waiting..."
 
+    vfr = snap.vfr_hud
+    if vfr:
+        vfr_str = (
+            f"alt={vfr.alt_m:.2f}m | gspd={vfr.groundspeed_mps:.2f}m/s "
+            f"| climb={vfr.climb_mps:+.2f}m/s | hdg={vfr.heading_deg}deg"
+        )
+    else:
+        vfr_str = "waiting..."
+
     lines = [
         f"  Mode/Armed : {mode_str} | armed={armed_str} | hb_age={hb_age_str} | fw={fw_str}",
         f"  GPS        : {gps_str}",
         f"  Global Pos : {global_str}",
         f"  Local NED  : {local_str}",
         f"  Attitude   : {att_str}",
+        f"  VFR_HUD    : {vfr_str}",
         f"  Battery    : {bat_str}",
         f"  EKF        : {ekf_str}",
     ]
@@ -150,28 +159,31 @@ def _print_summary(
     for req in REQUIRED_MESSAGES:
         if req not in all_names:
             all_names.append(req)
+    for seen in sorted(snap.message_counts):
+        if seen not in all_names:
+            all_names.append(seen)
+
+    print(f"{'Message':<24} {'Req Hz':>7} {'ACK':>12} {'Count':>7} {'Meas Hz':>8} {'Last Age':>9}")
+    print("-" * 72)
 
     missing_required: list[str] = []
     for name in all_names:
         req_hz = mav_cfg.telemetry_rates_hz.get(name, 0.0)
         ack_code = ack_results.get(name)
-        ack_str = "NO_ACK" if ack_code is None else MAV_RESULT_NAMES.get(ack_code, str(ack_code))
+        ack_str = "-" if ack_code is None else MAV_RESULT_NAMES.get(ack_code, str(ack_code))
         count = snap.message_counts.get(name, 0)
         meas_hz = count / max(elapsed_s, 0.1)
-        print(f"{name:<24} {req_hz:>8.1f} {ack_str:>14} {count:>8d} {meas_hz:>9.2f}")
+        age = snap.stream_age_s(name)
+        age_str = "NEVER" if age is None else f"{age:.2f}s"
+        print(f"{name:<24} {req_hz:>7.1f} {ack_str:>12} {count:>7d} {meas_hz:>8.2f} {age_str:>9}")
         if name in REQUIRED_MESSAGES and count == 0:
             missing_required.append(name)
 
-    extra_msgs = [k for k in sorted(snap.message_counts) if k not in all_names]
-    if extra_msgs:
-        print("-" * 72)
-        print("Other messages seen:", ", ".join(f"{k}({snap.message_counts[k]})" for k in extra_msgs))
-
     print("-" * 72)
     if not missing_required:
-        print("RESULT: PASS - All 7 required telemetry streams were received.")
+        print(f"RESULT: PASS - All {len(REQUIRED_MESSAGES)} required telemetry streams were received.")
     else:
-        print(f"RESULT: PARTIAL - Missing streams: {', '.join(missing_required)}")
+        print(f"RESULT: PARTIAL - Missing streams ({len(missing_required)}/{len(REQUIRED_MESSAGES)}): {', '.join(missing_required)}")
         if "LOCAL_POSITION_NED" in missing_required:
             print(
                 "  Hint: LOCAL_POSITION_NED is often silent indoors until GPS locks and sets EKF origin."
@@ -179,7 +191,7 @@ def _print_summary(
         if any(ack_results.get(m) == 3 for m in missing_required):
             print(
                 "  Hint: ArduPilot returned UNSUPPORTED for MAV_CMD_SET_MESSAGE_INTERVAL on some streams; "
-                "check ArduCopter firmware version and SR2_* stream parameters."
+                "check ArduCopter 4.7 MAVn_* (or pre-4.7 SR2_*) stream parameters."
             )
     print("=" * 72)
 
@@ -211,6 +223,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=10.0,
         help="How many seconds to sample live telemetry (default: 10.0)",
     )
+    parser.add_argument(
+        "--no-params",
+        action="store_true",
+        help="Skip reading ArduPilot 4.7 MAVn_* TELEM2 stream parameters",
+    )
     return parser.parse_args(argv)
 
 
@@ -233,6 +250,12 @@ def main(argv: list[str] | None = None) -> int:
     run_log = setup_logging(settings.logging, run_tag="link_check")
     print(f"Read-only Pixhawk link check starting (log: {run_log})")
     print("SAFETY: Read-only mode. No arming, no takeoff, no movement commands.")
+    holders = check_serial_port_holders(mav_cfg.port)
+    if holders:
+        print(f"SERIAL PORT CONFLICT on {mav_cfg.port}: {'; '.join(holders)}", file=sys.stderr)
+        return 1
+    elif mav_cfg.port.startswith("/dev/"):
+        print(f"Serial holder check OK: no other process holds {mav_cfg.port}.")
 
     conn = PixhawkConnection(mav_cfg)
     store = TelemetryStore(clock=get_drone_clock())
@@ -247,6 +270,15 @@ def main(argv: list[str] | None = None) -> int:
         store.set_target_system(endpoint.system_id)
         conn.send_gcs_heartbeat()
         conn.request_autopilot_version()
+        if not args.no_params:
+            print("\nReading ArduPilot TELEM2 / MAVn_* stream parameters (read-only)...")
+            p_records = read_parameters(conn, store, TELEM2_SERIAL_AND_MAV_PARAMS, retries=2, per_param_timeout_s=0.35)
+            prefix, p_notes = identify_telem2_mav_prefix(p_records)
+            for note in p_notes:
+                print(f"  {note}")
+            for pname, prec in p_records.items():
+                if prec.found and (pname.startswith("SERIAL") or pname.startswith(prefix)):
+                    print(f"  {pname:<18} = {prec.formatted_value()}")
         ack_results = conn.request_configured_telemetry_intervals(on_message=store.handle_message)
 
         service.start()

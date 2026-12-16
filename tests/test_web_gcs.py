@@ -922,6 +922,7 @@ class WebGcsUnitAndIntegrationTest(unittest.TestCase):
                     "btnTimerSound",
                     "toggleAddcMissionTimer",
                     "startAddcPrepTimer",
+                    "STALE (",
                     "rcCh3Fill",
                     "mainTabMap",
                     "mainTabSetup",

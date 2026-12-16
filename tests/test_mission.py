@@ -498,6 +498,27 @@ class MissionManagerStateMachineTest(unittest.TestCase):
             self.assertEqual(mgr.step(), MissionState.MISSION_COMPLETE)
             self.assertEqual(mgr.saved_result.two_digit_code, "42")
 
+    def test_stale_telemetry_blocks_start_mission(self) -> None:
+        self._push_telem(mode="GUIDED", armed=True, alt_m=4.0, north_m=0.0, east_m=0.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr, btn = self._build_manager(tmp)
+            for _ in range(4):
+                mgr.step()
+            self.assertEqual(mgr.state, MissionState.AWAIT_START)
+
+            # Age battery telemetry past telemetry_stale_timeout_s
+            stale_ts = time.monotonic() - (self.safety_cfg.telemetry_stale_timeout_s + 2.0)
+            self.store._battery = dataclasses.replace(self.store._battery, timestamp_mono=stale_ts)  # type: ignore[arg-type]
+
+            gcs_snap = mgr.get_gcs_snapshot()
+            self.assertFalse(gcs_snap["telemetry"]["required_fresh_ok"])
+            self.assertTrue(gcs_snap["telemetry"]["stale"]["battery"])
+            self.assertFalse(gcs_snap["allowed_commands"]["start_mission"])
+
+            btn.trigger_simulated_hold()
+            self.assertEqual(mgr.step(), MissionState.AWAIT_START)
+            self.assertIn("Start Mission blocked", mgr.status_reason)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -29,11 +29,13 @@
     "command_ack_timeout_s": 0.5,
     "telemetry_rates_hz": {
       "HEARTBEAT": 1.0,
+      "SYS_STATUS": 2.0,
+      "BATTERY_STATUS": 2.0,
       "GLOBAL_POSITION_INT": 5.0,
       "LOCAL_POSITION_NED": 10.0,
       "ATTITUDE": 10.0,
       "GPS_RAW_INT": 2.0,
-      "SYS_STATUS": 2.0,
+      "VFR_HUD": 2.0,
       "EKF_STATUS_REPORT": 2.0,
       "RC_CHANNELS": 2.0,
       "SYSTEM_TIME": 1.0

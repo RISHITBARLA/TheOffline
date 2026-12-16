@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import math
+import tempfile
 import threading
 import time
 import unittest
 from collections import deque
+from pathlib import Path
+from unittest import mock
 
 from core.config_loader import load_settings
 from core.logging_setup import DroneClock
@@ -15,8 +18,10 @@ from flight.pixhawk_connection import (
     MAV_CMD_SET_MESSAGE_INTERVAL,
     MAV_STATE_ACTIVE,
     MAV_TYPE_GCS,
+    REQUIRED_TELEMETRY_STREAMS,
     PixhawkConnection,
     PixhawkConnectionError,
+    check_serial_port_holders,
 )
 from flight.telemetry import TelemetryService, TelemetryStore
 
@@ -421,6 +426,112 @@ class PixhawkAndTelemetryTest(unittest.TestCase):
 
         self.assertEqual(store.get_mode(), "LOITER")
         self.assertGreaterEqual(len(master.mav.heartbeats), 1)
+
+    def test_battery_status_vfr_hud_reconnect_and_silent_stream_rerequest(self) -> None:
+        clock = DroneClock()
+        store = TelemetryStore(clock=clock, target_system=1)
+
+        # Decode BATTERY_STATUS when SYS_STATUS had unknown 65535 voltage
+        store.handle_message(
+            FakeMavMsg(
+                "SYS_STATUS",
+                voltage_battery=65535,
+                current_battery=-1,
+                battery_remaining=-1,
+                load=120,
+                drop_rate_comm=0,
+                errors_comm=0,
+            )
+        )
+        self.assertIsNone(store.get_battery().voltage_v)
+        store.handle_message(
+            FakeMavMsg(
+                "BATTERY_STATUS",
+                voltages=[3920, 3910, 3930, 65535, 65535],
+                current_battery=840,
+                battery_remaining=78,
+            )
+        )
+        bat = store.get_battery()
+        self.assertIsNotNone(bat)
+        assert bat is not None
+        self.assertAlmostEqual(bat.voltage_v or 0.0, 11.76, places=2)
+        self.assertAlmostEqual(bat.current_a or 0.0, 8.4, places=2)
+        self.assertEqual(bat.remaining_pct, 78)
+
+        # Decode VFR_HUD
+        store.handle_message(
+            FakeMavMsg(
+                "VFR_HUD",
+                airspeed=1.1,
+                groundspeed=2.4,
+                heading=135,
+                throttle=42,
+                alt=5.25,
+                climb=0.35,
+            )
+        )
+        hud = store.get_vfr_hud()
+        self.assertIsNotNone(hud)
+        assert hud is not None
+        self.assertAlmostEqual(hud.alt_m, 5.25, places=2)
+        self.assertAlmostEqual(hud.groundspeed_mps, 2.4, places=2)
+        self.assertEqual(hud.heading_deg, 135)
+
+        # Verify reconnect & silent stream MAV_CMD_SET_MESSAGE_INTERVAL (511) requests
+        master = FakeMavMaster()
+        master.enqueue(
+            FakeMavMsg("HEARTBEAT", src_sys=1, src_comp=1, type=2, autopilot=3, base_mode=0, custom_mode=4, system_status=4)
+        )
+        conn = PixhawkConnection(self.mav_cfg, connection_factory=lambda *_: master)
+        conn.connect()
+        conn.wait_for_heartbeat(timeout_s=0.5)
+        try:
+            service = TelemetryService(conn, self.mav_cfg, store=store)
+            t0 = time.monotonic()
+            store.handle_message(
+                FakeMavMsg("HEARTBEAT", src_sys=1, src_comp=1, type=2, autopilot=3, base_mode=0, custom_mode=4, system_status=4)
+            )
+            req_init = service.check_and_request_streams(now_mono=t0 + 0.05)
+            for sname in REQUIRED_TELEMETRY_STREAMS:
+                self.assertIn(sname, req_init)
+
+            # Simulate VFR_HUD going silent (> 4.0s) while heartbeat stays fresh -> re-requests VFR_HUD
+            before_cmds = len(master.mav.commands)
+            t_silent = t0 + 6.0
+            with mock.patch("flight.telemetry.time.monotonic", return_value=t_silent):
+                store.handle_message(
+                    FakeMavMsg("HEARTBEAT", src_sys=1, src_comp=1, type=2, autopilot=3, base_mode=0, custom_mode=4, system_status=4)
+                )
+            req_silent = service.check_and_request_streams(now_mono=t_silent)
+            self.assertIn("VFR_HUD", req_silent)
+            self.assertGreater(len(master.mav.commands), before_cmds)
+
+            # Simulate Pixhawk reconnect after heartbeat gap -> re-requests ALL streams
+            store.handle_message(
+                FakeMavMsg("HEARTBEAT", src_sys=1, src_comp=1, type=2, autopilot=3, base_mode=0, custom_mode=4, system_status=4)
+            )
+            snap_hb = store.get_snapshot()
+            assert snap_hb.heartbeat is not None
+            service._last_hb_seen_mono = snap_hb.heartbeat.timestamp_mono - (self.mav_cfg.heartbeat_timeout_s + 2.0)
+            req_reconn = service.check_and_request_streams(now_mono=snap_hb.heartbeat.timestamp_mono + 0.05)
+            for sname in REQUIRED_TELEMETRY_STREAMS:
+                self.assertIn(sname, req_reconn)
+        finally:
+            conn.close()
+
+    def test_serial_port_holder_conflict_detection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proc_root = Path(tmp) / "proc"
+            fd_dir = proc_root / "99999" / "fd"
+            fd_dir.mkdir(parents=True, exist_ok=True)
+            (fd_dir / "3").write_text("", encoding="utf-8")
+            (proc_root / "99999" / "cmdline").write_bytes(b"python3\x00main.py\x00")
+            with mock.patch("flight.pixhawk_connection.os.readlink", return_value="/dev/serial0"):
+                holders = check_serial_port_holders("/dev/serial0", proc_root=proc_root)
+            self.assertEqual(len(holders), 1)
+            self.assertIn("pid=99999", holders[0])
+            self.assertIn("main.py", holders[0])
 
 
 if __name__ == "__main__":

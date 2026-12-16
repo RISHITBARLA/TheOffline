@@ -304,6 +304,8 @@ def run_mission_app(
                     conn.request_autopilot_version()
                 except Exception:
                     pass
+                else:
+                    service._initial_streams_requested = True
 
         manager = MissionManager(
             settings=settings,

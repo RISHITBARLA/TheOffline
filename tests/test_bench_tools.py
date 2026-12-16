@@ -17,7 +17,9 @@ from tests.test_pixhawk_and_telemetry import FakeMavMsg
 from tools.bench_failsafe_check import BenchStateTracker
 from tools.read_pixhawk_params import (
     BENCH_FAILSAFE_PARAMS,
+    TELEM2_SERIAL_AND_MAV_PARAMS,
     assess_bench_params,
+    identify_telem2_mav_prefix,
     read_parameters,
     write_param_files,
 )
@@ -125,6 +127,38 @@ class ReadPixhawkParamsTest(unittest.TestCase):
                     self.assertIn(name, md_text)
                     self.assertIn(name, json_data["parameters"])
                 self.assertTrue(json_data["read_only"])
+        finally:
+            conn.close()
+
+    def test_reads_ardupilot_47_telem2_mavn_stream_params(self) -> None:
+        settings = load_settings("config/settings.json")
+        mav_cfg = dataclasses.replace(settings.mavlink, port="udp:127.0.0.1:14550")
+        sample_values: dict[str, float | tuple[bytes, float]] = {
+            "SERIAL0_PROTOCOL": 2.0,
+            "SERIAL1_PROTOCOL": 2.0,
+            "SERIAL2_PROTOCOL": 2.0,
+            "SERIAL2_BAUD": 57.0,
+            "MAV3_EXT_STAT": 2.0,
+            "MAV3_EXTRA1": 10.0,
+            "MAV3_EXTRA2": 2.0,
+            "MAV3_EXTRA3": 2.0,
+            "MAV3_POSITION": 5.0,
+            "MAV3_RAW_SENS": 2.0,
+            "MAV3_RC_CHAN": 2.0,
+            "MAV3_OPTIONS": 0.0,
+        }
+        master = _ParamMaster(sample_values)
+        conn = PixhawkConnection(mav_cfg, connection_factory=lambda *_: master)
+        store = TelemetryStore(clock=DroneClock())
+        conn.connect()
+        try:
+            conn.wait_for_heartbeat(timeout_s=0.5)
+            recs = read_parameters(conn, store, TELEM2_SERIAL_AND_MAV_PARAMS, retries=1, per_param_timeout_s=0.1)
+            prefix, notes = identify_telem2_mav_prefix(recs)
+            self.assertEqual(prefix, "MAV3_")
+            self.assertTrue(any("ArduPilot 4.7+" in n and "MAV3_*" in n for n in notes))
+            self.assertEqual(recs["MAV3_POSITION"].formatted_value(), "5")
+            self.assertEqual(recs["SERIAL2_BAUD"].formatted_value(), "57")
         finally:
             conn.close()
 

@@ -19,13 +19,14 @@ import threading
 import time
 from collections import Counter, deque
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Sequence
 
 from core.config_loader import MavlinkConfig
 from core.logging_setup import DroneClock, get_drone_clock
 from flight.pixhawk_connection import (
     MAV_AUTOPILOT_INVALID,
     MAV_TYPE_GCS,
+    REQUIRED_TELEMETRY_STREAMS,
     PixhawkConnection,
 )
 
@@ -108,6 +109,8 @@ class HeartbeatState:
     mav_type: int
     autopilot: int
     timestamp_mono: float
+    system_id: int | None = None
+    component_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -238,6 +241,19 @@ class RcChannelsState:
 
 
 @dataclass(frozen=True)
+class VfrHudState:
+    """Latest airspeed, groundspeed, heading, throttle, baro/rel alt, and climb from VFR_HUD."""
+
+    airspeed_mps: float
+    groundspeed_mps: float
+    heading_deg: int
+    throttle_pct: int
+    alt_m: float
+    climb_mps: float
+    timestamp_mono: float
+
+
+@dataclass(frozen=True)
 class TelemetrySnapshot:
     """Consistent, thread-safe snapshot of all latest telemetry fields."""
 
@@ -252,6 +268,8 @@ class TelemetrySnapshot:
     last_statustext: str | None
     message_counts: dict[str, int] = field(default_factory=dict)
     rc: RcChannelsState | None = None
+    vfr_hud: VfrHudState | None = None
+    stream_last_rx_mono: dict[str, float] = field(default_factory=dict)
 
     @property
     def heartbeat_age_s(self) -> float | None:
@@ -259,6 +277,21 @@ class TelemetrySnapshot:
         if self.heartbeat is None:
             return None
         return max(0.0, self.captured_mono - self.heartbeat.timestamp_mono)
+
+    def stream_age_s(self, msg_type: str) -> float | None:
+        """Seconds since ``msg_type`` was last received, or None if never seen."""
+        ts = self.stream_last_rx_mono.get(msg_type)
+        if ts is None:
+            return None
+        return max(0.0, self.captured_mono - ts)
+
+    def stream_ages_s(self, msg_types: Sequence[str] | None = None) -> dict[str, float | None]:
+        """Return per-message age map for ``msg_types`` (or all observed stream types)."""
+        keys = msg_types if msg_types is not None else sorted(self.stream_last_rx_mono.keys())
+        return {
+            name: (None if name not in self.stream_last_rx_mono else round(max(0.0, self.captured_mono - self.stream_last_rx_mono[name]), 2))
+            for name in keys
+        }
 
 
 def _decode_statustext(raw_text: Any) -> str:
@@ -286,8 +319,10 @@ class TelemetryStore:
         self._ekf: EkfState | None = None
         self._autopilot_version: AutopilotVersionState | None = None
         self._rc: RcChannelsState | None = None
+        self._vfr_hud: VfrHudState | None = None
         self._statustexts: deque[str] = deque(maxlen=20)
         self._counts: Counter[str] = Counter()
+        self._last_rx_mono: dict[str, float] = {}
 
     def set_target_system(self, target_system: int) -> None:
         """Restrict HEARTBEAT updates to a specific autopilot system ID."""
@@ -310,6 +345,7 @@ class TelemetryStore:
 
         with self._lock:
             self._counts[msg_type] += 1
+            self._last_rx_mono[msg_type] = now_mono
 
         if msg_type == "GPS_RAW_INT":
             self._handle_gps_raw_int(msg, now_mono)
@@ -321,6 +357,10 @@ class TelemetryStore:
             self._handle_attitude(msg, now_mono)
         elif msg_type == "SYS_STATUS":
             self._handle_sys_status(msg, now_mono)
+        elif msg_type == "BATTERY_STATUS":
+            self._handle_battery_status(msg, now_mono)
+        elif msg_type == "VFR_HUD":
+            self._handle_vfr_hud(msg, now_mono)
         elif msg_type == "EKF_STATUS_REPORT":
             self._handle_ekf_status_report(msg, now_mono)
         elif msg_type == "SYSTEM_TIME":
@@ -339,6 +379,7 @@ class TelemetryStore:
             return
 
         src_sys = int(msg.get_srcSystem()) if hasattr(msg, "get_srcSystem") else None
+        src_comp = int(msg.get_srcComponent()) if hasattr(msg, "get_srcComponent") else None
         with self._lock:
             if self._target_system is not None and src_sys is not None and src_sys != self._target_system:
                 return
@@ -355,9 +396,12 @@ class TelemetryStore:
                 mav_type=mav_type,
                 autopilot=autopilot,
                 timestamp_mono=now_mono,
+                system_id=src_sys,
+                component_id=src_comp,
             )
             self._heartbeat = state
             self._counts["HEARTBEAT"] += 1
+            self._last_rx_mono["HEARTBEAT"] = now_mono
 
     def _handle_gps_raw_int(self, msg: Any, now_mono: float) -> None:
         fix_type = int(msg.fix_type)
@@ -458,17 +502,65 @@ class TelemetryStore:
         volt_mv = int(msg.voltage_battery)
         curr_ca = int(msg.current_battery)
         rem_pct = int(msg.battery_remaining)
-        bat = BatteryState(
-            voltage_v=None if volt_mv == 65535 else volt_mv / 1000.0,
-            current_a=None if curr_ca < 0 else curr_ca / 100.0,
-            remaining_pct=None if rem_pct < 0 else rem_pct,
-            load_pct=float(msg.load) / 10.0,
-            drop_rate_comm_pct=float(msg.drop_rate_comm) / 100.0,
-            errors_comm=int(msg.errors_comm),
+        volt_v = None if (volt_mv == 65535 or volt_mv <= 0) else volt_mv / 1000.0
+        curr_a = None if curr_ca < 0 else curr_ca / 100.0
+        rem = None if rem_pct < 0 else rem_pct
+        with self._lock:
+            prev = self._battery
+            if volt_v is None and prev is not None and (now_mono - prev.timestamp_mono) < 5.0:
+                volt_v = prev.voltage_v
+            if curr_a is None and prev is not None and (now_mono - prev.timestamp_mono) < 5.0:
+                curr_a = prev.current_a
+            if rem is None and prev is not None and (now_mono - prev.timestamp_mono) < 5.0:
+                rem = prev.remaining_pct
+            self._battery = BatteryState(
+                voltage_v=volt_v,
+                current_a=curr_a,
+                remaining_pct=rem,
+                load_pct=float(msg.load) / 10.0,
+                drop_rate_comm_pct=float(msg.drop_rate_comm) / 100.0,
+                errors_comm=int(msg.errors_comm),
+                timestamp_mono=now_mono,
+            )
+
+    def _handle_battery_status(self, msg: Any, now_mono: float) -> None:
+        raw_cells = getattr(msg, "voltages", ()) or ()
+        valid_mv = [int(v) for v in raw_cells if 0 < int(v) < 65535]
+        volt_v = round(sum(valid_mv) / 1000.0, 3) if valid_mv else None
+        curr_ca = int(getattr(msg, "current_battery", -1))
+        rem_pct = int(getattr(msg, "battery_remaining", -1))
+        curr_a = None if curr_ca < 0 else curr_ca / 100.0
+        rem = None if rem_pct < 0 else rem_pct
+        with self._lock:
+            prev = self._battery
+            if volt_v is None and prev is not None and (now_mono - prev.timestamp_mono) < 5.0:
+                volt_v = prev.voltage_v
+            if curr_a is None and prev is not None and (now_mono - prev.timestamp_mono) < 5.0:
+                curr_a = prev.current_a
+            if rem is None and prev is not None and (now_mono - prev.timestamp_mono) < 5.0:
+                rem = prev.remaining_pct
+            self._battery = BatteryState(
+                voltage_v=volt_v,
+                current_a=curr_a,
+                remaining_pct=rem,
+                load_pct=prev.load_pct if prev is not None else 0.0,
+                drop_rate_comm_pct=prev.drop_rate_comm_pct if prev is not None else 0.0,
+                errors_comm=prev.errors_comm if prev is not None else 0,
+                timestamp_mono=now_mono,
+            )
+
+    def _handle_vfr_hud(self, msg: Any, now_mono: float) -> None:
+        hud = VfrHudState(
+            airspeed_mps=float(getattr(msg, "airspeed", 0.0)),
+            groundspeed_mps=float(getattr(msg, "groundspeed", 0.0)),
+            heading_deg=int(getattr(msg, "heading", 0)),
+            throttle_pct=int(getattr(msg, "throttle", 0)),
+            alt_m=float(getattr(msg, "alt", 0.0)),
+            climb_mps=float(getattr(msg, "climb", 0.0)),
             timestamp_mono=now_mono,
         )
         with self._lock:
-            self._battery = bat
+            self._vfr_hud = hud
 
     def _handle_ekf_status_report(self, msg: Any, now_mono: float) -> None:
         flags = int(msg.flags)
@@ -556,6 +648,8 @@ class TelemetryStore:
                 last_statustext=self._statustexts[-1] if self._statustexts else None,
                 message_counts=dict(self._counts),
                 rc=self._rc,
+                vfr_hud=self._vfr_hud,
+                stream_last_rx_mono=dict(self._last_rx_mono),
             )
 
     def get_mode(self) -> str | None:
@@ -598,6 +692,11 @@ class TelemetryStore:
         with self._lock:
             return self._rc
 
+    def get_vfr_hud(self) -> VfrHudState | None:
+        """Return latest VFR_HUD snapshot."""
+        with self._lock:
+            return self._vfr_hud
+
     def heartbeat_age_s(self) -> float | None:
         """Return seconds since last autopilot heartbeat, or None if unseen."""
         with self._lock:
@@ -628,6 +727,10 @@ class TelemetryService:
         self._stop_event = threading.Event()
         self._rx_thread: threading.Thread | None = None
         self._hb_thread: threading.Thread | None = None
+        self._last_hb_seen_mono: float | None = None
+        self._last_hb_sys_id: int | None = None
+        self._initial_streams_requested: bool = False
+        self._last_stream_req_mono: dict[str, float] = {}
 
     @property
     def is_running(self) -> bool:
@@ -687,12 +790,102 @@ class TelemetryService:
                 LOGGER.exception("Unexpected error in MAVLink receive loop.")
                 self._stop_event.wait(0.2)
 
+    def check_and_request_streams(self, now_mono: float | None = None) -> list[str]:
+        """Request/re-request MAV_CMD_SET_MESSAGE_INTERVAL (511) on connect, reconnect, or silent stream.
+
+        Returns list of stream names requested during this pass.
+        """
+        if not self._connection.is_connected:
+            return []
+
+        snap = self.store.get_snapshot()
+        hb = snap.heartbeat
+        if hb is None:
+            return []
+
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        hb_age = max(0.0, now - hb.timestamp_mono)
+        if hb_age > self._config.heartbeat_timeout_s:
+            # Wait until fresh heartbeat resumes before treating it as reconnect.
+            return []
+
+        streams_to_watch: dict[str, float] = {}
+        for name, rate in self._config.telemetry_rates_hz.items():
+            key = str(name).strip().upper()
+            if key != "HEARTBEAT" and float(rate) > 0.0:
+                streams_to_watch[key] = float(rate)
+        for req_name in REQUIRED_TELEMETRY_STREAMS:
+            if req_name not in streams_to_watch:
+                streams_to_watch[req_name] = 2.0
+
+        reconnected = False
+        if not self._initial_streams_requested:
+            reconnected = True
+        elif self._last_hb_seen_mono is not None and (hb.timestamp_mono - self._last_hb_seen_mono) > self._config.heartbeat_timeout_s:
+            reconnected = True
+        elif self._last_hb_sys_id is not None and hb.system_id is not None and hb.system_id != self._last_hb_sys_id:
+            reconnected = True
+
+        self._last_hb_seen_mono = hb.timestamp_mono
+        if hb.system_id is not None:
+            self._last_hb_sys_id = hb.system_id
+            if (
+                self._connection.endpoint is None
+                or self._connection.endpoint.system_id != hb.system_id
+            ):
+                self._connection.update_endpoint_from_heartbeat(
+                    system_id=hb.system_id,
+                    component_id=hb.component_id or 1,
+                    mav_type=hb.mav_type,
+                    autopilot=hb.autopilot,
+                )
+                self.store.set_target_system(hb.system_id)
+
+        requested: list[str] = []
+        if reconnected:
+            reason = "initial connect" if not self._initial_streams_requested else "Pixhawk reconnect"
+            self._initial_streams_requested = True
+            LOGGER.info("Requesting all %d required telemetry streams via MAV_CMD_SET_MESSAGE_INTERVAL (%s).", len(streams_to_watch), reason)
+            for idx, (msg_name, rate_hz) in enumerate(streams_to_watch.items()):
+                try:
+                    self._connection.send_single_message_interval_nonblocking(msg_name, rate_hz)
+                    self._last_stream_req_mono[msg_name] = now
+                    requested.append(msg_name)
+                    if idx < len(streams_to_watch) - 1:
+                        time.sleep(0.01)
+                except Exception:
+                    LOGGER.debug("Failed sending initial/reconnect interval request for %s.", msg_name)
+            return requested
+
+        # Per-stream silence detection while connected
+        for msg_name, rate_hz in streams_to_watch.items():
+            last_req = self._last_stream_req_mono.get(msg_name, 0.0)
+            if (now - last_req) < 5.0:
+                continue
+            last_rx = snap.stream_last_rx_mono.get(msg_name)
+            silence_limit = max(4.0, 4.0 / max(0.25, rate_hz))
+            if last_rx is None or (now - last_rx) > silence_limit:
+                try:
+                    self._connection.send_single_message_interval_nonblocking(msg_name, rate_hz)
+                    self._last_stream_req_mono[msg_name] = now
+                    requested.append(msg_name)
+                    LOGGER.info(
+                        "Re-requested silent stream %s (%.1f Hz; last_rx=%s).",
+                        msg_name,
+                        rate_hz,
+                        "never" if last_rx is None else f"{now - last_rx:.1f}s ago",
+                    )
+                except Exception:
+                    LOGGER.debug("Failed re-requesting silent stream %s.", msg_name)
+        return requested
+
     def _gcs_heartbeat_loop(self) -> None:
         period_s = 1.0 / self._config.gcs_heartbeat_hz
         while not self._stop_event.is_set():
             started = time.monotonic()
             try:
                 self._connection.send_gcs_heartbeat()
+                self.check_and_request_streams(now_mono=started)
             except Exception:
                 LOGGER.exception("Failed sending 1 Hz GCS HEARTBEAT.")
             elapsed = time.monotonic() - started

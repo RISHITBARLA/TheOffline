@@ -196,6 +196,7 @@ _INDEX_HTML = """<!doctype html>
       overflow: hidden;
       text-overflow: ellipsis;
     }
+    .inst-val.stale { color: #fca5a5; font-size: 16px; }
     .inst-sub {
       font-size: 11px;
       color: var(--muted);
@@ -1938,17 +1939,37 @@ _INDEX_HTML = """<!doctype html>
       }
     }
 
-    function updateRcBar(fillId, valId, usVal, checkFailsafe) {
+    function fmtAge(ageS) {
+      if (ageS == null) return 'NO DATA';
+      return `${Number(ageS).toFixed(1)}s`;
+    }
+
+    function updateRcBar(fillId, valId, usVal, checkFailsafe, rcAgeS, rcStale) {
       const fill = document.getElementById(fillId);
       const valEl = document.getElementById(valId);
-      if (usVal == null || usVal === 0 || usVal === 65535) {
-        valEl.textContent = usVal == null ? '-- us' : `${usVal} us (NO LINK)`;
+      const ageStr = fmtAge(rcAgeS);
+      if (rcAgeS == null || usVal == null) {
+        valEl.textContent = 'STALE (NO DATA)';
         valEl.style.color = '#fca5a5';
         fill.style.width = '0%';
         fill.style.background = '#ef4444';
         return;
       }
-      valEl.textContent = `${usVal} us`;
+      if (rcStale) {
+        valEl.textContent = `STALE (${ageStr})`;
+        valEl.style.color = '#fca5a5';
+        fill.style.width = '0%';
+        fill.style.background = '#ef4444';
+        return;
+      }
+      if (usVal === 0 || usVal === 65535) {
+        valEl.textContent = `${usVal} us (NO LINK, ${ageStr})`;
+        valEl.style.color = '#fca5a5';
+        fill.style.width = '0%';
+        fill.style.background = '#ef4444';
+        return;
+      }
+      valEl.textContent = `${usVal} us (${ageStr})`;
       const pct = Math.max(0, Math.min(100, ((usVal - 900) / 1200) * 100));
       fill.style.width = `${pct.toFixed(1)}%`;
       if (checkFailsafe && usVal < 975) {
@@ -1962,11 +1983,24 @@ _INDEX_HTML = """<!doctype html>
 
     async function pollStatus() {
       const t0 = performance.now();
+      let d = null;
+      let rtt = 0;
       try {
         const res = await fetch('/api/status', {cache: 'no-store'});
-        const d = await res.json();
-        const rtt = Math.round(performance.now() - t0);
+        d = await res.json();
+        rtt = Math.round(performance.now() - t0);
+      } catch (netErr) {
+        const rttEl = document.getElementById('instRtt');
+        rttEl.textContent = 'WIFI OFFLINE';
+        rttEl.className = 'inst-badge danger mono';
+        return;
+      }
+
+      try {
         latestState = d;
+        const tel = d.telemetry || {};
+        const ages = tel.ages_s || {};
+        const stale = tel.stale || {};
 
         // Topbar badges
         const sb = document.getElementById('stateBadge');
@@ -1974,12 +2008,17 @@ _INDEX_HTML = """<!doctype html>
         sb.className = 'pill ' + (['FAILSAFE','EMERGENCY'].includes(d.mission_state) ? 'danger' : (['MISSION_COMPLETE','SEARCHING','QR_SCANNING','READY'].includes(d.mission_state) ? 'good' : 'warn'));
 
         const ab = document.getElementById('armBadge');
-        ab.textContent = d.telemetry.armed ? 'ARMED' : 'DISARMED';
-        ab.className = 'pill ' + (d.telemetry.armed ? 'danger pulse' : 'good');
+        if (stale.heartbeat) {
+          ab.textContent = ages.heartbeat == null ? 'HB NO DATA' : `HB STALE ${fmtAge(ages.heartbeat)}`;
+          ab.className = 'pill danger pulse';
+        } else {
+          ab.textContent = tel.armed ? 'ARMED' : 'DISARMED';
+          ab.className = 'pill ' + (tel.armed ? 'danger pulse' : 'good');
+        }
 
         const mb = document.getElementById('modeBadge');
-        mb.textContent = d.telemetry.mode;
-        mb.className = 'pill ' + (d.telemetry.mode === 'GUIDED' ? 'info' : (['RTL','LAND'].includes(d.telemetry.mode) ? 'danger' : ''));
+        mb.textContent = stale.heartbeat ? `${tel.mode || 'UNKNOWN'} (STALE)` : (tel.mode || 'UNKNOWN');
+        mb.className = 'pill ' + (stale.heartbeat ? 'danger' : (tel.mode === 'GUIDED' ? 'info' : (['RTL','LAND'].includes(tel.mode) ? 'danger' : '')));
 
         // Pi Health badge & under-voltage alert
         const sys = d.system || {};
@@ -2000,30 +2039,40 @@ _INDEX_HTML = """<!doctype html>
           piBadge.textContent = `PI ${tempStr} · ${cpuStr}`;
         }
 
-        // Instrument 1: Altitude
-        const pos = d.telemetry.position || {};
+        // Instrument 1: Altitude (always shows age or STALE)
+        const pos = tel.position || {};
         const fc = d.flight_config || {};
         const alt = pos.relative_alt_m;
-        document.getElementById('instAltVal').textContent = alt == null ? '-- m' : `${alt.toFixed(2)} m`;
+        const altEl = document.getElementById('instAltVal');
+        const altAge = ages.altitude;
+        const altStale = Boolean(stale.altitude) || alt == null;
+        if (alt == null || stale.altitude) {
+          altEl.textContent = altAge == null ? 'NO DATA' : `STALE (${fmtAge(altAge)})`;
+          altEl.className = 'inst-val mono stale';
+        } else {
+          altEl.textContent = `${alt.toFixed(2)} m`;
+          altEl.className = 'inst-val mono';
+        }
         const vz = pos.climb_rate_mps;
         const vzEl = document.getElementById('instVz');
-        if (vz == null) {
-          vzEl.textContent = 'Vz --';
-          vzEl.className = 'inst-badge mono';
+        if (vz == null || stale.altitude) {
+          vzEl.textContent = altAge == null ? 'STALE' : `STALE ${fmtAge(altAge)}`;
+          vzEl.className = 'inst-badge danger mono';
         } else {
           const arrow = vz > 0.1 ? '↑' : (vz < -0.1 ? '↓' : '→');
-          vzEl.textContent = `${arrow} ${vz >= 0 ? '+' : ''}${vz.toFixed(1)} m/s`;
-          vzEl.className = 'inst-badge mono ' + (Math.abs(vz) > 1.2 ? 'warn' : '');
+          vzEl.textContent = `${arrow} ${vz >= 0 ? '+' : ''}${vz.toFixed(1)} m/s (${fmtAge(altAge)})`;
+          vzEl.className = 'inst-badge mono ' + (Math.abs(vz) > 1.2 ? 'warn' : 'good');
         }
         const tgtAlt = pos.target_alt_m;
         document.getElementById('instAltTarget').textContent = tgtAlt != null ? `TGT ${tgtAlt.toFixed(1)}m` : 'TGT --';
         const minA = fc.min_altitude_m != null ? fc.min_altitude_m : 0;
         const maxA = fc.max_altitude_m != null ? fc.max_altitude_m : 20;
-        document.getElementById('instAltSub').textContent = `Safe band: ${fc.min_altitude_m ?? '--'}m – ${fc.max_altitude_m ?? '--'}m`;
+        document.getElementById('instAltSub').textContent =
+          `Band ${fc.min_altitude_m ?? '--'}–${fc.max_altitude_m ?? '--'}m · Age ${fmtAge(altAge)}${altStale ? ' [STALE]' : ''}`;
         const altBar = document.getElementById('instAltBar');
         const altPct = alt != null && maxA > 0 ? Math.max(0, Math.min(100, (alt / maxA) * 100)) : 0;
         altBar.style.width = `${altPct.toFixed(1)}%`;
-        altBar.style.background = (alt != null && (alt > maxA || (d.telemetry.armed && alt < minA))) ? '#ef4444' : '#38bdf8';
+        altBar.style.background = (alt != null && (alt > maxA || (tel.armed && alt < minA))) ? '#ef4444' : '#38bdf8';
         const altTick = document.getElementById('instAltTick');
         if (tgtAlt != null && maxA > 0) {
           altTick.style.display = 'block';
@@ -2039,81 +2088,122 @@ _INDEX_HTML = """<!doctype html>
         const dTot = fm.total_distance_flown_m;
         const dBox = fm.distance_to_box_m;
         const dFence = fm.distance_to_fence_m;
-        document.getElementById('instDistHome').textContent = dHome == null ? '-- m' : `${dHome.toFixed(1)} m`;
+        const distEl = document.getElementById('instDistHome');
+        if (stale.local_pos) {
+          distEl.textContent = ages.local_pos == null ? 'NO LOCAL POS' : `STALE (${fmtAge(ages.local_pos)})`;
+          distEl.className = 'inst-val mono stale';
+        } else {
+          distEl.textContent = dHome == null ? `0.0 m (${fmtAge(ages.local_pos)})` : `${dHome.toFixed(1)} m`;
+          distEl.className = 'inst-val mono';
+        }
         const fBadge = document.getElementById('instFenceBadge');
         if (dFence == null) {
-          fBadge.textContent = 'Fence --';
-          fBadge.className = 'inst-badge mono';
+          fBadge.textContent = 'Fence UNSET';
+          fBadge.className = 'inst-badge warn mono';
         } else {
           fBadge.textContent = `Fence ${dFence >= 0 ? '+' : ''}${dFence.toFixed(1)}m`;
           fBadge.className = 'inst-badge mono ' + (dFence <= 0 ? 'danger' : (dFence < 4 ? 'warn' : 'good'));
         }
         const bBadge = document.getElementById('instBoxDist');
-        bBadge.textContent = dBox == null ? 'Box --' : `Box ${dBox.toFixed(1)}m`;
+        bBadge.textContent = dBox == null ? 'Box NONE' : `Box ${dBox.toFixed(1)}m`;
         bBadge.className = 'inst-badge mono ' + (dBox != null ? 'good' : '');
-        document.getElementById('instDistSub').textContent = `Peak ${dMax == null ? '0.0' : dMax.toFixed(1)}m · Path ${dTot == null ? '0.0' : dTot.toFixed(1)}m`;
+        document.getElementById('instDistSub').textContent =
+          `Peak ${dMax == null ? '0.0' : dMax.toFixed(1)}m · Path ${dTot == null ? '0.0' : dTot.toFixed(1)}m · NED ${fmtAge(ages.local_pos)}`;
 
         // Instrument 3: Speed, Heading & Coverage
         const spd = pos.ground_speed_mps;
-        document.getElementById('instSpeedVal').textContent = spd == null ? '-- m/s' : `${spd.toFixed(1)} m/s`;
-        document.getElementById('instHdg').textContent = pos.yaw_deg == null ? 'HDG --°' : `HDG ${Math.round(pos.yaw_deg)}°`;
+        const spdEl = document.getElementById('instSpeedVal');
+        const attAge = ages.attitude;
+        const navStale = Boolean(stale.attitude) && Boolean(stale.local_pos) && Boolean(stale.vfr_hud);
+        if (spd == null || navStale) {
+          spdEl.textContent = ages.local_pos == null && ages.vfr_hud == null ? 'NO DATA' : `STALE (${fmtAge(ages.local_pos ?? ages.vfr_hud)})`;
+          spdEl.className = 'inst-val mono stale';
+        } else {
+          spdEl.textContent = `${spd.toFixed(1)} m/s`;
+          spdEl.className = 'inst-val mono';
+        }
+        const hdgEl = document.getElementById('instHdg');
+        if (pos.yaw_deg == null || stale.attitude) {
+          hdgEl.textContent = stale.attitude ? `HDG STALE (${fmtAge(attAge)})` : 'HDG NO DATA';
+          hdgEl.className = 'inst-badge danger mono';
+        } else {
+          hdgEl.textContent = `HDG ${Math.round(pos.yaw_deg)}° (${fmtAge(attAge)})`;
+          hdgEl.className = 'inst-badge good mono';
+        }
         const pl = d.map && d.map.planner;
-        document.getElementById('instCovBadge').textContent = `COV ${pl ? pl.coverage_pct : '--'}%`;
+        document.getElementById('instCovBadge').textContent = `COV ${pl ? pl.coverage_pct : '0'}%`;
         document.getElementById('instCovSub').textContent = pl ? `WP ${pl.waypoints_completed}/${pl.total_waypoints} · Strip ${pl.strip_spacing_m}m` : 'No active search plan';
 
         // Instrument 4: SAE ADDC 5-Minute Mission Timer
         syncAddcTimerFromBackend(fm, d.mission_state);
 
-        // Instrument 5: Battery, GPS & Wi-Fi Link
-        const bat = d.telemetry.battery || {};
+        // Instrument 5: Battery, GPS & Wi-Fi Link (never silent blanks — marks STALE with age)
+        const bat = tel.battery || {};
         const bv = bat.voltage_v;
         const bp = bat.remaining_pct;
-        document.getElementById('instBattVal').textContent = bv == null ? '-- V' : `${bv.toFixed(2)} V${bp == null ? '' : ' (' + bp + '%)'}`;
+        const battEl = document.getElementById('instBattVal');
+        const battAge = ages.battery;
+        if (stale.battery || bv == null) {
+          battEl.textContent = battAge == null ? 'NO BATT DATA' : `STALE (${fmtAge(battAge)})`;
+          battEl.className = 'inst-val mono stale';
+        } else {
+          battEl.textContent = `${bv.toFixed(2)} V${bp == null ? '' : ' (' + bp + '%)'}`;
+          battEl.className = 'inst-val mono';
+        }
         const cellEl = document.getElementById('instBattCell');
-        if (bat.per_cell_v != null) {
-          cellEl.textContent = `${bat.per_cell_v.toFixed(2)} V/c`;
+        if (stale.battery || bat.per_cell_v == null) {
+          cellEl.textContent = `STALE (${fmtAge(battAge)})`;
+          cellEl.className = 'inst-badge danger mono';
+        } else {
+          cellEl.textContent = `${bat.per_cell_v.toFixed(2)} V/c (${fmtAge(battAge)})`;
           const resCell = bat.reserve_cell_v || 3.5;
           cellEl.className = 'inst-badge mono ' + (bat.per_cell_v <= resCell ? 'danger' : (bat.per_cell_v <= resCell + 0.15 ? 'warn' : 'good'));
-        } else {
-          cellEl.textContent = '-- V/c';
-          cellEl.className = 'inst-badge mono';
         }
         const rttEl = document.getElementById('instRtt');
         rttEl.textContent = `WIFI ${rtt}ms`;
         rttEl.className = 'inst-badge mono ' + (rtt > 150 ? 'warn' : 'good');
-        const g = d.telemetry.gps || {};
-        const hdopStr = g.hdop != null ? ` · HDOP ${g.hdop}` : '';
-        document.getElementById('instLinkSub').textContent = `GPS ${g.fix_type_name || '--'} (${g.satellites_visible ?? '--'} sat)${hdopStr}`;
+        const g = tel.gps || {};
+        const gpsAge = ages.gps;
+        const hdopStr = g.hdop != null ? ` HDOP ${g.hdop}` : '';
+        document.getElementById('instLinkSub').textContent =
+          (stale.gps ? `GPS STALE (${fmtAge(gpsAge)}): ` : `GPS ${fmtAge(gpsAge)}: `) +
+          `${g.fix_type_name || 'NO_GPS'} (${g.satellites_visible ?? 0} sat)${hdopStr}`;
 
         // RC Bars & Arming Cockpit
-        const rc = d.telemetry.rc;
+        const rc = tel.rc;
         const ch3 = rc ? rc.ch3_thr_us : null;
         const ch5 = rc ? rc.ch5_mode_us : null;
-        updateRcBar('rcCh3Fill', 'rcCh3Val', ch3, true);
-        updateRcBar('rcCh5Fill', 'rcCh5Val', ch5, false);
+        updateRcBar('rcCh3Fill', 'rcCh3Val', ch3, true, ages.rc, Boolean(stale.rc));
+        updateRcBar('rcCh5Fill', 'rcCh5Val', ch5, false, ages.rc, Boolean(stale.rc));
 
         // Highlight active manual mode button
-        document.getElementById('btnModeStab').classList.toggle('btn-mode-active', d.telemetry.mode === 'STABILIZE');
-        document.getElementById('btnModeAltHold').classList.toggle('btn-mode-active', d.telemetry.mode === 'ALT_HOLD');
-        document.getElementById('btnModeLoiter').classList.toggle('btn-mode-active', d.telemetry.mode === 'LOITER');
+        document.getElementById('btnModeStab').classList.toggle('btn-mode-active', tel.mode === 'STABILIZE');
+        document.getElementById('btnModeAltHold').classList.toggle('btn-mode-active', tel.mode === 'ALT_HOLD');
+        document.getElementById('btnModeLoiter').classList.toggle('btn-mode-active', tel.mode === 'LOITER');
 
         const armBanner = document.getElementById('armStatusBanner');
-        if (d.telemetry.armed) {
+        if (tel.armed) {
           armBanner.className = 'banner found mono';
-          armBanner.textContent = `ARMED in ${d.telemetry.mode} mode via RC TX (Keep clear of motors/props! Disarm via FlySky TX stick after landing).`;
+          armBanner.textContent = `ARMED in ${tel.mode} mode via RC TX (Keep clear of motors/props! Disarm via FlySky TX stick after landing).`;
+        } else if (stale.rc) {
+          armBanner.className = 'banner alert mono';
+          armBanner.textContent = `RC TELEMETRY STALE (${fmtAge(ages.rc)}): requesting RC_CHANNELS (65) via MAVLink...`;
         } else if (rc && (ch3 === 0 || ch3 === 65535)) {
           armBanner.className = 'banner alert mono';
           armBanner.textContent = `RC FAILSAFE CAUSE: Pixhawk sees CH3=${ch3} (no RC link on RCIN! Check FlySky RX bind, PPM/iBUS/SBUS port & RX power).`;
         } else if (rc && ch3 != null && ch3 > 0 && ch3 < 975) {
           armBanner.className = 'banner alert mono';
           armBanner.textContent = `RC FAILSAFE CAUSE: Throttle CH3=${ch3}us < 975us! Raise FlySky Ch3 min/trim above 985us or lower FS_THR_VALUE.`;
-        } else if (d.telemetry.prearm_warning) {
+        } else if (tel.prearm_warning) {
           armBanner.className = 'banner alert mono';
-          armBanner.textContent = `PIXHAWK PRE-ARM BLOCKER: ${d.telemetry.prearm_warning}`;
+          armBanner.textContent = `PIXHAWK PRE-ARM BLOCKER: ${tel.prearm_warning}`;
+        } else if (tel.required_fresh_ok === false && tel.stale_reasons && tel.stale_reasons.length > 0) {
+          armBanner.className = 'banner alert mono';
+          armBanner.textContent = `STALE TELEMETRY BLOCKING START: ${tel.stale_reasons.join(', ')}`;
         } else {
           armBanner.className = 'banner mono';
-          const rcNote = rc ? `CH3=${ch3}us CH5=${ch5}us` : 'RC waiting';
-          armBanner.textContent = `TX ARMING: Pi NEVER blocks FlySky TX arming (Mode=${d.telemetry.mode}, ${rcNote}; switch to STABILIZE indoors props-off, then arm/disarm on TX stick).`;
+          const rcNote = rc ? `CH3=${ch3}us CH5=${ch5}us (${fmtAge(ages.rc)})` : 'RC waiting';
+          armBanner.textContent = `TX ARMING: Pi NEVER blocks FlySky TX arming (Mode=${tel.mode}, ${rcNote}; switch to STABILIZE indoors props-off, then arm/disarm on TX stick).`;
         }
 
         // Pre-flight readiness matrix
@@ -2251,8 +2341,9 @@ _INDEX_HTML = """<!doctype html>
           `${prof} @ ${cFps}fps | Exp ${camInfo.exposure_us ?? '--'}us G${camInfo.analogue_gain ?? '--'} | Luma ${camInfo.mean_luma ?? '--'}${fbNote}`;
         document.getElementById('diagDet').textContent =
           `${rd ? rd.detector_backend : '--'} @ ${yFps}fps | Locked: ${d.vision.box_coord_locked ? 'YES' : 'NO'} | Trail: ${(d.map && d.map.flight_trail) ? d.map.flight_trail.length : 0} pts`;
+        const staleTags = Object.keys(stale).filter(k => stale[k]);
         document.getElementById('diagPx').textContent =
-          `HB ${d.telemetry.heartbeat_age_s ?? '--'}s | EKF ${d.telemetry.ekf_ok ? 'OK' : 'WAIT'} | HDOP ${g.hdop ?? '--'}`;
+          `HB ${fmtAge(ages.heartbeat)} | EKF ${d.telemetry.ekf_ok ? 'OK' : 'WAIT'} | HDOP ${g.hdop ?? '--'} | Stale: ${staleTags.length ? staleTags.join(',') : 'none'}`;
 
         // Event log
         const rows = [];
@@ -2266,10 +2357,13 @@ _INDEX_HTML = """<!doctype html>
         document.getElementById('logBox').innerHTML = rows.join('') || 'No events yet.';
 
         drawMap();
-      } catch (err) {
-        const rttEl = document.getElementById('instRtt');
-        rttEl.textContent = 'WIFI OFFLINE';
-        rttEl.className = 'inst-badge danger mono';
+      } catch (uiErr) {
+        console.error('Web GCS UI render error:', uiErr);
+        const cs = document.getElementById('cmdStatus');
+        if (cs) {
+          cs.textContent = 'UI Render Error: ' + String(uiErr);
+          cs.style.color = '#fca5a5';
+        }
       }
     }
 
