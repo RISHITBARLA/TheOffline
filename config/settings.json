@@ -109,7 +109,7 @@
     "qr_burst_min_votes": 2,
     "confirmation_frames": 3,
     "confirmation_window": 5,
-    "box_detector_backend": "classical",
+    "box_detector_backend": "yolo_ncnn",
     "box_model_path": "models/box_detector",
     "box_require_a3_cue": false,
     "box_white_max_s": 70,
@@ -127,7 +127,8 @@
     "box_hsv_lower": null,
     "box_hsv_upper": null,
     "box_track_max_jump_px": 90.0,
-    "camera_yaw_offset_deg": 0.0
+    "camera_yaw_offset_deg": 0.0,
+    "camera_pitch_deg": 45.0
   },
   "navigation": {
     "_comment": "Stage 6 search planning & boundary margin defaults; adjust per field size in Web GCS.",
@@ -143,7 +144,7 @@
     "completion_coverage_ratio": 0.95,
     "max_revisit_passes": 2,
     "revisit_min_unvisited_cells": 3,
-    "max_search_time_s": null
+    "max_search_time_s": 300.0
   },
   "mission": {
     "_todo": "TODO: Confirm GPIO pin, alignment height, and home-return behavior in Stage 8.",
@@ -166,15 +167,15 @@
     "web_gcs_enabled": true,
     "web_gcs_host": "0.0.0.0",
     "web_gcs_port": 8080,
-    "web_gcs_fps": 5.0,
-    "web_gcs_jpeg_quality": 55,
-    "web_gcs_max_width": 400,
+    "web_gcs_fps": 15.0,
+    "web_gcs_jpeg_quality": 65,
+    "web_gcs_max_width": 640,
     "box_settle_s": 0.5,
     "box_lost_timeout_s": 3.0,
     "align_tolerance_m": 0.35,
     "align_kp": 0.6,
     "align_max_speed_mps": 0.8,
-    "qr_scan_altitude_m": null,
+    "qr_scan_altitude_m": 2.0,
     "qr_max_scan_attempts": 3,
     "return_home_before_land": true
   }

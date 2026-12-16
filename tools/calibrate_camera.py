@@ -175,7 +175,11 @@ def calibrate_from_images(
     total_pts = 0
     for idx in range(len(objpoints)):
         projected, _ = mod.projectPoints(objpoints[idx], rvecs[idx], tvecs[idx], mtx, dist)
-        err = float(mod.norm(imgpoints[idx], projected, mod.NORM_L2))
+        diff = (
+            np_m.asarray(imgpoints[idx], dtype=np_m.float64).reshape(-1, 2)
+            - np_m.asarray(projected, dtype=np_m.float64).reshape(-1, 2)
+        )
+        err = float(np_m.linalg.norm(diff))
         n = len(objpoints[idx])
         total_err += err * err
         total_pts += n

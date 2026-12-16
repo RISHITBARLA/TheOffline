@@ -50,12 +50,18 @@ class BoxDetectionTest(unittest.TestCase):
         self.vis_cfg = self.settings.vision
 
     def test_factory_classical_and_yolo_ncnn_placeholder(self) -> None:
-        det = create_box_detector(self.vis_cfg)
+        classical_cfg = dataclasses.replace(self.vis_cfg, box_detector_backend="classical")
+        det = create_box_detector(classical_cfg)
         self.assertIsInstance(det, ClassicalBoxDetector)
 
-        yolo_cfg = dataclasses.replace(self.vis_cfg, box_detector_backend="yolo_ncnn")
-        with self.assertRaises(NotImplementedError):
-            create_box_detector(yolo_cfg)
+        with tempfile.TemporaryDirectory() as empty_dir:
+            yolo_cfg = dataclasses.replace(
+                self.vis_cfg,
+                box_detector_backend="yolo_ncnn",
+                box_model_path=Path(empty_dir),
+            )
+            with self.assertRaises(NotImplementedError):
+                create_box_detector(yolo_cfg)
 
         bad_cfg = dataclasses.replace(self.vis_cfg, box_detector_backend="unknown_net")
         with self.assertRaises(BoxDetectionError):
@@ -121,6 +127,26 @@ class BoxDetectionTest(unittest.TestCase):
         )
         self.assertAlmostEqual(east_facing.north_m or 0.0, 0.0, places=5)
         self.assertAlmostEqual(east_facing.east_m or 0.0, expected_fwd, places=5)
+
+    def test_ground_offset_45deg_forward_camera_pitch(self) -> None:
+        alt = 4.0
+        center45 = estimate_ground_offset_m(
+            320.0,
+            240.0,
+            altitude_m=alt,
+            camera_cfg=self.cam_cfg,
+            camera_pitch_deg=45.0,
+        )
+        # Center ray tilted 45 deg forward hits ground exactly alt*tan(45 deg) = alt metres ahead
+        self.assertAlmostEqual(center45.forward_m, alt, places=5)
+        self.assertAlmostEqual(center45.right_m, 0.0, places=6)
+
+        # Top of image looks further forward; bottom looks closer beneath drone
+        upper45 = estimate_ground_offset_m(320.0, 120.0, altitude_m=alt, camera_cfg=self.cam_cfg, camera_pitch_deg=45.0)
+        lower45 = estimate_ground_offset_m(320.0, 360.0, altitude_m=alt, camera_cfg=self.cam_cfg, camera_pitch_deg=45.0)
+        self.assertGreater(upper45.forward_m, center45.forward_m)
+        self.assertLess(lower45.forward_m, center45.forward_m)
+        self.assertGreater(lower45.forward_m, 0.0)
 
     def test_latency_stats_helper(self) -> None:
         stats = compute_latency_stats([10.0, 20.0, 30.0])
@@ -198,10 +224,13 @@ class BoxDetectionTest(unittest.TestCase):
                 [neg_dir / "neg1.jpg", neg_dir / "neg2.jpg"],
                 model_dir,
             )
-            self.assertTrue(summary["svm_trained"])
             trained_cfg = dataclasses.replace(self.vis_cfg, box_model_path=model_dir)
             trained_det = ClassicalBoxDetector(trained_cfg)
-            self.assertEqual(trained_det.name, "classical_opencv_svm")
+            if hasattr(cv2, "ml"):
+                self.assertTrue(summary["svm_trained"])
+                self.assertEqual(trained_det.name, "classical_opencv_svm")
+            else:
+                self.assertFalse(summary["svm_trained"])
             self.assertEqual(trained_det.detect(blank), [])
             self.assertGreaterEqual(len(trained_det.detect(pos_frame)), 1)
 

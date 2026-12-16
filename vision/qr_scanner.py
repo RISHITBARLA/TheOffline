@@ -341,6 +341,8 @@ class QRScanner:
         image: Any,
         bbox: tuple[int, int, int, int],
         padding_px: int | None = None,
+        *,
+        fast_preview: bool = False,
     ) -> QRDecodeResult | None:
         """Crop a region of interest ``(x, y, w, h)`` before decoding and map coordinates back."""
         shape = getattr(image, "shape", None)
@@ -357,8 +359,8 @@ class QRScanner:
             return None
 
         crop = image[y0:y1, x0:x1]
-        res = self.scan_frame(crop)
-        if res is None and cv2 is not None and hasattr(crop, "dtype"):
+        res = self.scan_frame(crop, fast_preview=fast_preview)
+        if res is None and not fast_preview and cv2 is not None and hasattr(crop, "dtype"):
             # Oblique perspective views compress one axis; deskew vertically/horizontally cleanly
             crop_h, crop_w = int(crop.shape[0]), int(crop.shape[1])
             if 16 <= crop_h <= 1200 and 16 <= crop_w <= 1200:
@@ -404,16 +406,29 @@ class QRScanner:
             decode_time_ms=res.decode_time_ms,
         )
 
-    def scan_frame(self, image: Any) -> QRDecodeResult | None:
-        """Attempt QR decode across variants using pyzbar first, then OpenCV fallback."""
-        started = time.monotonic()
-        variants = self._variant_builder(image, self._config)
+    def scan_frame(self, image: Any, *, fast_preview: bool = False) -> QRDecodeResult | None:
+        """Attempt QR decode across variants using pyzbar first, then OpenCV fallback.
 
-        for variant_name, variant_img, scale in variants:
-            for decoder_name, decoder_fn in (
+        When ``fast_preview=True``, only decodes raw grayscale with pyzbar (falling back to
+        OpenCV only when pyzbar is unavailable) to keep Raspberry Pi preview CPU low (~10 ms).
+        """
+        started = time.monotonic()
+        if fast_preview:
+            variants = [("gray", _to_grayscale(image), 1.0)]
+            decoders: tuple[tuple[str, Callable[[Any], list[tuple[str, tuple[int, int, int, int] | None, list[tuple[int, int]]]]]], ...] = (
+                (("pyzbar", self._pyzbar_decoder),)
+                if pyzbar is not None
+                else (("opencv", self._opencv_decoder),)
+            )
+        else:
+            variants = self._variant_builder(image, self._config)
+            decoders = (
                 ("pyzbar", self._pyzbar_decoder),
                 ("opencv", self._opencv_decoder),
-            ):
+            )
+
+        for variant_name, variant_img, scale in variants:
+            for decoder_name, decoder_fn in decoders:
                 try:
                     candidates = decoder_fn(variant_img)
                 except Exception as exc:

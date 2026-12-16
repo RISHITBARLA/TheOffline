@@ -202,6 +202,12 @@ class LatestPreviewBuffer:
         self._latest_jpeg: bytes | None = None
         self._seq: int = 0
         self._last_encode_mono: float = 0.0
+        self._stream_fps: float = 0.0
+
+    @property
+    def stream_fps(self) -> float:
+        """Smoothed actual MJPEG encode rate (FPS)."""
+        return round(self._stream_fps, 1)
 
     def start(self) -> None:
         """Start background JPEG encoding thread."""
@@ -255,8 +261,11 @@ class LatestPreviewBuffer:
                 break
 
             now = time.monotonic()
-            if (now - self._last_encode_mono) < self._min_interval_s:
-                continue
+            rem = self._min_interval_s - (now - self._last_encode_mono)
+            if rem > 0.002:
+                self._stop_event.wait(rem)
+                if self._stop_event.is_set():
+                    break
 
             with self._pending_lock:
                 pkt = self._pending_packet
@@ -282,7 +291,13 @@ class LatestPreviewBuffer:
                     [int(self._cv2.IMWRITE_JPEG_QUALITY), self._jpeg_quality],
                 )
                 if ok:
-                    self._last_encode_mono = time.monotonic()
+                    done_m = time.monotonic()
+                    if self._last_encode_mono > 0.0:
+                        dt = done_m - self._last_encode_mono
+                        if dt > 0.005:
+                            inst_fps = min(60.0, 1.0 / dt)
+                            self._stream_fps = inst_fps if self._stream_fps <= 0.0 else (0.75 * self._stream_fps + 0.25 * inst_fps)
+                    self._last_encode_mono = done_m
                     self.publish_jpeg(buf.tobytes())
             except Exception:
                 LOGGER.exception("Error encoding Web GCS low-latency preview frame.")
@@ -358,6 +373,8 @@ _INDEX_HTML = """<!doctype html>
     </div>
     <div class="metrics">
       <div class="metric" id="mAlt">ALT: -- m</div>
+      <div class="metric" id="mDist">DIST: -- m</div>
+      <div class="metric" id="mTimer">TIME: 00:00</div>
       <div class="metric" id="mBatt">BATT: -- V</div>
       <div class="metric" id="mGps">GPS: --</div>
       <div class="metric" id="mRc">RC: --</div>
@@ -378,13 +395,15 @@ _INDEX_HTML = """<!doctype html>
       <div id="visionLine" class="status-msg">Box hits: 0 | Ground offset: --</div>
       <div id="qrBanner" class="qr-banner">QR RESULT: Hold a QR code under the camera or wait for search...</div>
 
-      <h3>Bench / Indoor Mode Switch (Disarmed Only)</h3>
+      <h3>Indoor / Pre-Flight Readiness &amp; Mode Switch (Disarmed Only, RC-Only Arming)</h3>
       <div class="btn-row">
         <button id="btnModeStab" class="btn-sec" onclick="sendCmd('mode_stabilize')">STABILIZE</button>
         <button id="btnModeAltHold" class="btn-sec" onclick="sendCmd('mode_alt_hold')">ALT_HOLD</button>
         <button id="btnModeLoiter" class="btn-sec" onclick="sendCmd('mode_loiter')">LOITER</button>
       </div>
-      <div id="armStatusBanner" class="qr-banner">TX ARMING: Pi NEVER blocks FlySky TX arming (switch TX to STABILIZE with PROPS OFF to arm).</div>
+      <div id="armStatusBanner" class="qr-banner">TX ARMING: Pi NEVER blocks FlySky TX arming (switch to STABILIZE with PROPS OFF, then arm/disarm with RC stick).</div>
+      <div id="readinessPanel" class="btn-row" style="margin-top:6px;gap:5px;flex-wrap:wrap;"></div>
+      <div id="readinessHint" class="hint">Indoor props-off check: click STABILIZE above, confirm green checks, then arm/disarm via FlySky TX stick (Throttle down + Rudder right to arm / left to disarm).</div>
 
       <h3>Mission Commands (Safety-Gated)</h3>
       <div id="stateReason" class="status-msg">Status: --</div>
@@ -416,10 +435,15 @@ _INDEX_HTML = """<!doctype html>
           <label>Fence Safety Margin (m) <input id="cfgMargin" type="number" step="0.5" placeholder="2.0"></label>
         </div>
         <div class="form-row">
-          <label>Min Alt (m) <input id="cfgMinAlt" type="number" step="0.5" placeholder="2.0"></label>
+          <label>Min Alt (m) <input id="cfgMinAlt" type="number" step="0.5" placeholder="1.5"></label>
           <label>Search Alt (m) <input id="cfgSearchAlt" type="number" step="0.5" placeholder="4.0"></label>
-          <label>Max Alt (m) <input id="cfgMaxAlt" type="number" step="0.5" placeholder="12.0"></label>
-          <label>QR Scan Alt (opt) <input id="cfgQrAlt" type="number" step="0.5" placeholder="optional"></label>
+          <label>Max Alt (m) <input id="cfgMaxAlt" type="number" step="0.5" placeholder="20.0"></label>
+          <label>QR Scan Alt (m) <input id="cfgQrAlt" type="number" step="0.5" placeholder="2.0"></label>
+        </div>
+        <div class="form-row">
+          <label>Max Search Time (s) <input id="cfgMaxTime" type="number" step="10" placeholder="300"></label>
+          <label>Camera Pitch (deg) <input id="cfgCamPitch" type="number" step="1" placeholder="45"></label>
+          <button class="btn-sec" onclick="fillFiveMinTest()">5-Min Test (300s)</button>
         </div>
         <div class="form-row">
           <label style="flex:1;min-width:170px;">QR Pattern (Regex) <input id="cfgQrRegex" type="text" placeholder="^(\\d{2})$"></label>
@@ -450,6 +474,9 @@ _INDEX_HTML = """<!doctype html>
               <option value="60" selected>60m</option>
               <option value="100">100m</option>
               <option value="180">180m</option>
+              <option value="400">400m</option>
+              <option value="1000">1000m (1km)</option>
+              <option value="3000">3000m (3km)</option>
             </select>
           </label>
         </span>
@@ -558,6 +585,9 @@ _INDEX_HTML = """<!doctype html>
       }
       if (m && m.origin && (m.origin.lat_deg !== 0 || m.origin.lon_deg !== 0)) {
         return { lat: m.origin.lat_deg, lon: m.origin.lon_deg, source: 'Geofence Origin' };
+      }
+      if (m && m.tiles_meta && m.tiles_meta.center_lat != null && m.tiles_meta.center_lon != null) {
+        return { lat: m.tiles_meta.center_lat, lon: m.tiles_meta.center_lon, source: 'Cached Offline Map' };
       }
       const cLat = parseFloat(document.getElementById('cLat').value);
       const cLon = parseFloat(document.getElementById('cLon').value);
@@ -706,6 +736,12 @@ _INDEX_HTML = """<!doctype html>
       pollStatus();
     }
 
+    function fillFiveMinTest() {
+      document.getElementById('cfgMaxTime').value = '300';
+      document.getElementById('cfgStatus').textContent = 'Preset loaded: 5-minute (300s) autonomous search test. Click Save Flight Limits & QR Rule.';
+      document.getElementById('cfgStatus').style.color = '#93c5fd';
+    }
+
     function fillTwoDigitQr() {
       document.getElementById('cfgQrRegex').value = '^(\\\\d{2})$';
       document.getElementById('cfgQrGroup').value = '1';
@@ -773,6 +809,8 @@ _INDEX_HTML = """<!doctype html>
       st.textContent = 'Saving limits & QR rule...';
       st.style.color = '#8fa3b8';
       const qrAltRaw = document.getElementById('cfgQrAlt').value.trim();
+      const maxTimeRaw = document.getElementById('cfgMaxTime').value.trim();
+      const camPitchRaw = document.getElementById('cfgCamPitch').value.trim();
       const payload = {
         max_horizontal_speed_mps: maxH,
         search_speed_mps: searchSpd,
@@ -782,6 +820,8 @@ _INDEX_HTML = """<!doctype html>
         search_altitude_m: searchAlt,
         max_altitude_m: maxAlt,
         qr_scan_altitude_m: qrAltRaw === '' ? null : parseFloat(qrAltRaw),
+        max_search_time_s: maxTimeRaw === '' ? null : parseFloat(maxTimeRaw),
+        camera_pitch_deg: camPitchRaw === '' ? 45.0 : parseFloat(camPitchRaw),
         qr_regex: qrRegex,
         qr_capture_group: parseInt(document.getElementById('cfgQrGroup').value || '1', 10),
         case_sensitive: document.getElementById('cfgQrCase').value === 'true',
@@ -933,7 +973,10 @@ _INDEX_HTML = """<!doctype html>
 
       // Render offline pre-cached Web Mercator map tiles when GPS or geofence lat/lon is available
       if (gpsRef && mdata && mdata.tiles_cached) {
-        const z = halfM <= 55 ? 19 : (halfM <= 120 ? 18 : (halfM <= 240 ? 17 : 16));
+        let z = halfM <= 55 ? 19 : (halfM <= 140 ? 18 : (halfM <= 320 ? 17 : (halfM <= 800 ? 16 : (halfM <= 1800 ? 15 : 14))));
+        if (mdata.tiles_meta && mdata.tiles_meta.min_zoom != null && mdata.tiles_meta.max_zoom != null) {
+          z = Math.max(mdata.tiles_meta.min_zoom, Math.min(mdata.tiles_meta.max_zoom, z));
+        }
         const metersPerWorldPx = (156543.03392 * Math.cos(gpsRef.lat * Math.PI / 180.0)) / Math.pow(2, z);
         const tileScreenSize = 256.0 * metersPerWorldPx * scale;
         const [refWx, refWy] = latLonToWorldPx(gpsRef.lat, gpsRef.lon, z);
@@ -959,8 +1002,8 @@ _INDEX_HTML = """<!doctype html>
         }
       }
 
-      // Grid lines every 5m or 10m
-      const step = halfM <= 50 ? 5 : 10;
+      // Grid lines every 5m..500m depending on view range
+      const step = halfM <= 50 ? 5 : (halfM <= 150 ? 10 : (halfM <= 450 ? 50 : (halfM <= 1200 ? 100 : 500)));
       ctx.strokeStyle = tilesDrawn > 0 ? 'rgba(255,255,255,0.18)' : '#1b2632';
       ctx.lineWidth = 1;
       for (let m = -Math.floor(halfM / step) * step; m <= halfM; m += step) {
@@ -979,7 +1022,7 @@ _INDEX_HTML = """<!doctype html>
       ctx.fillText('E (+)', w - 42, cy - 6);
 
       // Metric scale bar bottom-left
-      const barM = halfM <= 50 ? 10 : 20;
+      const barM = halfM <= 50 ? 10 : (halfM <= 150 ? 20 : (halfM <= 450 ? 100 : (halfM <= 1200 ? 250 : 500)));
       const barPx = barM * scale;
       ctx.fillStyle = 'rgba(14,19,24,0.8)';
       ctx.fillRect(10, h - 28, barPx + 46, 20);
@@ -1057,12 +1100,23 @@ _INDEX_HTML = """<!doctype html>
           ctx.fillStyle = '#38bdf8';
           ctx.fillText('H', hx - 4, hy + 4);
         }
-        // Target Box
+        // Target Box + 45-deg QR viewing standoff point
         if (mdata.target_box_ne) {
           const [tx, ty] = toPx(mdata.target_box_ne[0], mdata.target_box_ne[1]);
+          if (mdata.target_approach_ne) {
+            const [ax, ay] = toPx(mdata.target_approach_ne[0], mdata.target_approach_ne[1]);
+            ctx.setLineDash([4, 3]);
+            ctx.strokeStyle = '#38bdf8';
+            ctx.lineWidth = 1.5;
+            ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(tx, ty); ctx.stroke();
+            ctx.setLineDash([]);
+            ctx.fillStyle = '#38bdf8';
+            ctx.beginPath(); ctx.arc(ax, ay, 4, 0, Math.PI * 2); ctx.fill();
+            ctx.fillText('QR PT', ax + 6, ay - 4);
+          }
           ctx.fillStyle = '#22c55e';
           ctx.fillRect(tx - 6, ty - 6, 12, 12);
-          ctx.fillText('BOX', tx + 8, ty + 4);
+          ctx.fillText('LOCKED BOX', tx + 8, ty + 4);
         }
         // Drone arrow
         if (mdata.drone_ne) {
@@ -1172,6 +1226,18 @@ _INDEX_HTML = """<!doctype html>
 
         const alt = d.telemetry.position.relative_alt_m;
         document.getElementById('mAlt').textContent = `ALT: ${alt == null ? '--' : alt.toFixed(1)} m`;
+        const fm = d.flight_metrics || {};
+        const dHome = fm.distance_from_home_m;
+        const dMax = fm.max_distance_from_home_m;
+        const dTot = fm.total_distance_flown_m;
+        document.getElementById('mDist').textContent =
+          `DIST: ${dHome == null ? '--' : dHome.toFixed(1)}m (max ${dMax == null ? '0.0' : dMax.toFixed(1)}m | path ${dTot == null ? '0.0' : dTot.toFixed(1)}m)`;
+        const fmtSec = s => {
+          const v = Math.max(0, Math.round(s || 0));
+          return String(Math.floor(v / 60)).padStart(2, '0') + ':' + String(v % 60).padStart(2, '0');
+        };
+        const tStr = fm.max_search_time_s != null ? `${fmtSec(fm.search_elapsed_s)}/${fmtSec(fm.max_search_time_s)}` : fmtSec(fm.search_elapsed_s);
+        document.getElementById('mTimer').textContent = `TIME: ${tStr}`;
         const bv = d.telemetry.battery.voltage_v;
         const bp = d.telemetry.battery.remaining_pct;
         document.getElementById('mBatt').textContent = `BATT: ${bv == null ? '--' : bv.toFixed(2)}V${bp == null ? '' : ' ('+bp+'%)'}`;
@@ -1181,10 +1247,40 @@ _INDEX_HTML = """<!doctype html>
         document.getElementById('mCov').textContent = `COV: ${pl ? pl.coverage_pct : '--'}%`;
         document.getElementById('mRtt').textContent = `WIFI: ${rtt} ms`;
 
+        const rd = d.readiness;
+        if (rd) {
+          const mkPill = (label, ok, warnOnly = false) =>
+            `<span class="pill ${ok ? 'good' : (warnOnly ? 'warn' : 'danger')}">${ok ? 'OK' : (warnOnly ? 'WAIT' : 'CHECK')}: ${label}</span>`;
+          document.getElementById('readinessPanel').innerHTML = [
+            mkPill('Pixhawk', rd.heartbeat_ok),
+            mkPill(`Mode ${rd.mode}`, rd.indoor_mode_ok || rd.mode === 'GUIDED', true),
+            mkPill('RC TX', rd.rc_ok),
+            mkPill('PreArm', rd.prearm_ok),
+            mkPill('Battery', rd.battery_ok),
+            mkPill(`Cam/${rd.detector_backend} ${rd.camera_pitch_deg}°`, rd.camera_ok),
+            mkPill('GPS/EKF (Outdoors)', rd.gps_ok && rd.ekf_ok, true),
+            mkPill('Geofence+QR', rd.geofence_ok && rd.qr_rule_ok, true),
+          ].join('');
+          const rh = document.getElementById('readinessHint');
+          if (rd.outdoor_ready) {
+            rh.style.color = '#86efac';
+            rh.textContent = 'OUTDOOR AUTONOMOUS READY: Arm via FlySky TX inside geofence, climb to GUIDED hover, then press Start Mission.';
+          } else if (rd.indoor_ready) {
+            rh.style.color = '#93c5fd';
+            rh.textContent = 'INDOOR BENCH READY (PROPS OFF): Click STABILIZE above and arm/disarm using FlySky TX sticks (GPS/Geofence only needed outdoors).';
+          } else {
+            rh.style.color = '#fbbf24';
+            rh.textContent = 'INDOOR CHECKLIST INCOMPLETE: Resolve red items above before arming with FlySky TX (props off).';
+          }
+        }
+
         document.getElementById('stateReason').textContent = 'Status: ' + d.status_reason;
         const off = d.vision.ground_offset_m;
+        const lockTag = d.vision.box_coord_locked ? ' | COORD LOCKED' : '';
+        const sFps = d.vision.stream_fps != null ? d.vision.stream_fps.toFixed(1) : '--';
+        const yFps = d.vision.yolo_fps != null ? d.vision.yolo_fps.toFixed(1) : '--';
         document.getElementById('visionLine').textContent =
-          `Box hits: ${d.vision.box_hits}/${d.vision.box_window} | Conf: ${d.vision.box_confidence ?? '--'} | ` +
+          `FPS: stream ${sFps} / yolo ${yFps} | Box hits: ${d.vision.box_hits}/${d.vision.box_window} | Conf: ${d.vision.box_confidence ?? '--'} | Pitch: ${d.vision.camera_pitch_deg ?? 0}°${lockTag} | ` +
           `Offset: ${off ? `fwd=${off.forward_m}m right=${off.right_m}m` : 'none'}`;
 
         const qb = document.getElementById('qrBanner');
@@ -1235,6 +1331,8 @@ _INDEX_HTML = """<!doctype html>
             if (fc.search_altitude_m != null) document.getElementById('cfgSearchAlt').value = fc.search_altitude_m;
             if (fc.max_altitude_m != null) document.getElementById('cfgMaxAlt').value = fc.max_altitude_m;
             if (fc.qr_scan_altitude_m != null) document.getElementById('cfgQrAlt').value = fc.qr_scan_altitude_m;
+            if (fc.max_search_time_s != null) document.getElementById('cfgMaxTime').value = fc.max_search_time_s;
+            if (fc.camera_pitch_deg != null) document.getElementById('cfgCamPitch').value = fc.camera_pitch_deg;
             if (fc.qr_regex != null) document.getElementById('cfgQrRegex').value = fc.qr_regex;
             if (fc.qr_capture_group != null) document.getElementById('cfgQrGroup').value = fc.qr_capture_group;
             document.getElementById('cfgQrCase').value = fc.qr_case_sensitive === false ? 'false' : 'true';
@@ -1333,6 +1431,16 @@ class WebGcsServer:
             return True
         return any(p.is_dir() and p.name.isdigit() for p in self._tiles_dir.iterdir())
 
+    def _load_tiles_meta(self) -> dict[str, Any] | None:
+        idx_path = self._tiles_dir / "index.json"
+        if not idx_path.is_file():
+            return None
+        try:
+            parsed = json.loads(idx_path.read_text(encoding="utf-8"))
+            return parsed if isinstance(parsed, dict) else None
+        except Exception:
+            return None
+
     def start(self) -> None:
         """Start background preview encoder and HTTP server thread."""
         if self._started:
@@ -1382,8 +1490,12 @@ class WebGcsServer:
                 if path == "/api/status":
                     snap_out = gcs._manager.get_gcs_snapshot()
                     tiles_ok = gcs._has_cached_tiles()
+                    tiles_meta = gcs._load_tiles_meta()
                     if isinstance(snap_out.get("map"), dict):
                         snap_out["map"]["tiles_cached"] = tiles_ok
+                        snap_out["map"]["tiles_meta"] = tiles_meta
+                    if isinstance(snap_out.get("vision"), dict):
+                        snap_out["vision"]["stream_fps"] = gcs._preview.stream_fps
                     self._send_json(HTTPStatus.OK, snap_out)
                     return
 

@@ -82,6 +82,7 @@ def _write_ready_temp_configs(root: Path) -> Path:
     repo_settings["navigation"]["boundary_margin_m"] = 3.0
     repo_settings["navigation"]["search_altitude_m"] = 5.0
     repo_settings["navigation"]["search_speed_mps"] = 2.5
+    repo_settings["vision"]["box_detector_backend"] = "classical"
     repo_settings["mission"]["results_dir"] = str(root / "results")
     repo_settings["mission"]["recorder_enabled"] = False
     (cfg_dir / "settings.json").write_text(json.dumps(repo_settings), encoding="utf-8")

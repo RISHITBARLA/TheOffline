@@ -41,6 +41,7 @@ runs/
 *.pt
 
 # Temporary / OS files
+pi_wheels/
 .DS_Store
 Thumbs.db
 *.tmp

@@ -264,13 +264,17 @@ def decode_yolo_detections(
     raw_scores: list[float] = []
     raw_classes: list[int] = []
 
-    for row in arr:
+    scores = arr[:, 4:]
+    cls_ids = np.argmax(scores, axis=1)
+    confs = scores[np.arange(scores.shape[0]), cls_ids]
+    keep_mask = (confs >= conf_thresh) & (arr[:, 2] > 1.0) & (arr[:, 3] > 1.0)
+    kept_rows = np.flatnonzero(keep_mask)
+
+    for r_idx in kept_rows:
+        row = arr[r_idx]
         cx, cy, w, h = float(row[0]), float(row[1]), float(row[2]), float(row[3])
-        cls_scores = row[4:]
-        cls_id = int(np.argmax(cls_scores))
-        conf = float(cls_scores[cls_id])
-        if conf < conf_thresh or w <= 1.0 or h <= 1.0:
-            continue
+        cls_id = int(cls_ids[r_idx])
+        conf = float(confs[r_idx])
         # Handle normalized 0..1 coords if exported that way
         if max(abs(cx), abs(cy), w, h) <= 2.0:
             cx *= float(input_size)
@@ -1244,14 +1248,17 @@ def estimate_ground_offset_m(
     pitch_rad: float = 0.0,
     yaw_rad: float | None = None,
     camera_yaw_offset_deg: float = 0.0,
+    camera_pitch_deg: float = 0.0,
     calibration: CameraCalibration | None = None,
     pixel_already_undistorted: bool = False,
 ) -> GroundOffsetEstimate:
     """Estimate horizontal offset (forward/right metres) from pixel coordinates and altitude.
 
-    Image convention for downward mount (camera_yaw_offset_deg=0):
+    Image convention (camera_yaw_offset_deg=0):
       - Top of image (-y) corresponds to drone forward (+forward_m)
       - Right of image (+x) corresponds to drone right (+right_m)
+      - camera_pitch_deg=0.0 is straight-down (nadir); camera_pitch_deg=45.0 is
+        tilted 45 degrees forward from straight-down (looking forward and down).
     """
     if altitude_m <= 0:
         raise ValueError("altitude_m must be > 0 to project pixel offset onto the ground.")
@@ -1282,20 +1289,31 @@ def estimate_ground_offset_m(
         dx_px = pixel_x - (0.5 * width)
         dy_px = pixel_y - (0.5 * height)
 
-    # Camera-frame forward/right normalized slopes before mounting yaw & attitude tilt
+    # Camera-frame forward/right normalized slopes before mount pitch/yaw & attitude tilt
     cam_fwd = -dy_px / fy
     cam_right = dx_px / fx
+    cam_down = 1.0
+
+    # Rotate camera ray by fixed forward mount pitch (0 deg = nadir, +45 deg = tilted forward)
+    if camera_pitch_deg != 0.0:
+        mp = math.radians(camera_pitch_deg)
+        cmp, smp = math.cos(mp), math.sin(mp)
+        pitched_x = cmp * cam_fwd + smp * cam_down
+        pitched_y = cam_right
+        pitched_z = -smp * cam_fwd + cmp * cam_down
+    else:
+        pitched_x, pitched_y, pitched_z = cam_fwd, cam_right, cam_down
 
     if camera_yaw_offset_deg != 0.0:
         theta = math.radians(camera_yaw_offset_deg)
         c_t, s_t = math.cos(theta), math.sin(theta)
-        body_x = cam_fwd * c_t - cam_right * s_t
-        body_y = cam_fwd * s_t + cam_right * c_t
+        body_x = pitched_x * c_t - pitched_y * s_t
+        body_y = pitched_x * s_t + pitched_y * c_t
     else:
-        body_x, body_y = cam_fwd, cam_right
+        body_x, body_y = pitched_x, pitched_y
 
     # Rotate ray from body FRD frame into level horizon frame using roll & pitch
-    body_z = 1.0
+    body_z = pitched_z
     if roll_rad != 0.0 or pitch_rad != 0.0:
         cr, sr = math.cos(roll_rad), math.sin(roll_rad)
         cp, sp = math.cos(pitch_rad), math.sin(pitch_rad)
@@ -1304,13 +1322,15 @@ def estimate_ground_offset_m(
         z1 = sr * body_y + cr * body_z
         x2 = cp * body_x + sp * z1
         z2 = -sp * body_x + cp * z1
-        if z2 <= 0.1:
-            raise BoxDetectionError("Camera ray points above horizon due to extreme aircraft tilt.")
+        if z2 <= 0.05:
+            raise BoxDetectionError("Camera ray points above horizon due to mount pitch or aircraft tilt.")
         forward_m = altitude_m * (x2 / z2)
         right_m = altitude_m * (y1 / z2)
     else:
-        forward_m = altitude_m * body_x
-        right_m = altitude_m * body_y
+        if body_z <= 0.05:
+            raise BoxDetectionError("Camera ray points above horizon due to mount pitch.")
+        forward_m = altitude_m * (body_x / body_z)
+        right_m = altitude_m * (body_y / body_z)
 
     horiz_dist = math.hypot(forward_m, right_m)
     north_m: float | None = None

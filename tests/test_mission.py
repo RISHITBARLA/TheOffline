@@ -175,8 +175,14 @@ class MissionManagerStateMachineTest(unittest.TestCase):
             self.settings.mission,
             box_settle_s=0.05,
             align_tolerance_m=0.4,
+            qr_scan_altitude_m=None,
         )
-        self.vis_cfg = dataclasses.replace(self.settings.vision, qr_burst_frames=2, qr_burst_min_votes=2)
+        self.vis_cfg = dataclasses.replace(
+            self.settings.vision,
+            qr_burst_frames=2,
+            qr_burst_min_votes=2,
+            camera_pitch_deg=0.0,
+        )
         self.settings = dataclasses.replace(
             self.settings,
             mavlink=self.mav_cfg,
@@ -407,6 +413,90 @@ class MissionManagerStateMachineTest(unittest.TestCase):
             self.assertEqual(mgr.state, MissionState.RESULT_VALIDATION)
             self.assertEqual(mgr.step(), MissionState.SEARCHING)
             self.assertIsNone(mgr.saved_result)
+
+    def test_box_coord_lock_approaches_45deg_standoff_without_redetecting(self) -> None:
+        self._push_telem(mode="GUIDED", armed=True, alt_m=4.0, north_m=0.0, east_m=0.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr, btn = self._build_manager(tmp)
+            # Configure 45-deg forward camera + 2.0m close QR scan altitude + short box_lost_timeout
+            mgr._settings = dataclasses.replace(
+                mgr._settings,
+                vision=dataclasses.replace(mgr._settings.vision, camera_pitch_deg=45.0),
+                mission=dataclasses.replace(
+                    mgr._settings.mission,
+                    qr_scan_altitude_m=2.0,
+                    box_lost_timeout_s=0.05,
+                ),
+            )
+            for _ in range(4):
+                mgr.step()
+            btn.trigger_simulated_hold()
+            self.assertEqual(mgr.step(), MissionState.SEARCHING)
+
+            # Confirm box 6.0m ahead (North=+6.0, East=0.0) from (0,0)
+            cand = BoxCandidate(bbox=(290, 210, 60, 60), center_px=(320.0, 240.0), confidence=0.92, source="yolo_ncnn")
+            mgr._vision_queue.put(
+                VisionDetectionEvent(
+                    timestamp_mono=time.monotonic(),
+                    box_state=ConfirmedBoxResult(True, 3, 5, True, cand),
+                    ground_offset=GroundOffsetEstimate(6.0, 0.0, 6.0, 4.0, north_m=6.0, east_m=0.0),
+                    frame_width=640,
+                    frame_height=480,
+                )
+            )
+            self.assertEqual(mgr.step(), MissionState.BOX_DETECTED)
+            # Locked box is at (6.0, 0.0); 45-deg viewing standoff at 2.0m alt is (4.0, 0.0)
+            snap_gcs = mgr.get_gcs_snapshot()
+            self.assertTrue(snap_gcs["vision"]["box_coord_locked"])
+            self.assertEqual(snap_gcs["map"]["target_box_ne"], [6.0, 0.0])
+            self.assertEqual(snap_gcs["map"]["target_approach_ne"], [4.0, 0.0])
+
+            # Box leaves FOV (> box_lost_timeout_s), yet drone stays locked and transitions to TARGET_ALIGNMENT
+            time.sleep(0.08)
+            self.assertEqual(mgr.step(), MissionState.TARGET_ALIGNMENT)
+            # Still no box detection, still flying by coordinates -> must NOT abort back to SEARCHING
+            self.assertEqual(mgr.step(), MissionState.TARGET_ALIGNMENT)
+
+            # Simulate drone arriving at locked 45-deg viewing coordinate (N=4.0, E=0.0, alt=2.0) with NO box detection
+            self._push_telem(mode="GUIDED", armed=True, alt_m=2.0, north_m=4.0, east_m=0.0)
+            self.assertEqual(mgr.step(), MissionState.QR_SCANNING)
+
+    def test_early_live_qr_decode_during_approach_and_readiness_snapshot(self) -> None:
+        self._push_telem(mode="GUIDED", armed=True, alt_m=4.0, north_m=0.0, east_m=0.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr, btn = self._build_manager(tmp)
+            snap_gcs = mgr.get_gcs_snapshot()
+            self.assertIn("readiness", snap_gcs)
+            self.assertIn("flight_metrics", snap_gcs)
+            self.assertTrue(snap_gcs["readiness"]["heartbeat_ok"])
+
+            for _ in range(4):
+                mgr.step()
+            btn.trigger_simulated_hold()
+            self.assertEqual(mgr.step(), MissionState.SEARCHING)
+
+            cand = BoxCandidate(bbox=(290, 210, 60, 60), center_px=(320.0, 240.0), confidence=0.92, source="yolo_ncnn")
+            mgr._vision_queue.put(
+                VisionDetectionEvent(
+                    timestamp_mono=time.monotonic(),
+                    box_state=ConfirmedBoxResult(True, 3, 5, True, cand),
+                    ground_offset=GroundOffsetEstimate(5.0, 0.0, 5.0, 4.0, north_m=5.0, east_m=0.0),
+                    frame_width=640,
+                    frame_height=480,
+                )
+            )
+            self.assertEqual(mgr.step(), MissionState.BOX_DETECTED)
+            time.sleep(0.08)
+            self.assertEqual(mgr.step(), MissionState.TARGET_ALIGNMENT)
+
+            # Live preview decodes valid competition QR while approaching -> immediate QR_SCANNING -> RESULT_VALIDATION
+            mgr._live_preview_qr = QRDecodeResult(payload="COMP:42", decoder="pyzbar", variant="gray", bbox=(10, 10, 40, 40))
+            mgr._live_preview_qr_code = "42"
+            mgr._live_preview_qr_mono = time.monotonic()
+            self.assertEqual(mgr.step(), MissionState.QR_SCANNING)
+            self.assertEqual(mgr.step(), MissionState.RESULT_VALIDATION)
+            self.assertEqual(mgr.step(), MissionState.MISSION_COMPLETE)
+            self.assertEqual(mgr.saved_result.two_digit_code, "42")
 
 
 if __name__ == "__main__":

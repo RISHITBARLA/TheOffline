@@ -12,13 +12,20 @@ During flight, the Pi and Web GCS run 100% OFFLINE and only read local files fro
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import math
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+
+try:
+    import requests as _requests
+except ImportError:  # pragma: no cover
+    _requests = None
 
 _SOURCES = {
     "satellite": (
@@ -76,6 +83,7 @@ def download_tiles(
     out_dir: str | Path = "data/map_tiles",
     max_tiles: int = 1500,
     delay_s: float = 0.05,
+    workers: int = 1,
 ) -> tuple[int, int]:
     """Download offline map tiles to ``out_dir``; returns ``(downloaded_or_cached, failed)``."""
     src_key = source.strip().lower()
@@ -97,29 +105,56 @@ def download_tiles(
     ok_count = 0
     fail_count = 0
     headers = {"User-Agent": "AutonomousDroneOfflineTilePrefetcher/1.0"}
+    worker_count = max(1, int(workers))
+    tls = threading.local()
 
-    for idx, (z, x, y) in enumerate(tiles, start=1):
+    def _fetch_one(tile: tuple[int, int, int]) -> bool:
+        z, x, y = tile
         dest = root / str(z) / str(x) / f"{y}.{ext}"
         dest.parent.mkdir(parents=True, exist_ok=True)
         if dest.is_file() and dest.stat().st_size > 100:
-            ok_count += 1
-            continue
+            return True
         url = template.format(z=z, x=x, y=y)
-        req = urllib.request.Request(url, headers=headers)
         try:
-            with urllib.request.urlopen(req, timeout=8.0) as resp:
-                data = resp.read()
+            if _requests is not None and worker_count > 1:
+                sess = getattr(tls, "session", None)
+                if sess is None:
+                    sess = _requests.Session()
+                    sess.headers.update(headers)
+                    tls.session = sess
+                resp = sess.get(url, timeout=10.0)
+                data = resp.content if resp.status_code == 200 else b""
+            else:
+                req = urllib.request.Request(url, headers=headers)
+                with urllib.request.urlopen(req, timeout=8.0) as resp:
+                    data = resp.read()
             if data:
                 dest.write_bytes(data)
+                if delay_s > 0:
+                    time.sleep(delay_s)
+                return True
+            return False
+        except Exception:
+            return False
+
+    if worker_count == 1:
+        for idx, tile in enumerate(tiles, start=1):
+            if _fetch_one(tile):
                 ok_count += 1
             else:
                 fail_count += 1
-        except (urllib.error.URLError, OSError):
-            fail_count += 1
-        if idx % 25 == 0 or idx == len(tiles):
-            print(f"  [{idx}/{len(tiles)}] cached={ok_count} failed={fail_count}")
-        if delay_s > 0:
-            time.sleep(delay_s)
+            if idx % 25 == 0 or idx == len(tiles):
+                print(f"  [{idx}/{len(tiles)}] cached={ok_count} failed={fail_count}", flush=True)
+    else:
+        with ThreadPoolExecutor(max_workers=worker_count) as pool:
+            futures = [pool.submit(_fetch_one, t) for t in tiles]
+            for idx, fut in enumerate(as_completed(futures), start=1):
+                if fut.result():
+                    ok_count += 1
+                else:
+                    fail_count += 1
+                if idx % 100 == 0 or idx == len(tiles):
+                    print(f"  [{idx}/{len(tiles)}] cached={ok_count} failed={fail_count}", flush=True)
 
     meta = {
         "source": src_key,
@@ -144,6 +179,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--source", choices=("satellite", "osm"), default="satellite", help="Tile source")
     parser.add_argument("--out", default="data/map_tiles", help="Target directory (default: data/map_tiles)")
     parser.add_argument("--max-tiles", type=int, default=1500, help="Safety limit on tile count")
+    parser.add_argument("--workers", type=int, default=1, help="Parallel HTTP workers (default: 1)")
+    parser.add_argument("--delay-s", type=float, default=0.05, help="Per-tile delay in seconds (default: 0.05)")
     return parser.parse_args(argv)
 
 
@@ -162,6 +199,8 @@ def main(argv: list[str] | None = None) -> int:
         source=args.source,
         out_dir=args.out,
         max_tiles=args.max_tiles,
+        delay_s=args.delay_s,
+        workers=args.workers,
     )
     print(f"Done: cached={ok_n}, failed={fail_n}. Copy '{args.out}' to the Pi for 100% offline map viewing.")
     return 0 if ok_n > 0 else 1

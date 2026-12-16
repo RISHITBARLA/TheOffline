@@ -261,6 +261,7 @@ class VisionConfig:
     box_hsv_upper: tuple[int, int, int] | None
     box_track_max_jump_px: float
     camera_yaw_offset_deg: float
+    camera_pitch_deg: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -559,6 +560,10 @@ def load_settings(
     if isinstance(cam_yaw_off, bool) or not isinstance(cam_yaw_off, (int, float)):
         raise ConfigError("'vision.camera_yaw_offset_deg' must be a number.")
 
+    cam_pitch_deg = vis_raw.get("camera_pitch_deg", 0.0)
+    if isinstance(cam_pitch_deg, bool) or not isinstance(cam_pitch_deg, (int, float)) or not (-60.0 <= float(cam_pitch_deg) <= 80.0):
+        raise ConfigError("'vision.camera_pitch_deg' must be a number between -60 and 80 degrees (0=nadir, 45=45 deg forward).")
+
     vision_cfg = VisionConfig(
         qr_size_m=_require_positive_number(vis_raw, "qr_size_m", "vision"),
         qr_default_modules=_require_positive_int(vis_raw, "qr_default_modules", "vision"),
@@ -592,6 +597,7 @@ def load_settings(
         box_hsv_upper=_optional_hsv_triplet(vis_raw, "box_hsv_upper", "vision"),
         box_track_max_jump_px=_require_positive_number(vis_raw, "box_track_max_jump_px", "vision"),
         camera_yaw_offset_deg=float(cam_yaw_off),
+        camera_pitch_deg=float(cam_pitch_deg),
     )
 
     yaw_aligned = nav_raw.get("yaw_aligned_strips", False)

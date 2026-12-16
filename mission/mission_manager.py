@@ -62,6 +62,7 @@ from navigation.geo import (
 from navigation.search_planner import SearchOutcome, SearchPlanStatus, SearchPlanner, validate_navigation_ready
 from vision.box_detection import (
     BoxConfirmationTracker,
+    BoxDetectionError,
     BoxDetector,
     CameraCalibration,
     GroundOffsetEstimate,
@@ -160,8 +161,20 @@ class MissionManager:
 
         self._stop_event = threading.Event()
         self._nav_lock = threading.Lock()
+        self._frame_pump_thread: threading.Thread | None = None
         self._vision_thread: threading.Thread | None = None
+        self._qr_preview_thread: threading.Thread | None = None
         self._qr_thread: threading.Thread | None = None
+
+        self._frame_slot_lock = threading.Lock()
+        self._yolo_pending_frame: Any = None
+        self._yolo_frame_event = threading.Event()
+        self._qr_preview_pending_frame: Any = None
+        self._qr_preview_event = threading.Event()
+        self._camera_fps: float = 0.0
+        self._yolo_fps: float = 0.0
+        self._cached_cov_snap: Any = None
+        self._cached_cov_mono: float = 0.0
 
         self._home_pos: LocalPointNE | None = None
         self._search_start_mono: float | None = None
@@ -172,7 +185,15 @@ class MissionManager:
         self._last_box_state: Any = None
         self._last_plan_status: SearchPlanStatus | None = None
         self._target_box_ne: LocalPointNE | None = None
+        self._target_approach_ne: LocalPointNE | None = None
+        self._target_approach_yaw_rad: float | None = None
+        self._target_lock_mono: float | None = None
+        self._box_coord_locked: bool = False
         self._boundary_ekf_aligned: bool = boundary is not None
+
+        self._last_track_pos: LocalPointNE | None = None
+        self._total_distance_flown_m: float = 0.0
+        self._max_distance_from_home_m: float = 0.0
 
         self._qr_scan_in_progress = False
         self._qr_attempts = 0
@@ -181,6 +202,7 @@ class MissionManager:
         self._decoded_qr_text: str | None = None
         self._decoded_two_digit: str | None = None
         self._live_preview_qr: QRDecodeResult | None = None
+        self._live_preview_qr_image: Any = None
         self._live_preview_qr_mono: float = 0.0
         self._live_preview_qr_code: str | None = None
         self._live_preview_qr_note: str | None = None
@@ -242,6 +264,14 @@ class MissionManager:
         if not self._camera.is_streaming:
             self._camera.start_stream()
 
+        if self._frame_pump_thread is None or not self._frame_pump_thread.is_alive():
+            self._frame_pump_thread = threading.Thread(
+                target=self._frame_pump_loop,
+                name="mission-frame-pump",
+                daemon=True,
+            )
+            self._frame_pump_thread.start()
+
         if self._vision_thread is None or not self._vision_thread.is_alive():
             self._vision_thread = threading.Thread(
                 target=self._vision_worker_loop,
@@ -249,6 +279,14 @@ class MissionManager:
                 daemon=True,
             )
             self._vision_thread.start()
+
+        if self._qr_preview_thread is None or not self._qr_preview_thread.is_alive():
+            self._qr_preview_thread = threading.Thread(
+                target=self._qr_preview_worker_loop,
+                name="mission-qr-preview",
+                daemon=True,
+            )
+            self._qr_preview_thread.start()
 
         if self._state == MissionState.BOOT:
             self._transition(MissionState.SELF_CHECK, "Background workers started; running self-check.")
@@ -260,11 +298,15 @@ class MissionManager:
     def stop(self) -> None:
         """Shut down background vision/QR threads, camera, recorder, and start button cleanly."""
         self._stop_event.set()
+        self._yolo_frame_event.set()
+        self._qr_preview_event.set()
         try:
-            for t in (self._vision_thread, self._qr_thread):
+            for t in (self._frame_pump_thread, self._vision_thread, self._qr_preview_thread, self._qr_thread):
                 if t is not None and t.is_alive():
                     t.join(timeout=2.0)
+            self._frame_pump_thread = None
             self._vision_thread = None
+            self._qr_preview_thread = None
             self._qr_thread = None
             self._camera.close()
             self._start_button.close()
@@ -419,6 +461,10 @@ class MissionManager:
             self._planner = planner
             self._last_plan_status = None
             self._target_box_ne = None
+            self._target_approach_ne = None
+            self._target_approach_yaw_rad = None
+            self._target_lock_mono = None
+            self._box_coord_locked = False
             self._boundary_ekf_aligned = ekf_aligned
             self._movement.set_boundary(bm)
 
@@ -468,6 +514,29 @@ class MissionManager:
                 if not (min_alt <= qr_alt <= max_alt):
                     raise ValueError(f"qr_scan_altitude_m ({qr_alt}m) must lie within [{min_alt}, {max_alt}]m.")
 
+            if "max_search_time_s" in payload:
+                raw_max_time = payload.get("max_search_time_s")
+                if raw_max_time in (None, ""):
+                    max_search_time: float | None = None
+                else:
+                    if isinstance(raw_max_time, bool) or not isinstance(raw_max_time, (int, float)) or not math.isfinite(float(raw_max_time)):
+                        raise ValueError("'max_search_time_s' must be numeric or empty/null.")
+                    max_search_time = float(raw_max_time)
+                    if max_search_time <= 0.0 or max_search_time > 7200.0:
+                        raise ValueError("'max_search_time_s' must be between 1 and 7200 seconds.")
+            else:
+                max_search_time = self._settings.navigation.max_search_time_s
+
+            if "camera_pitch_deg" in payload:
+                raw_cam_pitch = payload.get("camera_pitch_deg")
+                if isinstance(raw_cam_pitch, bool) or not isinstance(raw_cam_pitch, (int, float)) or not math.isfinite(float(raw_cam_pitch)):
+                    raise ValueError("'camera_pitch_deg' must be numeric (0=nadir, 45=45 deg forward).")
+                cam_pitch_deg = float(raw_cam_pitch)
+                if not (-60.0 <= cam_pitch_deg <= 80.0):
+                    raise ValueError("'camera_pitch_deg' must lie within [-60, 80] degrees.")
+            else:
+                cam_pitch_deg = self._settings.vision.camera_pitch_deg
+
             raw_regex = payload.get("qr_regex")
             if not isinstance(raw_regex, str) or not raw_regex.strip():
                 raise ValueError("'qr_regex' must be a non-empty regular expression (e.g. ^(\\d{2})$).")
@@ -504,6 +573,11 @@ class MissionManager:
                 boundary_margin_m=margin_m,
                 search_altitude_m=search_alt,
                 search_speed_mps=search_spd,
+                max_search_time_s=max_search_time,
+            )
+            new_vision = dataclasses.replace(
+                self._settings.vision,
+                camera_pitch_deg=cam_pitch_deg,
             )
             new_mission = dataclasses.replace(self._settings.mission, qr_scan_altitude_m=qr_alt)
             validate_movement_safety_limits(new_safety)
@@ -543,8 +617,10 @@ class MissionManager:
                     "boundary_margin_m": round(margin_m, 3),
                     "search_altitude_m": round(search_alt, 3),
                     "search_speed_mps": round(search_spd, 3),
+                    "max_search_time_s": None if max_search_time is None else round(max_search_time, 1),
                 }
             )
+            settings_raw.setdefault("vision", {})["camera_pitch_deg"] = round(cam_pitch_deg, 2)
             settings_raw.setdefault("mission", {})["qr_scan_altitude_m"] = (
                 None if qr_alt is None else round(qr_alt, 3)
             )
@@ -575,6 +651,7 @@ class MissionManager:
             self._settings = dataclasses.replace(
                 self._settings,
                 safety=new_safety,
+                vision=new_vision,
                 navigation=new_nav,
                 mission=new_mission,
             )
@@ -654,6 +731,8 @@ class MissionManager:
             plan_status = self._last_plan_status
             box_state = self._last_box_state
             target_box_ne = self._target_box_ne
+            target_approach_ne = self._target_approach_ne
+            box_coord_locked = self._box_coord_locked
 
             if bm is not None:
                 if bm.shape == "circle":
@@ -735,11 +814,84 @@ class MissionManager:
         if bm is None or planner is None:
             pending_items.append("geofence boundary is not configured")
 
+        # Distance & timer telemetry for outdoor range checks and 5-minute search tests
+        dist_from_home_m: float | None = None
+        if (
+            self._home_pos is not None
+            and pos is not None
+            and pos.north_m is not None
+            and pos.east_m is not None
+        ):
+            dist_from_home_m = round(distance_ne_m(LocalPointNE(pos.north_m, pos.east_m), self._home_pos), 2)
+        search_elapsed_s = (
+            round(max(0.0, time.monotonic() - self._search_start_mono), 1)
+            if self._search_start_mono is not None
+            else 0.0
+        )
+
+        # Indoor & outdoor pre-arm flight readiness checklist (strictly read-only, RC-only arming)
+        hb_ok = (
+            hb is not None
+            and snap.heartbeat_age_s is not None
+            and snap.heartbeat_age_s <= self._settings.mavlink.heartbeat_timeout_s
+        )
+        rc_ch3 = rc_state.chan3_throttle_us if rc_state is not None else None
+        rc_ok = rc_ch3 is not None and 975 <= rc_ch3 <= 2200
+        prearm_ok = prearm_warning is None
+        min_batt = self._settings.safety.min_battery_voltage_v
+        batt_ok = bool(
+            bat is not None
+            and bat.voltage_v is not None
+            and bat.voltage_v > 0.0
+            and (min_batt is None or bat.voltage_v > min_batt)
+        )
+        cam_ok = bool(self._camera.is_open)
+        gps_ok = bool(
+            gps is not None
+            and gps.fix_type >= self._settings.safety.min_gps_fix_type
+            and gps.satellites_visible is not None
+            and gps.satellites_visible >= self._settings.safety.min_satellites
+            and gps.hdop is not None
+            and gps.hdop <= self._settings.safety.max_hdop
+        )
+        ekf_ok_bool = bool(ekf is not None and ekf.attitude_ok and ekf.pos_horiz_abs_ok)
+        geofence_ok = bm is not None and planner is not None
+        qr_rule_ok = bool(self._qr_rule.regex and self._qr_rule.regex.strip())
+        mode_str = hb.mode if hb else "UNKNOWN"
+        indoor_mode_ok = mode_str in {"STABILIZE", "ALT_HOLD"}
+        indoor_ready = bool(hb_ok and rc_ok and prearm_ok and batt_ok and cam_ok)
+        outdoor_ready = bool(indoor_ready and gps_ok and ekf_ok_bool and geofence_ok and qr_rule_ok)
+
         return {
             "timestamp_mono": round(time.monotonic(), 3),
             "mission_state": self._state.value,
             "status_reason": self._status_reason,
             "remote_hold_active": self._remote_hold_active,
+            "flight_metrics": {
+                "distance_from_home_m": dist_from_home_m,
+                "max_distance_from_home_m": round(self._max_distance_from_home_m, 2),
+                "total_distance_flown_m": round(self._total_distance_flown_m, 2),
+                "search_elapsed_s": search_elapsed_s,
+                "max_search_time_s": self._settings.navigation.max_search_time_s,
+            },
+            "readiness": {
+                "heartbeat_ok": hb_ok,
+                "mode": mode_str,
+                "indoor_mode_ok": indoor_mode_ok,
+                "rc_ok": rc_ok,
+                "prearm_ok": prearm_ok,
+                "prearm_warning": prearm_warning,
+                "battery_ok": batt_ok,
+                "camera_ok": cam_ok,
+                "detector_backend": self._settings.vision.box_detector_backend,
+                "camera_pitch_deg": self._settings.vision.camera_pitch_deg,
+                "gps_ok": gps_ok,
+                "ekf_ok": ekf_ok_bool,
+                "geofence_ok": geofence_ok,
+                "qr_rule_ok": qr_rule_ok,
+                "indoor_ready": indoor_ready,
+                "outdoor_ready": outdoor_ready,
+            },
             "flight_config": {
                 "max_horizontal_speed_mps": self._settings.safety.max_horizontal_speed_mps,
                 "max_vertical_speed_mps": self._settings.safety.max_vertical_speed_mps,
@@ -748,6 +900,8 @@ class MissionManager:
                 "boundary_margin_m": self._settings.navigation.boundary_margin_m,
                 "search_altitude_m": self._settings.navigation.search_altitude_m,
                 "search_speed_mps": self._settings.navigation.search_speed_mps,
+                "max_search_time_s": self._settings.navigation.max_search_time_s,
+                "camera_pitch_deg": self._settings.vision.camera_pitch_deg,
                 "qr_scan_altitude_m": self._settings.mission.qr_scan_altitude_m,
                 "qr_regex": self._qr_rule.regex,
                 "qr_capture_group": self._qr_rule.capture_group,
@@ -798,6 +952,10 @@ class MissionManager:
             },
             "vision": {
                 "box_confirmed": bool(box_state and box_state.confirmed),
+                "box_coord_locked": box_coord_locked,
+                "camera_pitch_deg": self._settings.vision.camera_pitch_deg,
+                "camera_fps": round(self._camera_fps, 1),
+                "yolo_fps": round(self._yolo_fps, 1),
                 "box_hits": box_state.hits if box_state else 0,
                 "box_window": box_state.window_size if box_state else self._settings.vision.confirmation_window,
                 "box_confidence": (
@@ -843,6 +1001,11 @@ class MissionManager:
                 "target_box_ne": (
                     [round(target_box_ne.north_m, 2), round(target_box_ne.east_m, 2)]
                     if target_box_ne is not None
+                    else None
+                ),
+                "target_approach_ne": (
+                    [round(target_approach_ne.north_m, 2), round(target_approach_ne.east_m, 2)]
+                    if target_approach_ne is not None
                     else None
                 ),
                 "geofence_editable": geofence_editable,
@@ -951,6 +1114,7 @@ class MissionManager:
         now_mono = time.monotonic()
         snap = self._telemetry.get_snapshot()
 
+        self._update_flight_distance_metrics(snap)
         self._process_remote_commands()
 
         if self._state == MissionState.BOOT:
@@ -1161,10 +1325,148 @@ class MissionManager:
             return
 
         self._home_pos = LocalPointNE(pos.north_m, pos.east_m)
+        self._last_track_pos = self._home_pos
+        self._total_distance_flown_m = 0.0
+        self._max_distance_from_home_m = 0.0
         self._search_start_mono = now_mono
+        self._clear_box_target_lock()
         self._box_tracker.reset()
         _latest_from_queue(self._vision_queue)
         self._transition(MissionState.SEARCHING, "Start button accepted; beginning autonomous search.")
+
+    def _update_flight_distance_metrics(self, snap: TelemetrySnapshot) -> None:
+        """Track live cumulative distance flown and max range from home for outdoor flight checks."""
+        pos = snap.position
+        if pos is None or pos.north_m is None or pos.east_m is None:
+            return
+        cur = LocalPointNE(pos.north_m, pos.east_m)
+        armed = bool(snap.heartbeat and snap.heartbeat.armed)
+        if not armed and self._state in {MissionState.BOOT, MissionState.SELF_CHECK, MissionState.READY}:
+            self._last_track_pos = cur
+            return
+        if self._home_pos is None and armed:
+            self._home_pos = cur
+        if self._last_track_pos is not None:
+            step_d = distance_ne_m(self._last_track_pos, cur)
+            # Ignore single-tick EKF reset jumps (>25 m in 0.1 s)
+            if 0.02 <= step_d <= 25.0:
+                self._total_distance_flown_m += step_d
+        self._last_track_pos = cur
+        if self._home_pos is not None:
+            home_d = distance_ne_m(self._home_pos, cur)
+            if home_d > self._max_distance_from_home_m:
+                self._max_distance_from_home_m = home_d
+
+    def _clear_box_target_lock(self) -> None:
+        with self._nav_lock:
+            self._target_box_ne = None
+            self._target_approach_ne = None
+            self._target_approach_yaw_rad = None
+            self._target_lock_mono = None
+            self._box_coord_locked = False
+
+    def _compute_approach_point_ne(
+        self,
+        box_ne: LocalPointNE,
+        approach_yaw_rad: float,
+        target_alt_m: float,
+    ) -> LocalPointNE:
+        """Compute close QR viewing coordinate accounting for fixed forward camera pitch (e.g. 45 deg)."""
+        pitch_deg = self._settings.vision.camera_pitch_deg
+        if abs(pitch_deg) <= 1.0:
+            return box_ne
+        standoff_m = max(0.0, min(5.0, target_alt_m * math.tan(math.radians(abs(pitch_deg)))))
+        sign = -1.0 if pitch_deg > 0.0 else 1.0
+        cos_y = math.cos(approach_yaw_rad)
+        sin_y = math.sin(approach_yaw_rad)
+        with self._nav_lock:
+            bm = self._boundary
+        for frac in (1.0, 0.75, 0.5, 0.25, 0.0):
+            cand = LocalPointNE(
+                box_ne.north_m + sign * standoff_m * frac * cos_y,
+                box_ne.east_m + sign * standoff_m * frac * sin_y,
+            )
+            if bm is None or bm.is_inside_safe(cand.north_m, cand.east_m):
+                return cand
+        return box_ne
+
+    def _lock_or_refine_box_target(
+        self,
+        snap: TelemetrySnapshot,
+        offset: GroundOffsetEstimate | None,
+        now_mono: float,
+        *,
+        initial_lock: bool = False,
+    ) -> bool:
+        """Lock box world (N, E) coordinates on detection so close approach never depends on re-detecting the box."""
+        pos = snap.position
+        if offset is None or pos is None or pos.north_m is None or pos.east_m is None:
+            return False
+        yaw_r = snap.attitude.yaw_rad if snap.attitude is not None else 0.0
+        dn = offset.north_m if offset.north_m is not None else (
+            offset.forward_m * math.cos(yaw_r) - offset.right_m * math.sin(yaw_r)
+        )
+        de = offset.east_m if offset.east_m is not None else (
+            offset.forward_m * math.sin(yaw_r) + offset.right_m * math.cos(yaw_r)
+        )
+        est_box = LocalPointNE(pos.north_m + dn, pos.east_m + de)
+        cur_pt = LocalPointNE(pos.north_m, pos.east_m)
+
+        with self._nav_lock:
+            if initial_lock or not self._box_coord_locked or self._target_box_ne is None:
+                locked_box = est_box
+                approach_yaw = math.atan2(de, dn) if math.hypot(dn, de) > 0.25 else yaw_r
+                self._target_lock_mono = now_mono
+            else:
+                # Only gently refine while still comfortably far away; strictly freeze close-in so cropped boxes never drift target
+                dist_to_locked = distance_ne_m(cur_pt, self._target_box_ne)
+                if dist_to_locked > 2.2 and offset.horizontal_distance_m > 1.5 and distance_ne_m(self._target_box_ne, est_box) <= 2.5:
+                    alpha = 0.25
+                    locked_box = LocalPointNE(
+                        (1.0 - alpha) * self._target_box_ne.north_m + alpha * est_box.north_m,
+                        (1.0 - alpha) * self._target_box_ne.east_m + alpha * est_box.east_m,
+                    )
+                else:
+                    locked_box = self._target_box_ne
+                approach_yaw = self._target_approach_yaw_rad if self._target_approach_yaw_rad is not None else yaw_r
+
+            self._target_box_ne = locked_box
+            self._target_approach_yaw_rad = approach_yaw
+            self._box_coord_locked = True
+
+        alt_m = self._current_alt_m(snap)
+        ref_alt = self._settings.mission.qr_scan_altitude_m or (alt_m if alt_m is not None and alt_m > 0.0 else 2.0)
+        approach_pt = self._compute_approach_point_ne(locked_box, approach_yaw, ref_alt)
+        with self._nav_lock:
+            self._target_approach_ne = approach_pt
+        return True
+
+    def _try_accept_live_qr(self, now_mono: float) -> bool:
+        """If live preview already decoded a rule-matching QR during close approach, immediately validate it."""
+        qr_res = self._live_preview_qr
+        if qr_res is None or self._live_preview_qr_code is None:
+            return False
+        if (now_mono - self._live_preview_qr_mono) > 1.0:
+            return False
+        self._movement.hold_position()
+        self._pending_qr_event = None
+        _latest_from_queue(self._qr_queue)
+        _push_drop_oldest(
+            self._qr_queue,
+            QrScanCompletedEvent(
+                timestamp_mono=now_mono,
+                decode_result=qr_res,
+                image=self._live_preview_qr_image,
+                votes=1,
+                total_frames=1,
+            ),
+        )
+        self._qr_scan_in_progress = True
+        self._transition(
+            MissionState.QR_SCANNING,
+            f"Decoded valid QR ('{self._live_preview_qr_code}') live during close approach; validating.",
+        )
+        return True
 
     def _step_searching(self, snap: TelemetrySnapshot, now_mono: float) -> None:
         if self._remote_hold_active:
@@ -1190,8 +1492,17 @@ class MissionManager:
             self._last_ground_offset = vision_evt.ground_offset
             cand = vision_evt.box_state.candidate
             self._last_box_bbox = (cand.a3_sheet_bbox or cand.bbox) if cand else None
+            locked = self._lock_or_refine_box_target(snap, vision_evt.ground_offset, now_mono, initial_lock=True)
             self._movement.hold_position()
-            self._transition(MissionState.BOX_DETECTED, "Confirmed box detection (multi-frame cluster).")
+            lock_note = (
+                f" Locked box NE=({self._target_box_ne.north_m:.1f}, {self._target_box_ne.east_m:.1f})m."
+                if (locked and self._target_box_ne is not None)
+                else ""
+            )
+            self._transition(
+                MissionState.BOX_DETECTED,
+                f"Confirmed box detection (multi-frame cluster).{lock_note}",
+            )
             return
 
         elapsed_s = now_mono - (self._search_start_mono or now_mono)
@@ -1206,10 +1517,13 @@ class MissionManager:
         )
         self._last_plan_status = status
 
-        if status.outcome in {SearchOutcome.BUDGET_BATTERY_LOW, SearchOutcome.BUDGET_TIME_EXHAUSTED}:
+        if status.outcome == SearchOutcome.BUDGET_BATTERY_LOW:
             self._enter_failsafe(status.reason)
             return
-        if status.outcome == SearchOutcome.COMPLETE_COVERAGE_REACHED or status.next_waypoint is None:
+        if (
+            status.outcome in {SearchOutcome.BUDGET_TIME_EXHAUSTED, SearchOutcome.COMPLETE_COVERAGE_REACHED}
+            or status.next_waypoint is None
+        ):
             self._transition(MissionState.RETURN_OR_LAND, status.reason)
             return
 
@@ -1221,7 +1535,7 @@ class MissionManager:
             cruise_speed_mps=self._settings.navigation.search_speed_mps,
         )
 
-    def _step_box_detected(self, _snap: TelemetrySnapshot, now_mono: float) -> None:
+    def _step_box_detected(self, snap: TelemetrySnapshot, now_mono: float) -> None:
         self._movement.hold_position()
         if self._remote_hold_active:
             return
@@ -1231,36 +1545,39 @@ class MissionManager:
             self._last_ground_offset = vision_evt.ground_offset
             cand = vision_evt.box_state.candidate
             self._last_box_bbox = (cand.a3_sheet_bbox or cand.bbox) if cand else self._last_box_bbox
+            self._lock_or_refine_box_target(snap, vision_evt.ground_offset, now_mono, initial_lock=not self._box_coord_locked)
 
-        if (now_mono - self._last_box_seen_mono) > self._settings.mission.box_lost_timeout_s:
+        if not self._box_coord_locked and (now_mono - self._last_box_seen_mono) > self._settings.mission.box_lost_timeout_s:
             self._box_tracker.reset()
             self._transition(MissionState.SEARCHING, "Lost box during settle; resuming search.")
             return
 
         if (now_mono - (self._box_detected_mono or now_mono)) >= self._settings.mission.box_settle_s:
-            self._transition(MissionState.TARGET_ALIGNMENT, "Settled after detection; aligning over box.")
+            msg = (
+                "Settled after detection; flying to locked box coordinates for close QR scan."
+                if self._box_coord_locked
+                else "Settled after detection; aligning over box."
+            )
+            self._transition(MissionState.TARGET_ALIGNMENT, msg)
 
     def _step_target_alignment(self, snap: TelemetrySnapshot, now_mono: float) -> None:
         if self._remote_hold_active:
             self._movement.hold_position()
             return
+
+        # Fast-path: if live QR scanner already decoded a valid competition QR while approaching, validate immediately.
+        if self._try_accept_live_qr(now_mono):
+            return
+
+        fresh_seen = False
         vision_evt: VisionDetectionEvent | None = _latest_from_queue(self._vision_queue)
         if vision_evt is not None and vision_evt.box_state.seen_in_current_frame:
+            fresh_seen = True
             self._last_box_seen_mono = vision_evt.timestamp_mono
             self._last_ground_offset = vision_evt.ground_offset
             cand = vision_evt.box_state.candidate
             self._last_box_bbox = (cand.a3_sheet_bbox or cand.bbox) if cand else self._last_box_bbox
-
-        if (now_mono - self._last_box_seen_mono) > self._settings.mission.box_lost_timeout_s:
-            self._box_tracker.reset()
-            self._movement.hold_position()
-            self._transition(MissionState.SEARCHING, "Box lost during alignment; resuming search.")
-            return
-
-        offset = self._last_ground_offset
-        if offset is None:
-            self._movement.hold_position()
-            return
+            self._lock_or_refine_box_target(snap, vision_evt.ground_offset, now_mono, initial_lock=not self._box_coord_locked)
 
         alt_m = self._current_alt_m(snap)
         target_alt = self._settings.mission.qr_scan_altitude_m
@@ -1271,7 +1588,14 @@ class MissionManager:
             alt_aligned = abs(alt_err) <= self._settings.mission.align_tolerance_m
             vz_down = -self._settings.control.alt_kp * alt_err
 
-        if offset.horizontal_distance_m <= self._settings.mission.align_tolerance_m and alt_aligned:
+        # If a fresh nadir visual hit is already within alignment tolerance, begin QR scan immediately
+        offset = self._last_ground_offset
+        if (
+            fresh_seen
+            and offset is not None
+            and offset.horizontal_distance_m <= self._settings.mission.align_tolerance_m
+            and alt_aligned
+        ):
             self._movement.hold_position()
             self._qr_scan_in_progress = False
             self._pending_qr_event = None
@@ -1280,6 +1604,83 @@ class MissionManager:
                 MissionState.QR_SCANNING,
                 f"Aligned within {offset.horizontal_distance_m:.2f}m; starting non-blocking QR scan.",
             )
+            return
+
+        # Coordinate-locked close approach: never abandon just because box leaves FOV when getting close!
+        pos = snap.position
+        with self._nav_lock:
+            locked = self._box_coord_locked
+            box_ne = self._target_box_ne
+            approach_ne = self._target_approach_ne
+            lock_mono = self._target_lock_mono
+
+        if locked and box_ne is not None and approach_ne is not None and pos is not None and pos.north_m is not None and pos.east_m is not None:
+            cur_pt = LocalPointNE(pos.north_m, pos.east_m)
+            dist_to_approach = distance_ne_m(cur_pt, approach_ne)
+            if dist_to_approach <= self._settings.mission.align_tolerance_m and alt_aligned:
+                self._movement.hold_position()
+                self._qr_scan_in_progress = False
+                self._pending_qr_event = None
+                _latest_from_queue(self._qr_queue)
+                # Clear stale bbox if box hasn't been seen recently so still-burst scans full high-res frame
+                if (now_mono - self._last_box_seen_mono) > 1.5:
+                    self._last_box_bbox = None
+                self._transition(
+                    MissionState.QR_SCANNING,
+                    f"Reached locked QR viewing point ({dist_to_approach:.2f}m from target, box NE=({box_ne.north_m:.1f},{box_ne.east_m:.1f})m); starting QR scan.",
+                )
+                return
+
+            if lock_mono is not None and (now_mono - lock_mono) > 30.0:
+                self._clear_box_target_lock()
+                self._box_tracker.reset()
+                self._movement.hold_position()
+                self._transition(MissionState.SEARCHING, "Timed out approaching locked box coordinates; resuming search.")
+                return
+
+            dn = approach_ne.north_m - cur_pt.north_m
+            de = approach_ne.east_m - cur_pt.east_m
+            yaw_rad = snap.attitude.yaw_rad if snap.attitude is not None else 0.0
+            desired_speed = min(self._settings.mission.align_max_speed_mps, self._settings.mission.align_kp * dist_to_approach)
+            if dist_to_approach > 1e-4:
+                vn = desired_speed * (dn / dist_to_approach)
+                ve = desired_speed * (de / dist_to_approach)
+            else:
+                vn, ve = 0.0, 0.0
+            cos_y, sin_y = math.cos(yaw_rad), math.sin(yaw_rad)
+            vx = vn * cos_y + ve * sin_y
+            vy = -vn * sin_y + ve * cos_y
+
+            # Keep forward-pitched (45 deg) camera aimed straight at the locked box during approach
+            yaw_rate = 0.0
+            use_yaw = False
+            if abs(self._settings.vision.camera_pitch_deg) > 1.0:
+                bn_err = box_ne.north_m - cur_pt.north_m
+                be_err = box_ne.east_m - cur_pt.east_m
+                if math.hypot(bn_err, be_err) > 0.35:
+                    desired_yaw = math.atan2(be_err, bn_err)
+                    yaw_err = math.atan2(math.sin(desired_yaw - yaw_rad), math.cos(desired_yaw - yaw_rad))
+                    yaw_rate = self._settings.control.yaw_kp * yaw_err
+                    use_yaw = True
+
+            self._movement.command_velocity(
+                vx_fwd_mps=vx,
+                vy_right_mps=vy,
+                vz_down_mps=vz_down,
+                yaw_rate_rad_s=yaw_rate,
+                use_yaw_rate=use_yaw,
+            )
+            return
+
+        # Legacy pixel-only fallback when local NED position is unavailable
+        if (now_mono - self._last_box_seen_mono) > self._settings.mission.box_lost_timeout_s:
+            self._box_tracker.reset()
+            self._movement.hold_position()
+            self._transition(MissionState.SEARCHING, "Box lost during alignment; resuming search.")
+            return
+
+        if offset is None:
+            self._movement.hold_position()
             return
 
         max_align = self._settings.mission.align_max_speed_mps
@@ -1325,6 +1726,7 @@ class MissionManager:
         self._qr_attempts += 1
         if self._qr_attempts >= self._settings.mission.qr_max_scan_attempts:
             self._qr_attempts = 0
+            self._clear_box_target_lock()
             self._box_tracker.reset()
             self._transition(MissionState.SEARCHING, "QR scan attempts exhausted on target; resuming search.")
         else:
@@ -1344,6 +1746,7 @@ class MissionManager:
             return
         except QRPayloadParseError as exc:
             LOGGER.warning("Decoded QR failed validation (%s); resuming search.", exc)
+            self._clear_box_target_lock()
             self._box_tracker.reset()
             self._transition(MissionState.SEARCHING, f"QR payload rejected: {exc}")
             return
@@ -1420,7 +1823,13 @@ class MissionManager:
             return -pos.down_m
         return None
 
-    def _vision_worker_loop(self) -> None:
+    def _frame_pump_loop(self) -> None:
+        """Pump camera frames at full capture FPS to Web GCS preview + single-slot YOLO/QR workers.
+
+        Decoupling preview submission from YOLO (~227 ms) and QR decoding allows the Web GCS
+        stream on :8080 to run at smooth 12-15 FPS while stamping the latest detection overlays.
+        """
+        last_frame_mono: float | None = None
         while not self._stop_event.is_set():
             try:
                 if self._state == MissionState.QR_SCANNING:
@@ -1431,58 +1840,93 @@ class MissionManager:
                 if frame is None:
                     continue
 
+                now_m = time.monotonic()
+                if last_frame_mono is not None:
+                    dt = now_m - last_frame_mono
+                    if dt > 0.005:
+                        inst_fps = min(60.0, 1.0 / dt)
+                        self._camera_fps = inst_fps if self._camera_fps <= 0.0 else (0.8 * self._camera_fps + 0.2 * inst_fps)
+                last_frame_mono = now_m
+
+                with self._frame_slot_lock:
+                    self._yolo_pending_frame = frame
+                    self._qr_preview_pending_frame = frame
+                self._yolo_frame_event.set()
+                self._qr_preview_event.set()
+
+                if self._recorder is not None or self._preview_callback is not None:
+                    snap = self._telemetry.get_snapshot()
+                    alt_m = self._current_alt_m(snap)
+                    pos = snap.position
+                    bat = snap.battery
+                    if (now_m - self._cached_cov_mono) >= 0.30:
+                        cur_pt = (
+                            LocalPointNE(pos.north_m, pos.east_m)
+                            if (pos is not None and pos.north_m is not None and pos.east_m is not None)
+                            else None
+                        )
+                        with self._nav_lock:
+                            self._cached_cov_snap = (
+                                self._planner.coverage_map.grid_snapshot(cur_pt) if self._planner is not None else None
+                            )
+                        self._cached_cov_mono = now_m
+                    offset = self._last_ground_offset
+                    offset_lbl = (
+                        f"fwd={offset.forward_m:+.1f}m right={offset.right_m:+.1f}m"
+                        if offset is not None
+                        else None
+                    )
+                    frame_pkt = RecordedFrameData(
+                        image=frame.image,
+                        timestamp_mono=frame.timestamp_mono,
+                        mission_state=self._state.value,
+                        altitude_m=alt_m,
+                        battery_v=bat.voltage_v if bat else None,
+                        battery_pct=bat.remaining_pct if bat else None,
+                        box_state=self._last_box_state,
+                        qr_result=self._live_preview_qr,
+                        decoded_qr_text=self._decoded_qr_text,
+                        two_digit_code=self._decoded_two_digit,
+                        coverage=self._cached_cov_snap,
+                        ground_offset_label=offset_lbl,
+                    )
+                    if self._preview_callback is not None:
+                        self._preview_callback(frame_pkt)
+                    if self._recorder is not None:
+                        self._recorder.enqueue(frame_pkt)
+            except Exception:
+                LOGGER.exception("Error in non-blocking mission frame pump.")
+                self._stop_event.wait(0.05)
+
+    def _vision_worker_loop(self) -> None:
+        """Dedicated box-detection worker running at full detector speed without QR or JPEG blocking."""
+        while not self._stop_event.is_set():
+            try:
+                if self._state == MissionState.QR_SCANNING:
+                    self._stop_event.wait(0.05)
+                    continue
+
+                if not self._yolo_frame_event.wait(timeout=0.1):
+                    continue
+                self._yolo_frame_event.clear()
+                if self._stop_event.is_set():
+                    break
+
+                with self._frame_slot_lock:
+                    frame = self._yolo_pending_frame
+                    self._yolo_pending_frame = None
+                if frame is None:
+                    continue
+
+                t_det0 = time.monotonic()
                 cands = self._box_detector.detect(frame.image)
+                det_dt = time.monotonic() - t_det0
+                if det_dt > 0.002:
+                    inst_yolo = min(120.0, 1.0 / det_dt)
+                    self._yolo_fps = inst_yolo if self._yolo_fps <= 0.0 else (0.75 * self._yolo_fps + 0.25 * inst_yolo)
+
                 box_state = self._box_tracker.update(cands)
                 self._last_box_state = box_state
-                now_m = time.monotonic()
-
-                # Live QR preview alongside box detection across active non-still states
-                if (
-                    self._state
-                    in {
-                        MissionState.BOOT,
-                        MissionState.SELF_CHECK,
-                        MissionState.READY,
-                        MissionState.ARMED,
-                        MissionState.AWAIT_START,
-                        MissionState.SEARCHING,
-                        MissionState.BOX_DETECTED,
-                        MissionState.TARGET_ALIGNMENT,
-                    }
-                    and (now_m - self._last_qr_preview_scan_mono) >= 0.25
-                ):
-                    self._last_qr_preview_scan_mono = now_m
-                    live_qr: Any = None
-                    if box_state.candidate is not None:
-                        roi_box = box_state.candidate.a3_sheet_bbox or box_state.candidate.bbox
-                        roi_pad = max(self._settings.vision.qr_roi_padding_px, int(max(roi_box[2], roi_box[3]) * 0.25))
-                        try:
-                            cand_qr = self._qr_scanner.scan_roi(frame.image, roi_box, padding_px=roi_pad)
-                            if isinstance(cand_qr, QRDecodeResult):
-                                live_qr = cand_qr
-                        except Exception:
-                            live_qr = None
-                    if not isinstance(live_qr, QRDecodeResult):
-                        live_qr = self._qr_scanner.scan_frame(frame.image)
-                    if isinstance(live_qr, QRDecodeResult):
-                        self._live_preview_qr = live_qr
-                        self._live_preview_qr_mono = now_m
-                        rule_now = self._qr_rule
-                        if rule_now.regex:
-                            try:
-                                parsed_live = extract_two_digit_code(live_qr.payload, rule_now)
-                                self._live_preview_qr_code = parsed_live.two_digit_code
-                                self._live_preview_qr_note = f"Matched rule -> code {parsed_live.two_digit_code}"
-                            except QRPayloadParseError as exc:
-                                self._live_preview_qr_code = None
-                                self._live_preview_qr_note = f"Rule mismatch: {exc}"
-                        else:
-                            self._live_preview_qr_code = None
-                            self._live_preview_qr_note = "Decoded raw QR (set QR rule regex to extract 2 digits)"
-                    elif (now_m - self._live_preview_qr_mono) > 1.2:
-                        self._live_preview_qr = None
-                        self._live_preview_qr_code = None
-                        self._live_preview_qr_note = None
 
                 snap = self._telemetry.get_snapshot()
                 alt_m = self._current_alt_m(snap)
@@ -1490,22 +1934,28 @@ class MissionManager:
                 att = snap.attitude
                 offset: GroundOffsetEstimate | None = None
                 if box_state.candidate is not None and alt_m is not None and alt_m > 0.0:
-                    offset = estimate_ground_offset_m(
-                        pixel_x=box_state.candidate.center_px[0],
-                        pixel_y=box_state.candidate.center_px[1],
-                        altitude_m=alt_m,
-                        camera_cfg=self._settings.camera,
-                        image_width_px=frame.width,
-                        image_height_px=frame.height,
-                        roll_rad=att.roll_rad if att else 0.0,
-                        pitch_rad=att.pitch_rad if att else 0.0,
-                        yaw_rad=att.yaw_rad if att else None,
-                        camera_yaw_offset_deg=self._settings.vision.camera_yaw_offset_deg,
-                        calibration=self._camera_calibration,
-                        pixel_already_undistorted=bool(getattr(self._box_detector, "is_calibrated", False)),
-                    )
+                    try:
+                        offset = estimate_ground_offset_m(
+                            pixel_x=box_state.candidate.center_px[0],
+                            pixel_y=box_state.candidate.center_px[1],
+                            altitude_m=alt_m,
+                            camera_cfg=self._settings.camera,
+                            image_width_px=frame.width,
+                            image_height_px=frame.height,
+                            roll_rad=att.roll_rad if att else 0.0,
+                            pitch_rad=att.pitch_rad if att else 0.0,
+                            yaw_rad=att.yaw_rad if att else None,
+                            camera_yaw_offset_deg=self._settings.vision.camera_yaw_offset_deg,
+                            camera_pitch_deg=self._settings.vision.camera_pitch_deg,
+                            calibration=self._camera_calibration,
+                            pixel_already_undistorted=bool(getattr(self._box_detector, "is_calibrated", False)),
+                        )
+                    except BoxDetectionError:
+                        offset = None
                     if (
-                        box_state.confirmed
+                        offset is not None
+                        and not self._box_coord_locked
+                        and box_state.confirmed
                         and pos is not None
                         and pos.north_m is not None
                         and pos.east_m is not None
@@ -1523,40 +1973,91 @@ class MissionManager:
                     frame_height=frame.height,
                 )
                 _push_drop_oldest(self._vision_queue, evt)
-                if self._recorder is not None or self._preview_callback is not None:
-                    cur_pt = (
-                        LocalPointNE(pos.north_m, pos.east_m)
-                        if (pos is not None and pos.north_m is not None and pos.east_m is not None)
-                        else None
-                    )
-                    with self._nav_lock:
-                        cov_snap = self._planner.coverage_map.grid_snapshot(cur_pt) if self._planner is not None else None
-                    bat = snap.battery
-                    offset_lbl = (
-                        f"fwd={offset.forward_m:+.1f}m right={offset.right_m:+.1f}m"
-                        if offset is not None
-                        else None
-                    )
-                    frame_pkt = RecordedFrameData(
-                        image=frame.image,
-                        timestamp_mono=frame.timestamp_mono,
-                        mission_state=self._state.value,
-                        altitude_m=alt_m,
-                        battery_v=bat.voltage_v if bat else None,
-                        battery_pct=bat.remaining_pct if bat else None,
-                        box_state=box_state,
-                        qr_result=self._live_preview_qr,
-                        decoded_qr_text=self._decoded_qr_text,
-                        two_digit_code=self._decoded_two_digit,
-                        coverage=cov_snap,
-                        ground_offset_label=offset_lbl,
-                    )
-                    if self._preview_callback is not None:
-                        self._preview_callback(frame_pkt)
-                    if self._recorder is not None:
-                        self._recorder.enqueue(frame_pkt)
             except Exception:
                 LOGGER.exception("Error in non-blocking mission vision worker.")
+                self._stop_event.wait(0.1)
+
+    def _qr_preview_worker_loop(self) -> None:
+        """Async live-QR preview worker running off the preview and YOLO threads (~4 Hz, fast-preview mode)."""
+        active_preview_states = {
+            MissionState.BOOT,
+            MissionState.SELF_CHECK,
+            MissionState.READY,
+            MissionState.ARMED,
+            MissionState.AWAIT_START,
+            MissionState.SEARCHING,
+            MissionState.BOX_DETECTED,
+            MissionState.TARGET_ALIGNMENT,
+        }
+        is_real_scanner = isinstance(self._qr_scanner, QRScanner)
+        while not self._stop_event.is_set():
+            try:
+                if self._state not in active_preview_states:
+                    self._stop_event.wait(0.08)
+                    continue
+
+                if not self._qr_preview_event.wait(timeout=0.15):
+                    continue
+                self._qr_preview_event.clear()
+                if self._stop_event.is_set():
+                    break
+
+                now_m = time.monotonic()
+                if (now_m - self._last_qr_preview_scan_mono) < 0.25:
+                    continue
+
+                with self._frame_slot_lock:
+                    frame = self._qr_preview_pending_frame
+                    self._qr_preview_pending_frame = None
+                if frame is None:
+                    continue
+
+                self._last_qr_preview_scan_mono = now_m
+                live_qr: Any = None
+                box_state = self._last_box_state
+                if box_state is not None and box_state.candidate is not None:
+                    roi_box = box_state.candidate.a3_sheet_bbox or box_state.candidate.bbox
+                    roi_pad = max(self._settings.vision.qr_roi_padding_px, int(max(roi_box[2], roi_box[3]) * 0.25))
+                    try:
+                        cand_qr = (
+                            self._qr_scanner.scan_roi(frame.image, roi_box, padding_px=roi_pad, fast_preview=True)
+                            if is_real_scanner
+                            else self._qr_scanner.scan_roi(frame.image, roi_box, padding_px=roi_pad)
+                        )
+                        if isinstance(cand_qr, QRDecodeResult):
+                            live_qr = cand_qr
+                    except Exception:
+                        live_qr = None
+                if not isinstance(live_qr, QRDecodeResult):
+                    live_qr = (
+                        self._qr_scanner.scan_frame(frame.image, fast_preview=True)
+                        if is_real_scanner
+                        else self._qr_scanner.scan_frame(frame.image)
+                    )
+
+                if isinstance(live_qr, QRDecodeResult):
+                    self._live_preview_qr = live_qr
+                    self._live_preview_qr_image = frame.image
+                    self._live_preview_qr_mono = now_m
+                    rule_now = self._qr_rule
+                    if rule_now.regex:
+                        try:
+                            parsed_live = extract_two_digit_code(live_qr.payload, rule_now)
+                            self._live_preview_qr_code = parsed_live.two_digit_code
+                            self._live_preview_qr_note = f"Matched rule -> code {parsed_live.two_digit_code}"
+                        except QRPayloadParseError as exc:
+                            self._live_preview_qr_code = None
+                            self._live_preview_qr_note = f"Rule mismatch: {exc}"
+                    else:
+                        self._live_preview_qr_code = None
+                        self._live_preview_qr_note = "Decoded raw QR (set QR rule regex to extract 2 digits)"
+                elif (now_m - self._live_preview_qr_mono) > 1.2:
+                    self._live_preview_qr = None
+                    self._live_preview_qr_image = None
+                    self._live_preview_qr_code = None
+                    self._live_preview_qr_note = None
+            except Exception:
+                LOGGER.exception("Error in non-blocking live QR preview worker.")
                 self._stop_event.wait(0.1)
 
     def _qr_scan_worker(self, box_bbox_lores: tuple[int, int, int, int] | None) -> None:
