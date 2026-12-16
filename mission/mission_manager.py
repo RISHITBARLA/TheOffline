@@ -247,6 +247,7 @@ class MissionManager:
         self._qr_attempts = 0
         self._qr_step_altitudes: list[float] = []
         self._qr_step_index: int = 0
+        self._qr_alt_heading_tried: bool = False
         self._step_move_start_mono: float | None = None
         self._qr_attempt_log: deque[dict[str, Any]] = deque(maxlen=60)
         self._pending_qr_event: QrScanCompletedEvent | None = None
@@ -1034,7 +1035,7 @@ class MissionManager:
                 "time_remaining_s": time_remaining_s,
                 "timer_active": timer_active,
                 "timer_completed": timer_completed,
-                "uav_phase_target_s": 180.0,
+                "uav_phase_target_s": float(self._settings.mission.max_uav_phase_time_s),
                 "prep_window_s": 120.0,
             },
             "readiness": {
@@ -1356,6 +1357,25 @@ class MissionManager:
             MissionState.FAILSAFE: self._step_failsafe,
             MissionState.EMERGENCY: lambda _s, _t: None,
         }
+        if (
+            self._state
+            in {
+                MissionState.SEARCHING,
+                MissionState.BOX_DETECTED,
+                MissionState.TARGET_ALIGNMENT,
+                MissionState.QR_SCANNING,
+            }
+            and self._search_start_mono is not None
+            and (now_mono - self._search_start_mono) >= float(self._settings.mission.max_uav_phase_time_s)
+        ):
+            self._remote_hold_active = False
+            self._movement.hold_position()
+            self._transition(
+                MissionState.RETURN_OR_LAND,
+                f"UAV mission time limit ({float(self._settings.mission.max_uav_phase_time_s):.0f}s) reached; returning to launch.",
+            )
+            return self._state
+
         handlers[self._state](snap, now_mono)
         return self._state
 
@@ -1604,6 +1624,7 @@ class MissionManager:
             self._box_coord_locked = False
             self._qr_step_altitudes = []
             self._qr_step_index = 0
+            self._qr_alt_heading_tried = False
         if isinstance(self._camera, FastCamera):
             self._camera.set_metering_roi(None)
 
@@ -1885,7 +1906,7 @@ class MissionManager:
             locked = self._box_coord_locked
             box_ne = self._target_box_ne
             approach_ne = self._target_approach_ne
-            lock_mono = self._target_lock_mono
+            move_start_mono = self._step_move_start_mono or self._target_lock_mono
 
         if locked and box_ne is not None and approach_ne is not None and pos is not None and pos.north_m is not None and pos.east_m is not None:
             cur_pt = LocalPointNE(pos.north_m, pos.east_m)
@@ -1904,7 +1925,7 @@ class MissionManager:
                 )
                 return
 
-            if lock_mono is not None and (now_mono - lock_mono) > 30.0:
+            if move_start_mono is not None and (now_mono - move_start_mono) > float(self._settings.mission.approach_timeout_s):
                 self._clear_box_target_lock()
                 self._box_tracker.reset()
                 self._box_verifier.reset()
@@ -2017,10 +2038,39 @@ class MissionManager:
                 )
                 return
 
+            if not self._qr_alt_heading_tried:
+                self._qr_alt_heading_tried = True
+                base_yaw = self._target_approach_yaw_rad if self._target_approach_yaw_rad is not None else 0.0
+                lowest_alt = (
+                    self._qr_step_altitudes[self._qr_step_index]
+                    if self._qr_step_altitudes
+                    else (self._current_qr_target_alt_m(snap) or 2.0)
+                )
+                with self._nav_lock:
+                    bm = self._boundary
+                chosen_yaw = base_yaw + (math.pi / 2.0)
+                chosen_pt = self._compute_approach_point_ne(self._target_box_ne, chosen_yaw, lowest_alt)
+                for delta in (math.pi / 2.0, -math.pi / 2.0, math.pi):
+                    cand_yaw = math.atan2(math.sin(base_yaw + delta), math.cos(base_yaw + delta))
+                    cand_pt = self._compute_approach_point_ne(self._target_box_ne, cand_yaw, lowest_alt)
+                    if bm is None or bm.is_inside_safe(cand_pt.north_m, cand_pt.east_m):
+                        chosen_yaw = cand_yaw
+                        chosen_pt = cand_pt
+                        break
+                with self._nav_lock:
+                    self._target_approach_yaw_rad = chosen_yaw
+                    self._target_approach_ne = chosen_pt
+                    self._step_move_start_mono = now_mono
+                self._transition(
+                    MissionState.TARGET_ALIGNMENT,
+                    f"QR unreadable at lowest step ({lowest_alt:.1f}m); trying alternate approach heading ({math.degrees(chosen_yaw):.0f} deg).",
+                )
+                return
+
             self._qr_attempts = 0
             self._transition(
                 MissionState.RETURN_OR_LAND,
-                "QR unreadable at lowest step-down altitude; returning to launch.",
+                "QR unreadable at lowest step-down altitude after alternate heading; returning to launch.",
             )
             return
 

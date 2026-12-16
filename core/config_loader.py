@@ -340,6 +340,8 @@ class MissionConfig:
     web_gcs_fps: float = 5.0
     web_gcs_jpeg_quality: int = 55
     web_gcs_max_width: int = 400
+    approach_timeout_s: float = 30.0
+    max_uav_phase_time_s: float = 180.0
 
 
 @dataclass(frozen=True)
@@ -797,6 +799,12 @@ def load_settings(
     if isinstance(web_gcs_max_width, bool) or not isinstance(web_gcs_max_width, int) or web_gcs_max_width < 160:
         raise ConfigError("'mission.web_gcs_max_width' must be an integer >= 160.")
 
+    def _mis_pos_float(key: str, default: float) -> float:
+        val = mis_raw.get(key, default)
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or float(val) <= 0.0:
+            raise ConfigError(f"'mission.{key}' must be a positive number.")
+        return float(val)
+
     mission_cfg = MissionConfig(
         control_loop_hz=_require_positive_number(mis_raw, "control_loop_hz", "mission"),
         start_button_gpio=_require_positive_int(mis_raw, "start_button_gpio", "mission"),
@@ -830,6 +838,8 @@ def load_settings(
         qr_scan_altitude_m=_optional_float(mis_raw, "qr_scan_altitude_m", "mission"),
         qr_max_scan_attempts=_require_positive_int(mis_raw, "qr_max_scan_attempts", "mission"),
         return_home_before_land=return_home,
+        approach_timeout_s=_mis_pos_float("approach_timeout_s", 30.0),
+        max_uav_phase_time_s=_mis_pos_float("max_uav_phase_time_s", 180.0),
     )
 
     return AppSettings(
