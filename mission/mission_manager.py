@@ -180,6 +180,7 @@ class MissionManager:
 
         self._home_pos: LocalPointNE | None = None
         self._search_start_mono: float | None = None
+        self._search_end_mono: float | None = None
         self._box_detected_mono: float | None = None
         self._last_box_seen_mono: float = 0.0
         self._last_ground_offset: GroundOffsetEstimate | None = None
@@ -249,6 +250,12 @@ class MissionManager:
         LOGGER.info("MISSION STATE: %s -> %s (%s)", self._state.value, target.value, reason)
         self._state = target
         self._status_reason = reason
+        if (
+            target in {MissionState.MISSION_COMPLETE, MissionState.EMERGENCY}
+            and self._search_start_mono is not None
+            and self._search_end_mono is None
+        ):
+            self._search_end_mono = rec.timestamp_mono
         if self._status_indicator is not None:
             self._status_indicator.set_state(target)
 
@@ -855,13 +862,23 @@ class MissionManager:
             and pos.east_m is not None
         ):
             dist_from_home_m = round(distance_ne_m(LocalPointNE(pos.north_m, pos.east_m), self._home_pos), 2)
+        if (
+            not armed
+            and self._state in {MissionState.RETURN_OR_LAND, MissionState.FAILSAFE}
+            and self._search_start_mono is not None
+            and self._search_end_mono is None
+        ):
+            self._search_end_mono = time.monotonic()
+        end_ref_mono = self._search_end_mono if self._search_end_mono is not None else time.monotonic()
         search_elapsed_s = (
-            round(max(0.0, time.monotonic() - self._search_start_mono), 1)
+            round(max(0.0, end_ref_mono - self._search_start_mono), 1)
             if self._search_start_mono is not None
             else 0.0
         )
         max_search_t = self._settings.navigation.max_search_time_s
         time_remaining_s = round(max(0.0, max_search_t - search_elapsed_s), 1) if max_search_t is not None else None
+        timer_active = bool(self._search_start_mono is not None and self._search_end_mono is None)
+        timer_completed = bool(self._search_start_mono is not None and self._search_end_mono is not None)
         batt_cells = self._settings.safety.battery_cells
         per_cell_v = (
             round(bat.voltage_v / batt_cells, 2)
@@ -938,6 +955,10 @@ class MissionManager:
                 "search_elapsed_s": search_elapsed_s,
                 "max_search_time_s": max_search_t,
                 "time_remaining_s": time_remaining_s,
+                "timer_active": timer_active,
+                "timer_completed": timer_completed,
+                "uav_phase_target_s": 180.0,
+                "prep_window_s": 120.0,
             },
             "readiness": {
                 "heartbeat_ok": hb_ok,
@@ -1403,6 +1424,7 @@ class MissionManager:
             self._flight_trail.clear()
             self._flight_trail.append((round(pos.north_m, 2), round(pos.east_m, 2)))
         self._search_start_mono = now_mono
+        self._search_end_mono = None
         self._clear_box_target_lock()
         self._box_tracker.reset()
         _latest_from_queue(self._vision_queue)

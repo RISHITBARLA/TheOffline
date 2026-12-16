@@ -910,9 +910,18 @@ class WebGcsUnitAndIntegrationTest(unittest.TestCase):
                 html = h_bytes.decode("utf-8")
                 for token in (
                     "piHealthBadge",
+                    "topTimerPill",
+                    "ADDC 5:00 Timer",
                     "instAltVal",
                     "instDistHome",
                     "instTimerVal",
+                    "instTimerUavTick",
+                    "btnTimerStart",
+                    "btnTimerPrep",
+                    "btnTimerReset",
+                    "btnTimerSound",
+                    "toggleAddcMissionTimer",
+                    "startAddcPrepTimer",
                     "rcCh3Fill",
                     "mainTabMap",
                     "mainTabSetup",
@@ -924,6 +933,14 @@ class WebGcsUnitAndIntegrationTest(unittest.TestCase):
                     self.assertIn(token, html)
                 self.assertNotIn("https://", html)
                 self.assertNotIn("http://", html)
+
+                # Before mission start: ADDC 5-min timer is idle with 300s mission / 180s UAV / 120s prep
+                _, pre_st = _http_json(f"{base_url}/api/status")
+                self.assertFalse(pre_st["flight_metrics"]["timer_active"])
+                self.assertFalse(pre_st["flight_metrics"]["timer_completed"])
+                self.assertEqual(pre_st["flight_metrics"]["max_search_time_s"], 300.0)
+                self.assertEqual(pre_st["flight_metrics"]["uav_phase_target_s"], 180.0)
+                self.assertEqual(pre_st["flight_metrics"]["prep_window_s"], 120.0)
 
                 # Set a 30m radius circle fence (safe radius = 28m)
                 g_code, _ = _http_json(
@@ -954,10 +971,19 @@ class WebGcsUnitAndIntegrationTest(unittest.TestCase):
                 self.assertAlmostEqual(st["flight_metrics"]["distance_from_home_m"], 6.0, places=1)
                 self.assertAlmostEqual(st["flight_metrics"]["distance_to_fence_m"], 22.0, places=1)
                 self.assertIsNotNone(st["flight_metrics"]["time_remaining_s"])
+                self.assertTrue(st["flight_metrics"]["timer_active"])
+                self.assertFalse(st["flight_metrics"]["timer_completed"])
                 self.assertGreaterEqual(len(st["map"]["flight_trail"]), 2)
                 self.assertEqual(st["map"]["flight_trail"][-1], [6.0, 0.0])
                 self.assertIn("system", st)
                 self.assertIn("power_ok", st["system"])
+
+                # Trigger RTL -> freezes mission timer cleanly (timer_completed=True, timer_active=False)
+                _http_json(f"{base_url}/api/command", {"command": "rtl"})
+                mgr.step()
+                _, done_st = _http_json(f"{base_url}/api/status")
+                self.assertFalse(done_st["flight_metrics"]["timer_active"])
+                self.assertTrue(done_st["flight_metrics"]["timer_completed"])
             finally:
                 gcs.stop()
 

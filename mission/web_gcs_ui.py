@@ -110,6 +110,7 @@ _INDEX_HTML = """<!doctype html>
     button:active:not(:disabled) { transform: translateY(1px); }
     button:disabled { opacity: 0.36; cursor: not-allowed; }
     .btn-sm { padding: 5px 9px; font-size: 11px; border-radius: 6px; }
+    .btn-xs { padding: 3px 7px; font-size: 10.5px; border-radius: 5px; font-weight: 700; }
     .btn-start { background: #15803d; border-color: #22c55e; }
     .btn-hold { background: #b45309; border-color: #f59e0b; }
     .btn-ret { background: #0369a1; border-color: #38bdf8; }
@@ -142,7 +143,7 @@ _INDEX_HTML = """<!doctype html>
     }
     .instruments {
       display: grid;
-      grid-template-columns: repeat(5, minmax(0, 1fr));
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr) minmax(0, 0.95fr) minmax(0, 1.42fr) minmax(0, 1.05fr);
       gap: 8px;
     }
     @media (max-width: 1120px) { .instruments { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
@@ -156,6 +157,17 @@ _INDEX_HTML = """<!doctype html>
       flex-direction: column;
       gap: 4px;
       min-width: 0;
+    }
+    .inst-card.timer-urgent {
+      border-color: #ef4444;
+      box-shadow: 0 0 0 1px rgba(239, 68, 68, 0.45);
+    }
+    .timer-controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      align-items: center;
+      margin-top: 2px;
     }
     .inst-head {
       display: flex;
@@ -546,6 +558,7 @@ _INDEX_HTML = """<!doctype html>
         <span id="armBadge" class="pill">DISARMED</span>
         <span id="modeBadge" class="pill">--</span>
         <span id="piHealthBadge" class="pill">PI: --</span>
+        <span id="topTimerPill" class="pill mono" title="SAE ADDC 5-Minute Mission Clock">ADDC 05:00</span>
       </div>
       <div class="action-bar">
         <button id="btnStart" class="btn-start" onclick="sendCmd('start_mission')">Start Mission</button>
@@ -605,17 +618,24 @@ _INDEX_HTML = """<!doctype html>
         <div id="instCovSub" class="inst-sub mono">Waypoints: -- / --</div>
       </div>
 
-      <div class="inst-card">
+      <div id="instTimerCard" class="inst-card">
         <div class="inst-head">
-          <span>Mission Timer</span>
-          <span id="instTimerRem" class="inst-badge mono">REM --</span>
+          <span>ADDC 5:00 Timer</span>
+          <span id="instTimerRem" class="inst-badge mono">READY 5:00</span>
         </div>
         <div class="inst-main">
-          <span id="instTimerVal" class="inst-val mono">00:00</span>
-          <span id="instTimerMax" class="inst-badge mono">/ --:--</span>
+          <span id="instTimerVal" class="inst-val mono">05:00</span>
+          <span id="instTimerMax" class="inst-badge mono">+00:00 / 05:00</span>
         </div>
         <div class="meter-track">
           <div id="instTimerBar" class="meter-fill"></div>
+          <div id="instTimerUavTick" class="meter-tick" style="display:block;left:60%;" title="ADDC 3:00 (180s) UAV Phase Target"></div>
+        </div>
+        <div class="timer-controls">
+          <button id="btnTimerStart" class="btn-start btn-xs" onclick="toggleAddcMissionTimer()">Start 5:00</button>
+          <button id="btnTimerPrep" class="btn-sec btn-xs" onclick="startAddcPrepTimer()">2:00 Prep</button>
+          <button id="btnTimerReset" class="btn-sec btn-xs" onclick="resetAddcTimer()">Reset</button>
+          <button id="btnTimerSound" class="btn-sec btn-xs" onclick="toggleTimerSound()" title="Toggle offline audio cues">Beep ON</button>
         </div>
       </div>
 
@@ -1037,6 +1057,9 @@ _INDEX_HTML = """<!doctype html>
         const res = await postJson('/api/command', {command: cmd});
         msg.textContent = res.text;
         msg.style.color = res.ok ? '#86efac' : '#fca5a5';
+        if (res.ok && cmd === 'start_mission' && addcTimer.mode !== 'mission') {
+          startAddcMissionTimer(0, true);
+        }
       } catch (err) {
         msg.textContent = 'Connection error: ' + String(err);
         msg.style.color = '#fca5a5';
@@ -1627,6 +1650,294 @@ _INDEX_HTML = """<!doctype html>
       return String(Math.floor(v / 60)).padStart(2, '0') + ':' + String(v % 60).padStart(2, '0');
     }
 
+    // SAE ADDC 2026 Mission Timer (5:00 mission window + 2:00 prep + 3:00 UAV target)
+    const addcTimer = {
+      mode: 'idle', // 'idle' | 'prep' | 'mission'
+      running: false,
+      durationS: 300,
+      elapsedS: 0,
+      lastTickMs: 0,
+      soundEnabled: true,
+      autoStartedMission: false,
+      completedFrozen: false,
+      prepDoneAlert: false,
+      lastCueSec: -1,
+      uavElapsedS: 0,
+      uavActive: false,
+      missionDurationS: 300,
+      prepDurationS: 120,
+      uavTargetS: 180,
+    };
+    let audioCtx = null;
+
+    function playTimerBeep(freqHz, durationMs, count = 1, gapMs = 90) {
+      if (!addcTimer.soundEnabled) return;
+      try {
+        const Ctx = window.AudioContext || window.webkitAudioContext;
+        if (!Ctx) return;
+        if (!audioCtx) audioCtx = new Ctx();
+        if (audioCtx.state === 'suspended') audioCtx.resume();
+        const now = audioCtx.currentTime;
+        for (let i = 0; i < count; i++) {
+          const osc = audioCtx.createOscillator();
+          const gain = audioCtx.createGain();
+          osc.type = 'sine';
+          osc.frequency.value = freqHz;
+          gain.gain.value = 0.08;
+          osc.connect(gain);
+          gain.connect(audioCtx.destination);
+          const tStart = now + i * ((durationMs + gapMs) / 1000.0);
+          const tEnd = tStart + durationMs / 1000.0;
+          osc.start(tStart);
+          osc.stop(tEnd);
+        }
+      } catch (_) {}
+    }
+
+    function startAddcMissionTimer(initialElapsedS = 0, autoFromBackend = false) {
+      addcTimer.mode = 'mission';
+      addcTimer.durationS = addcTimer.missionDurationS || 300;
+      addcTimer.elapsedS = Math.max(0, Number(initialElapsedS) || 0);
+      addcTimer.running = true;
+      addcTimer.autoStartedMission = Boolean(autoFromBackend);
+      addcTimer.completedFrozen = false;
+      addcTimer.prepDoneAlert = false;
+      addcTimer.lastCueSec = -1;
+      addcTimer.lastTickMs = performance.now();
+      if (!autoFromBackend) playTimerBeep(880, 110, 1);
+      renderAddcTimer();
+    }
+
+    function toggleAddcMissionTimer() {
+      if (addcTimer.mode !== 'mission') {
+        startAddcMissionTimer(0, false);
+        return;
+      }
+      if (addcTimer.running) {
+        addcTimer.running = false;
+      } else {
+        if (addcTimer.elapsedS >= addcTimer.durationS) {
+          addcTimer.elapsedS = 0;
+          addcTimer.lastCueSec = -1;
+        }
+        addcTimer.running = true;
+        addcTimer.completedFrozen = false;
+        addcTimer.lastTickMs = performance.now();
+      }
+      renderAddcTimer();
+    }
+
+    function startAddcPrepTimer() {
+      addcTimer.mode = 'prep';
+      addcTimer.durationS = addcTimer.prepDurationS || 120;
+      addcTimer.elapsedS = 0;
+      addcTimer.running = true;
+      addcTimer.autoStartedMission = false;
+      addcTimer.completedFrozen = false;
+      addcTimer.prepDoneAlert = false;
+      addcTimer.lastCueSec = -1;
+      addcTimer.lastTickMs = performance.now();
+      playTimerBeep(660, 90, 1);
+      renderAddcTimer();
+    }
+
+    function resetAddcTimer() {
+      addcTimer.mode = 'idle';
+      addcTimer.durationS = addcTimer.missionDurationS || 300;
+      addcTimer.elapsedS = 0;
+      addcTimer.running = false;
+      addcTimer.autoStartedMission = false;
+      addcTimer.completedFrozen = false;
+      addcTimer.prepDoneAlert = false;
+      addcTimer.lastCueSec = -1;
+      renderAddcTimer();
+    }
+
+    function toggleTimerSound() {
+      addcTimer.soundEnabled = !addcTimer.soundEnabled;
+      const btn = document.getElementById('btnTimerSound');
+      btn.textContent = addcTimer.soundEnabled ? 'Beep ON' : 'Muted';
+      if (addcTimer.soundEnabled) playTimerBeep(780, 70, 1);
+    }
+
+    function syncAddcTimerFromBackend(fm, missionState) {
+      if (fm.max_search_time_s != null && fm.max_search_time_s > 0) {
+        addcTimer.missionDurationS = fm.max_search_time_s;
+        if (addcTimer.mode === 'idle' || addcTimer.mode === 'mission') {
+          addcTimer.durationS = addcTimer.missionDurationS;
+        }
+      }
+      if (fm.prep_window_s != null && fm.prep_window_s > 0) {
+        addcTimer.prepDurationS = fm.prep_window_s;
+      }
+      if (fm.uav_phase_target_s != null && fm.uav_phase_target_s > 0) {
+        addcTimer.uavTargetS = fm.uav_phase_target_s;
+      }
+      addcTimer.uavElapsedS = fm.search_elapsed_s || 0;
+      addcTimer.uavActive = Boolean(fm.timer_active);
+
+      if (fm.timer_active) {
+        if (addcTimer.mode !== 'mission') {
+          startAddcMissionTimer(fm.search_elapsed_s || 0, true);
+        } else if (addcTimer.autoStartedMission && addcTimer.running) {
+          addcTimer.elapsedS = Math.max(addcTimer.elapsedS, fm.search_elapsed_s || 0);
+          addcTimer.lastTickMs = performance.now();
+        }
+      } else if (fm.timer_completed && addcTimer.mode === 'mission' && addcTimer.running && !addcTimer.completedFrozen) {
+        addcTimer.running = false;
+        addcTimer.completedFrozen = true;
+        if (addcTimer.autoStartedMission && fm.search_elapsed_s != null) {
+          addcTimer.elapsedS = fm.search_elapsed_s;
+        }
+        if (missionState === 'MISSION_COMPLETE') {
+          playTimerBeep(988, 120, 2, 70);
+        }
+      }
+      renderAddcTimer();
+    }
+
+    function tickAddcTimer() {
+      if (!addcTimer.running) return;
+      const nowMs = performance.now();
+      const dtS = Math.max(0, (nowMs - addcTimer.lastTickMs) / 1000.0);
+      addcTimer.lastTickMs = nowMs;
+      addcTimer.elapsedS += dtS;
+      const remS = Math.max(0, addcTimer.durationS - addcTimer.elapsedS);
+      const remInt = Math.ceil(remS);
+
+      if (remInt !== addcTimer.lastCueSec) {
+        addcTimer.lastCueSec = remInt;
+        if (addcTimer.mode === 'prep') {
+          if (remInt === 30) playTimerBeep(740, 100, 1);
+          else if (remInt <= 5 && remInt >= 1) playTimerBeep(880, 60, 1);
+          else if (remInt === 0) {
+            addcTimer.running = false;
+            addcTimer.prepDoneAlert = true;
+            addcTimer.elapsedS = addcTimer.durationS;
+            playTimerBeep(1046, 130, 3, 80);
+          }
+        } else if (addcTimer.mode === 'mission') {
+          const uavRem = Math.round(addcTimer.durationS - addcTimer.uavTargetS);
+          if (remInt === uavRem && uavRem > 0) playTimerBeep(660, 100, 1);
+          else if (remInt === 60) playTimerBeep(784, 110, 2, 80);
+          else if (remInt === 30) playTimerBeep(880, 120, 2, 70);
+          else if (remInt <= 5 && remInt >= 1) playTimerBeep(988, 70, 1);
+          else if (remInt === 0) {
+            addcTimer.running = false;
+            addcTimer.elapsedS = addcTimer.durationS;
+            playTimerBeep(440, 240, 3, 100);
+          }
+        }
+      }
+      renderAddcTimer();
+    }
+
+    function renderAddcTimer() {
+      const dur = Math.max(1, addcTimer.durationS || 300);
+      const el = Math.max(0, Math.min(dur, addcTimer.elapsedS));
+      const rem = Math.max(0, dur - el);
+      const pct = Math.max(0, Math.min(100, (el / dur) * 100));
+
+      const card = document.getElementById('instTimerCard');
+      const valEl = document.getElementById('instTimerVal');
+      const maxEl = document.getElementById('instTimerMax');
+      const remEl = document.getElementById('instTimerRem');
+      const tBar = document.getElementById('instTimerBar');
+      const tickEl = document.getElementById('instTimerUavTick');
+      const btnStart = document.getElementById('btnTimerStart');
+      const btnPrep = document.getElementById('btnTimerPrep');
+      const topPill = document.getElementById('topTimerPill');
+
+      valEl.textContent = fmtSec(rem);
+      tBar.style.width = `${pct.toFixed(1)}%`;
+
+      const showUavTick = addcTimer.mode !== 'prep' && addcTimer.uavTargetS > 0 && addcTimer.uavTargetS < dur;
+      tickEl.style.display = showUavTick ? 'block' : 'none';
+      if (showUavTick) {
+        tickEl.style.left = `${((addcTimer.uavTargetS / dur) * 100).toFixed(1)}%`;
+      }
+
+      card.classList.remove('timer-urgent');
+      btnStart.classList.remove('pulse');
+
+      if (addcTimer.mode === 'prep') {
+        maxEl.textContent = `PREP +${fmtSec(el)} / ${fmtSec(dur)}`;
+        btnStart.textContent = 'Start 5:00';
+        btnStart.className = 'btn-start btn-xs' + (addcTimer.prepDoneAlert ? ' pulse' : '');
+        btnPrep.className = 'btn-hold btn-xs';
+        if (addcTimer.prepDoneAlert || rem <= 0) {
+          remEl.textContent = 'PREP DONE!';
+          remEl.className = 'inst-badge good mono';
+          tBar.style.background = '#22c55e';
+          topPill.textContent = 'PREP DONE · START 5:00';
+          topPill.className = 'pill good mono';
+        } else {
+          remEl.textContent = '2:00 PREP';
+          remEl.className = 'inst-badge warn mono';
+          tBar.style.background = '#f59e0b';
+          topPill.textContent = `PREP ${fmtSec(rem)}`;
+          topPill.className = 'pill warn mono';
+        }
+        return;
+      }
+
+      btnPrep.className = 'btn-sec btn-xs';
+      const uavSub = (!addcTimer.autoStartedMission && addcTimer.uavElapsedS > 0)
+        ? ` · UAV ${fmtSec(addcTimer.uavElapsedS)}`
+        : '';
+      maxEl.textContent = `+${fmtSec(el)} / ${fmtSec(dur)}${uavSub}`;
+
+      if (addcTimer.mode === 'idle') {
+        btnStart.textContent = 'Start 5:00';
+        btnStart.className = 'btn-start btn-xs';
+        remEl.textContent = `READY ${fmtSec(dur)}`;
+        remEl.className = 'inst-badge mono';
+        tBar.style.background = '#38bdf8';
+        topPill.textContent = `ADDC ${fmtSec(dur)}`;
+        topPill.className = 'pill mono';
+      } else if (addcTimer.completedFrozen) {
+        btnStart.textContent = 'Resume';
+        btnStart.className = 'btn-start btn-xs';
+        remEl.textContent = 'MISSION DONE';
+        remEl.className = 'inst-badge good mono';
+        tBar.style.background = '#22c55e';
+        topPill.textContent = `DONE ${fmtSec(el)}`;
+        topPill.className = 'pill good mono';
+      } else if (rem <= 0) {
+        btnStart.textContent = 'Restart 5:00';
+        btnStart.className = 'btn-rtl btn-xs';
+        remEl.textContent = 'TIME UP!';
+        remEl.className = 'inst-badge danger mono';
+        tBar.style.background = '#ef4444';
+        card.classList.add('timer-urgent');
+        topPill.textContent = 'TIME UP 00:00';
+        topPill.className = 'pill danger pulse mono';
+      } else {
+        btnStart.textContent = addcTimer.running ? 'Pause' : 'Resume';
+        btnStart.className = (addcTimer.running ? 'btn-hold' : 'btn-start') + ' btn-xs';
+        if (rem <= 30) {
+          remEl.textContent = addcTimer.running ? 'FINAL 30s!' : 'PAUSED';
+          remEl.className = 'inst-badge danger mono';
+          tBar.style.background = '#ef4444';
+          card.classList.add('timer-urgent');
+          topPill.textContent = `ADDC ${fmtSec(rem)}`;
+          topPill.className = 'pill danger pulse mono';
+        } else if (el >= addcTimer.uavTargetS || rem <= 60) {
+          remEl.textContent = addcTimer.running ? 'PAST 3:00 UAV' : 'PAUSED';
+          remEl.className = 'inst-badge warn mono';
+          tBar.style.background = '#f59e0b';
+          topPill.textContent = `ADDC ${fmtSec(rem)}`;
+          topPill.className = 'pill warn mono';
+        } else {
+          remEl.textContent = addcTimer.running ? (addcTimer.uavActive ? 'MISSION LIVE' : 'CLOCK LIVE') : 'PAUSED';
+          remEl.className = 'inst-badge good mono';
+          tBar.style.background = '#22c55e';
+          topPill.textContent = `ADDC ${fmtSec(rem)}`;
+          topPill.className = 'pill good mono';
+        }
+      }
+    }
+
     function updateRcBar(fillId, valId, usVal, checkFailsafe) {
       const fill = document.getElementById(fillId);
       const valEl = document.getElementById(valId);
@@ -1750,33 +2061,8 @@ _INDEX_HTML = """<!doctype html>
         document.getElementById('instCovBadge').textContent = `COV ${pl ? pl.coverage_pct : '--'}%`;
         document.getElementById('instCovSub').textContent = pl ? `WP ${pl.waypoints_completed}/${pl.total_waypoints} · Strip ${pl.strip_spacing_m}m` : 'No active search plan';
 
-        // Instrument 4: Mission Timer
-        const elapsed = fm.search_elapsed_s || 0;
-        const maxT = fm.max_search_time_s;
-        const remT = fm.time_remaining_s;
-        document.getElementById('instTimerVal').textContent = fmtSec(elapsed);
-        document.getElementById('instTimerMax').textContent = maxT != null ? `/ ${fmtSec(maxT)}` : '/ ∞';
-        const remEl = document.getElementById('instTimerRem');
-        const tBar = document.getElementById('instTimerBar');
-        if (maxT != null && maxT > 0 && remT != null) {
-          remEl.textContent = `-${fmtSec(remT)}`;
-          const pct = Math.max(0, Math.min(100, (elapsed / maxT) * 100));
-          tBar.style.width = `${pct.toFixed(1)}%`;
-          if (remT <= 20) {
-            remEl.className = 'inst-badge danger mono';
-            tBar.style.background = '#ef4444';
-          } else if (remT <= 60) {
-            remEl.className = 'inst-badge warn mono';
-            tBar.style.background = '#f59e0b';
-          } else {
-            remEl.className = 'inst-badge good mono';
-            tBar.style.background = '#22c55e';
-          }
-        } else {
-          remEl.textContent = 'NO LIMIT';
-          remEl.className = 'inst-badge mono';
-          tBar.style.width = '0%';
-        }
+        // Instrument 4: SAE ADDC 5-Minute Mission Timer
+        syncAddcTimerFromBackend(fm, d.mission_state);
 
         // Instrument 5: Battery, GPS & Wi-Fi Link
         const bat = d.telemetry.battery || {};
@@ -1987,6 +2273,8 @@ _INDEX_HTML = """<!doctype html>
       }
     }
 
+    renderAddcTimer();
+    setInterval(tickAddcTimer, 200);
     setInterval(pollStatus, 250);
     pollStatus();
   </script>
