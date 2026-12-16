@@ -136,6 +136,7 @@ class VisionDetectionEvent:
     ground_offset: GroundOffsetEstimate | None
     frame_width: int
     frame_height: int
+    tentative: bool = False
 
 
 @dataclass(frozen=True)

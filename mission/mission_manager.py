@@ -67,10 +67,12 @@ from vision.box_detection import (
     BoxDetectionError,
     BoxDetector,
     CameraCalibration,
+    ConfirmedBoxResult,
     GroundOffsetEstimate,
     estimate_ground_offset_m,
     load_camera_calibration,
 )
+from vision.box_verifier import BoxVerifier
 from vision.camera import CapturedFrame, DownwardCamera
 from vision.fast_camera import FastCamera, crop_main_y
 from vision.qr_scanner import (
@@ -257,6 +259,9 @@ class MissionManager:
         self._live_preview_qr_code: str | None = None
         self._live_preview_qr_note: str | None = None
         self._last_qr_preview_scan_mono: float = 0.0
+        self._box_verifier = BoxVerifier(settings.vision, settings.camera, calibration=self._camera_calibration)
+        self._tentative_hit_until_mono: float = 0.0
+        self._last_fp_reject_reason: str | None = None
         self._land_requested = False
         self._remote_hold_active = False
         self._status_reason = "Booting"
@@ -717,6 +722,7 @@ class MissionManager:
                 mission=new_mission,
             )
             self._qr_rule = new_rule
+            self._box_verifier = BoxVerifier(new_vision, self._settings.camera, calibration=self._camera_calibration)
             self._movement.update_safety_limits_disarmed(new_safety)
             if rebuilt_bm is not None and rebuilt_planner is not None:
                 self._boundary = rebuilt_bm
@@ -1134,6 +1140,8 @@ class MissionManager:
             "vision": {
                 "box_confirmed": bool(box_state and box_state.confirmed),
                 "box_coord_locked": box_coord_locked,
+                "tentative_slowdown_active": time.monotonic() < self._tentative_hit_until_mono,
+                "last_reject_reason": self._last_fp_reject_reason,
                 "camera_pitch_deg": self._settings.vision.camera_pitch_deg,
                 "camera_fps": round(measured_cam_fps, 1),
                 "yolo_fps": round(self._yolo_fps, 1),
@@ -1550,6 +1558,8 @@ class MissionManager:
         self._search_end_mono = None
         self._clear_box_target_lock()
         self._box_tracker.reset()
+        self._box_verifier.reset()
+        self._tentative_hit_until_mono = 0.0
         _latest_from_queue(self._vision_queue)
         self._transition(MissionState.SEARCHING, "Start button accepted; beginning autonomous search.")
 
@@ -1753,6 +1763,8 @@ class MissionManager:
                 f"Confirmed box detection (multi-frame cluster).{lock_note}",
             )
             return
+        if vision_evt is not None and vision_evt.tentative:
+            self._tentative_hit_until_mono = now_mono + 3.0
 
         elapsed_s = now_mono - (self._search_start_mono or now_mono)
         bat = snap.battery
@@ -1777,11 +1789,16 @@ class MissionManager:
             return
 
         wp = status.next_waypoint
+        cmd_speed = (
+            min(self._settings.navigation.search_speed_mps or 2.0, 1.0)
+            if now_mono < self._tentative_hit_until_mono
+            else self._settings.navigation.search_speed_mps
+        )
         self._movement.fly_toward_ne(
             target_north_m=wp.north_m,
             target_east_m=wp.east_m,
             target_alt_m=wp.altitude_m,
-            cruise_speed_mps=self._settings.navigation.search_speed_mps,
+            cruise_speed_mps=cmd_speed,
         )
 
     def _step_box_detected(self, snap: TelemetrySnapshot, now_mono: float) -> None:
@@ -1798,6 +1815,7 @@ class MissionManager:
 
         if not self._box_coord_locked and (now_mono - self._last_box_seen_mono) > self._settings.mission.box_lost_timeout_s:
             self._box_tracker.reset()
+            self._box_verifier.reset()
             self._transition(MissionState.SEARCHING, "Lost box during settle; resuming search.")
             return
 
@@ -1889,6 +1907,7 @@ class MissionManager:
             if lock_mono is not None and (now_mono - lock_mono) > 30.0:
                 self._clear_box_target_lock()
                 self._box_tracker.reset()
+                self._box_verifier.reset()
                 self._movement.hold_position()
                 self._transition(MissionState.SEARCHING, "Timed out approaching locked box coordinates; resuming search.")
                 return
@@ -1930,6 +1949,7 @@ class MissionManager:
         # Legacy pixel-only fallback when local NED position is unavailable
         if (now_mono - self._last_box_seen_mono) > self._settings.mission.box_lost_timeout_s:
             self._box_tracker.reset()
+            self._box_verifier.reset()
             self._movement.hold_position()
             self._transition(MissionState.SEARCHING, "Box lost during alignment; resuming search.")
             return
@@ -2008,6 +2028,7 @@ class MissionManager:
             self._qr_attempts = 0
             self._clear_box_target_lock()
             self._box_tracker.reset()
+            self._box_verifier.reset()
             self._transition(MissionState.SEARCHING, "QR scan attempts exhausted on target; resuming search.")
         else:
             self._transition(MissionState.TARGET_ALIGNMENT, "QR scan missed; re-aligning over box.")
@@ -2028,6 +2049,7 @@ class MissionManager:
             LOGGER.warning("Decoded QR failed validation (%s); resuming search.", exc)
             self._clear_box_target_lock()
             self._box_tracker.reset()
+            self._box_verifier.reset()
             self._transition(MissionState.SEARCHING, f"QR payload rejected: {exc}")
             return
 
@@ -2264,13 +2286,47 @@ class MissionManager:
                     inst_yolo = min(120.0, 1.0 / det_dt)
                     self._yolo_fps = inst_yolo if self._yolo_fps <= 0.0 else (0.75 * self._yolo_fps + 0.25 * inst_yolo)
 
-                box_state = self._box_tracker.update(cands)
-                self._last_box_state = box_state
-
                 snap = self._telemetry.get_snapshot()
                 alt_m = self._current_alt_m(snap)
                 pos = snap.position
                 att = snap.attitude
+                tentative_hit = False
+                if (
+                    alt_m is not None
+                    and alt_m > 0.0
+                    and pos is not None
+                    and pos.north_m is not None
+                    and pos.east_m is not None
+                ):
+                    with self._nav_lock:
+                        bm = self._boundary
+                    vres = self._box_verifier.evaluate(
+                        cands,
+                        frame.width,
+                        frame.height,
+                        alt_m,
+                        (pos.north_m, pos.east_m),
+                        roll_rad=att.roll_rad if att else 0.0,
+                        pitch_rad=att.pitch_rad if att else 0.0,
+                        yaw_rad=att.yaw_rad if att else 0.0,
+                        boundary=bm,
+                    )
+                    self._last_fp_reject_reason = vres.reject_reason
+                    filtered = [vres.candidate] if (vres.accepted and vres.candidate is not None) else []
+                    raw_state = self._box_tracker.update(filtered)
+                    box_state = ConfirmedBoxResult(
+                        confirmed=bool(raw_state.confirmed and vres.lock_approved),
+                        hits=raw_state.hits,
+                        window_size=raw_state.window_size,
+                        seen_in_current_frame=raw_state.seen_in_current_frame,
+                        candidate=raw_state.candidate,
+                    )
+                    tentative_hit = bool(vres.tentative and not box_state.confirmed)
+                else:
+                    box_state = self._box_tracker.update(cands)
+                    self._last_fp_reject_reason = None
+                self._last_box_state = box_state
+
                 offset: GroundOffsetEstimate | None = None
                 if box_state.candidate is not None and alt_m is not None and alt_m > 0.0:
                     try:
@@ -2310,6 +2366,7 @@ class MissionManager:
                     ground_offset=offset,
                     frame_width=frame.width,
                     frame_height=frame.height,
+                    tentative=tentative_hit,
                 )
                 _push_drop_oldest(self._vision_queue, evt)
             except Exception:
