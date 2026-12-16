@@ -26,7 +26,12 @@ from mission.mission_states import MissionState
 from mission.qr_payload_parser import QrRuleConfig
 from mission.result_logger import ResultLogger
 from mission.start_button import StartButtonListener
-from mission.web_gcs import LatestPreviewBuffer, WebGcsServer, parse_geofence_payload
+from mission.web_gcs import (
+    LatestPreviewBuffer,
+    WebGcsServer,
+    parse_geofence_payload,
+    parse_vcgencmd_throttled,
+)
 from navigation.geo import GeoOrigin
 from tests.test_movement_controller import RecordingSenderMaster
 from tests.test_pixhawk_and_telemetry import FakeMavMsg
@@ -814,6 +819,146 @@ class WebGcsUnitAndIntegrationTest(unittest.TestCase):
                 self.assertIsNone(armed_status["telemetry"]["prearm_warning"])
             finally:
                 mgr.stop()
+                gcs.stop()
+
+    def test_pi_health_throttle_decoder_and_cockpit_telemetry_metrics(self) -> None:
+        # 1. Pure bitmask decoder for vcgencmd get_throttled
+        ok_res = parse_vcgencmd_throttled("throttled=0x0\n")
+        self.assertEqual(ok_res["throttled_hex"], "0x0")
+        self.assertTrue(ok_res["power_ok"])
+        self.assertFalse(ok_res["under_voltage_now"])
+
+        active_uv = parse_vcgencmd_throttled("throttled=0x50005")
+        self.assertEqual(active_uv["throttled_hex"], "0x50005")
+        self.assertFalse(active_uv["power_ok"])
+        self.assertTrue(active_uv["under_voltage_now"])
+        self.assertTrue(active_uv["throttled_now"])
+        self.assertTrue(active_uv["under_voltage_occurred"])
+        self.assertTrue(active_uv["throttled_occurred"])
+
+        past_uv = parse_vcgencmd_throttled("throttled=0x50000")
+        self.assertFalse(past_uv["under_voltage_now"])
+        self.assertTrue(past_uv["under_voltage_occurred"])
+        self.assertFalse(past_uv["power_ok"])
+
+        none_res = parse_vcgencmd_throttled(None)
+        self.assertIsNone(none_res["throttled_hex"])
+        self.assertTrue(none_res["power_ok"])
+
+        # 2. Enriched cockpit telemetry, flight trail, fence margin, per-cell V, Pi health
+        self._push_telem(mode="STABILIZE", armed=False, alt_m=0.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proj = dataclasses.replace(
+                self.settings.project,
+                boundary_config=root / "boundary.json",
+                qr_rule_config=root / "qr_rule.json",
+            )
+            mis = dataclasses.replace(self.settings.mission, results_dir=root / "results", recorder_enabled=False)
+            log_cfg = dataclasses.replace(self.settings.logging, log_dir=root / "logs")
+            nav_cfg = dataclasses.replace(self.nav_cfg, max_search_time_s=300.0)
+            safety_cfg = dataclasses.replace(self.safety_cfg, battery_cells=3)
+            settings = dataclasses.replace(
+                self.settings,
+                project=proj,
+                mission=mis,
+                logging=log_cfg,
+                navigation=nav_cfg,
+                safety=safety_cfg,
+            )
+
+            movement = MovementController(
+                self.conn,
+                self.store,
+                safety_cfg,
+                self.ctrl_cfg,
+                self.mav_cfg,
+                boundary=None,
+                allow_pending_boundary=True,
+            )
+            fake_cam = mock.MagicMock()
+            fake_cam.is_open = True
+            btn = StartButtonListener(mis, simulate_only=True)
+            mgr = MissionManager(
+                settings=settings,
+                telemetry=self.store,
+                movement=movement,
+                boundary=None,
+                search_planner=None,
+                camera=fake_cam,
+                box_detector=mock.MagicMock(),
+                box_tracker=BoxConfirmationTracker(3, 5, 90.0),
+                qr_scanner=mock.MagicMock(),
+                qr_rule=QrRuleConfig(r"^(\d{2})$", 1, True, "12"),
+                start_button=btn,
+                result_logger=ResultLogger(root / "results", image_encoder=lambda *_: b"JPG"),
+                lock_path=root / "mission.lock",
+                allow_pending_boundary=True,
+            )
+            self.assertEqual(mgr.step(), MissionState.SELF_CHECK)
+
+            gcs = WebGcsServer(mgr, mis, host="127.0.0.1", port=0)
+            gcs.start()
+            try:
+                addr = gcs.server_address
+                assert addr is not None
+                base_url = f"http://127.0.0.1:{addr[1]}"
+
+                # Verify new zero-scroll cockpit elements & strict offline HTML
+                h_code, h_bytes = _http_get_bytes(f"{base_url}/")
+                self.assertEqual(h_code, 200)
+                html = h_bytes.decode("utf-8")
+                for token in (
+                    "piHealthBadge",
+                    "instAltVal",
+                    "instDistHome",
+                    "instTimerVal",
+                    "rcCh3Fill",
+                    "mainTabMap",
+                    "mainTabSetup",
+                    "mainTabLogs",
+                    "chkRings",
+                    "btnMapCenter",
+                    "toggleCamFullscreen",
+                ):
+                    self.assertIn(token, html)
+                self.assertNotIn("https://", html)
+                self.assertNotIn("http://", html)
+
+                # Set a 30m radius circle fence (safe radius = 28m)
+                g_code, _ = _http_json(
+                    f"{base_url}/api/geofence",
+                    {"shape": "grid_circle", "center_ne": [0.0, 0.0], "radius_m": 30.0},
+                )
+                self.assertEqual(g_code, 200)
+                self.assertEqual(mgr.step(), MissionState.READY)
+
+                # Arm in GUIDED, move North by 6 m with upward climb rate (-0.75 m/s NED vz => +0.75 climb)
+                self._push_telem(mode="GUIDED", armed=True, alt_m=5.0)
+                mgr.step()  # READY -> ARMED
+                mgr.step()  # ARMED -> AWAIT_START
+                _http_json(f"{base_url}/api/command", {"command": "start_mission"})
+                mgr.step()  # AWAIT_START -> SEARCHING
+
+                self.store.handle_message(
+                    FakeMavMsg("LOCAL_POSITION_NED", time_boot_ms=3000, x=6.0, y=0.0, z=-5.0, vx=1.0, vy=0.0, vz=-0.75)
+                )
+                mgr.step()
+
+                s_code, st = _http_json(f"{base_url}/api/status")
+                self.assertEqual(s_code, 200)
+                self.assertAlmostEqual(st["telemetry"]["position"]["climb_rate_mps"], 0.75, places=2)
+                self.assertAlmostEqual(st["telemetry"]["position"]["target_alt_m"], 5.0, places=2)
+                self.assertEqual(st["telemetry"]["battery"]["cells"], 3)
+                self.assertAlmostEqual(st["telemetry"]["battery"]["per_cell_v"], 4.0, places=2)
+                self.assertAlmostEqual(st["flight_metrics"]["distance_from_home_m"], 6.0, places=1)
+                self.assertAlmostEqual(st["flight_metrics"]["distance_to_fence_m"], 22.0, places=1)
+                self.assertIsNotNone(st["flight_metrics"]["time_remaining_s"])
+                self.assertGreaterEqual(len(st["map"]["flight_trail"]), 2)
+                self.assertEqual(st["map"]["flight_trail"][-1], [6.0, 0.0])
+                self.assertIn("system", st)
+                self.assertIn("power_ok", st["system"])
+            finally:
                 gcs.stop()
 
 

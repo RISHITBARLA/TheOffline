@@ -26,6 +26,8 @@ import json
 import logging
 import math
 import re
+import shutil
+import subprocess
 import threading
 import time
 from http import HTTPStatus
@@ -42,11 +44,50 @@ except ImportError:  # pragma: no cover - installed via apt python3-opencv on Pi
 from core.config_loader import MissionConfig
 from mission.mission_manager import MissionManager
 from mission.qr_payload_parser import QRPayloadParseError, QrRuleConfig, extract_two_digit_code
+from mission.web_gcs_ui import _INDEX_HTML
 from navigation.boundary_manager import BoundaryDefinition, BoundaryError
 from navigation.geo import GeoOrigin, local_ne_to_gps, validate_lat_lon
 from vision.recorder import RecordedFrameData, annotate_mission_frame
 
 LOGGER = logging.getLogger(__name__)
+
+_THROTTLED_HEX_RE = re.compile(r"0x([0-9a-fA-F]+)")
+
+
+def parse_vcgencmd_throttled(raw_text: str | None) -> dict[str, Any]:
+    """Decode Raspberry Pi ``vcgencmd get_throttled`` bitmask into structured flags."""
+    if not raw_text:
+        return {
+            "throttled_hex": None,
+            "under_voltage_now": False,
+            "throttled_now": False,
+            "under_voltage_occurred": False,
+            "throttled_occurred": False,
+            "power_ok": True,
+        }
+    match = _THROTTLED_HEX_RE.search(str(raw_text))
+    if match is None:
+        return {
+            "throttled_hex": None,
+            "under_voltage_now": False,
+            "throttled_now": False,
+            "under_voltage_occurred": False,
+            "throttled_occurred": False,
+            "power_ok": True,
+        }
+    mask = int(match.group(1), 16)
+    uv_now = bool(mask & 0x1)
+    thr_now = bool(mask & 0x4)
+    uv_past = bool(mask & 0x10000)
+    thr_past = bool(mask & 0x40000)
+    return {
+        "throttled_hex": f"0x{mask:x}",
+        "under_voltage_now": uv_now,
+        "throttled_now": thr_now,
+        "under_voltage_occurred": uv_past,
+        "throttled_occurred": thr_past,
+        "power_ok": not (uv_now or thr_now or uv_past or thr_past),
+    }
 
 
 def parse_geofence_payload(
@@ -303,1081 +344,6 @@ class LatestPreviewBuffer:
                 LOGGER.exception("Error encoding Web GCS low-latency preview frame.")
 
 
-_INDEX_HTML = """<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Offline Drone Ground Control Station</title>
-  <style>
-    :root {
-      --bg: #0e1318;
-      --card: #161e26;
-      --border: #2a3744;
-      --text: #e8eef4;
-      --muted: #8fa3b8;
-      --accent: #38bdf8;
-      --good: #22c55e;
-      --warn: #f59e0b;
-      --danger: #ef4444;
-    }
-    * { box-sizing: border-box; }
-    body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, sans-serif; background: var(--bg); color: var(--text); font-size: 14px; }
-    header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 16px; background: #121820; border-bottom: 1px solid var(--border); }
-    .brand { font-weight: 700; font-size: 16px; display: flex; align-items: center; gap: 10px; }
-    .pill { display: inline-block; padding: 3px 10px; border-radius: 999px; font-weight: 700; font-size: 12px; background: #1e293b; border: 1px solid var(--border); }
-    .pill.good { background: #123622; border-color: #22c55e; color: #86efac; }
-    .pill.warn { background: #3b260c; border-color: #f59e0b; color: #fde68a; }
-    .pill.danger { background: #451217; border-color: #ef4444; color: #fecaca; }
-    .metrics { display: flex; flex-wrap: wrap; gap: 12px; font-family: monospace; font-size: 13px; }
-    .metric { background: #0f161d; padding: 4px 9px; border-radius: 6px; border: 1px solid var(--border); }
-    .grid { display: grid; grid-template-columns: 1.05fr 1.2fr; gap: 14px; padding: 14px; max-width: 1500px; margin: 0 auto; }
-    @media (max-width: 980px) { .grid { grid-template-columns: 1fr; } }
-    .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 12px; display: flex; flex-direction: column; gap: 10px; }
-    h3 { margin: 0; font-size: 14px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--accent); display: flex; justify-content: space-between; align-items: center; }
-    .cam-wrap { position: relative; background: #070a0d; border: 1px solid var(--border); border-radius: 8px; min-height: 240px; display: flex; align-items: center; justify-content: center; overflow: hidden; }
-    #camImg { width: 100%; height: auto; max-height: 400px; object-fit: contain; display: block; }
-    .qr-banner { padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); background: #101820; font-family: monospace; }
-    .qr-banner.found { background: #10331e; border-color: #22c55e; color: #bbf7d0; font-weight: 700; }
-    .btn-row { display: flex; flex-wrap: wrap; gap: 8px; }
-    button { border: none; border-radius: 6px; padding: 9px 14px; font-weight: 600; font-size: 13px; cursor: pointer; color: #fff; background: #2b4c6f; }
-    button:hover:not(:disabled) { filter: brightness(1.12); }
-    button:disabled { opacity: 0.42; cursor: not-allowed; }
-    .btn-start { background: #16a34a; }
-    .btn-hold { background: #d97706; }
-    .btn-ret { background: #0284c7; }
-    .btn-rtl { background: #dc2626; }
-    .btn-land { background: #7f1d1d; }
-    .btn-sec { background: #334155; }
-    canvas#mapCanvas { width: 100%; max-width: 680px; height: 420px; background: #0b1015; border: 1px solid var(--border); border-radius: 8px; cursor: crosshair; align-self: center; }
-    .tabs { display: flex; gap: 6px; flex-wrap: wrap; }
-    .tab-btn { background: #1e293b; color: var(--muted); padding: 6px 12px; border-radius: 6px; border: 1px solid var(--border); cursor: pointer; }
-    .tab-btn.active { background: #0284c7; color: #fff; border-color: #38bdf8; }
-    .form-panel { display: none; flex-direction: column; gap: 8px; background: #111820; padding: 10px; border-radius: 8px; border: 1px solid var(--border); }
-    .form-panel.active { display: flex; }
-    .form-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-    label { font-size: 12px; color: var(--muted); display: flex; flex-direction: column; gap: 3px; }
-    input, select { background: #0b1117; color: var(--text); border: 1px solid var(--border); border-radius: 5px; padding: 6px 8px; font-family: monospace; font-size: 13px; }
-    .log-box { background: #0b1015; border: 1px solid var(--border); border-radius: 6px; padding: 8px; font-family: monospace; font-size: 12px; max-height: 150px; overflow-y: auto; line-height: 1.45; }
-    .status-msg { font-size: 12px; color: var(--muted); min-height: 18px; }
-    .hint { font-size: 12px; color: #fbbf24; }
-  </style>
-</head>
-<body>
-  <header>
-    <div class="brand">
-      <span>OFFLINE DRONE GCS</span>
-      <span id="stateBadge" class="pill">CONNECTING</span>
-      <span id="armBadge" class="pill">DISARMED</span>
-      <span id="modeBadge" class="pill">--</span>
-    </div>
-    <div class="metrics">
-      <div class="metric" id="mAlt">ALT: -- m</div>
-      <div class="metric" id="mDist">DIST: -- m</div>
-      <div class="metric" id="mTimer">TIME: 00:00</div>
-      <div class="metric" id="mBatt">BATT: -- V</div>
-      <div class="metric" id="mGps">GPS: --</div>
-      <div class="metric" id="mRc">RC: --</div>
-      <div class="metric" id="mCov">COV: --%</div>
-      <div class="metric" id="mRtt">WIFI: -- ms</div>
-    </div>
-  </header>
-
-  <main class="grid">
-    <section class="card">
-      <h3>
-        <span>Downward Camera &amp; Detections (Low-Latency)</span>
-        <button class="btn-sec" style="padding:4px 10px;font-size:11px;" onclick="refreshStream()">Reload Stream</button>
-      </h3>
-      <div class="cam-wrap">
-        <img id="camImg" src="/stream.mjpg" alt="Waiting for downward camera stream...">
-      </div>
-      <div id="visionLine" class="status-msg">Box hits: 0 | Ground offset: --</div>
-      <div id="qrBanner" class="qr-banner">QR RESULT: Hold a QR code under the camera or wait for search...</div>
-
-      <h3>Indoor / Pre-Flight Readiness &amp; Mode Switch (Disarmed Only, RC-Only Arming)</h3>
-      <div class="btn-row">
-        <button id="btnModeStab" class="btn-sec" onclick="sendCmd('mode_stabilize')">STABILIZE</button>
-        <button id="btnModeAltHold" class="btn-sec" onclick="sendCmd('mode_alt_hold')">ALT_HOLD</button>
-        <button id="btnModeLoiter" class="btn-sec" onclick="sendCmd('mode_loiter')">LOITER</button>
-      </div>
-      <div id="armStatusBanner" class="qr-banner">TX ARMING: Pi NEVER blocks FlySky TX arming (switch to STABILIZE with PROPS OFF, then arm/disarm with RC stick).</div>
-      <div id="readinessPanel" class="btn-row" style="margin-top:6px;gap:5px;flex-wrap:wrap;"></div>
-      <div id="readinessHint" class="hint">Indoor props-off check: click STABILIZE above, confirm green checks, then arm/disarm via FlySky TX stick (Throttle down + Rudder right to arm / left to disarm).</div>
-
-      <h3>Mission Commands (Safety-Gated)</h3>
-      <div id="stateReason" class="status-msg">Status: --</div>
-      <div class="btn-row">
-        <button id="btnStart" class="btn-start" onclick="sendCmd('start_mission')">Start Mission</button>
-        <button id="btnHold" class="btn-hold" onclick="sendCmd('hold')">Hold Position</button>
-        <button id="btnResume" class="btn-start" onclick="sendCmd('resume')">Resume Search</button>
-        <button id="btnReturnGuided" class="btn-ret" onclick="sendCmd('return_guided')">Fly Home &amp; Land (Guided)</button>
-        <button id="btnRtl" class="btn-rtl" onclick="confirmRtl()">RTL (Pixhawk)</button>
-        <button id="btnLandNow" class="btn-land" onclick="confirmLand()">Land Here</button>
-      </div>
-      <div class="hint">Safety: Never arms or takes off. Hardware RTL switches Pixhawk to RTL mode and stops Pi velocity control cleanly (verify RTL_ALT on Pixhawk first).</div>
-      <div id="cmdStatus" class="status-msg"></div>
-
-      <h3>Recent Transitions &amp; Pixhawk Status</h3>
-      <div id="logBox" class="log-box">Waiting for updates...</div>
-    </section>
-
-    <section class="card">
-      <h3>
-        <span>Flight Limits &amp; QR Rule <span id="cfgLockBadge" class="pill">EDITABLE</span></span>
-      </h3>
-      <div id="setupPendingBanner" class="hint" style="display:none;"></div>
-      <div class="form-panel active">
-        <div class="form-row">
-          <label>Max Side Speed (m/s) <input id="cfgMaxH" type="number" step="0.1" placeholder="2.5"></label>
-          <label>Search Speed (m/s) <input id="cfgSearchSpd" type="number" step="0.1" placeholder="1.5"></label>
-          <label>Max Climb/Drop Speed (m/s) <input id="cfgMaxV" type="number" step="0.1" placeholder="1.0"></label>
-          <label>Fence Safety Margin (m) <input id="cfgMargin" type="number" step="0.5" placeholder="2.0"></label>
-        </div>
-        <div class="form-row">
-          <label>Min Alt (m) <input id="cfgMinAlt" type="number" step="0.5" placeholder="1.5"></label>
-          <label>Search Alt (m) <input id="cfgSearchAlt" type="number" step="0.5" placeholder="4.0"></label>
-          <label>Max Alt (m) <input id="cfgMaxAlt" type="number" step="0.5" placeholder="20.0"></label>
-          <label>QR Scan Alt (m) <input id="cfgQrAlt" type="number" step="0.5" placeholder="2.0"></label>
-        </div>
-        <div class="form-row">
-          <label>Max Search Time (s) <input id="cfgMaxTime" type="number" step="10" placeholder="300"></label>
-          <label>Camera Pitch (deg) <input id="cfgCamPitch" type="number" step="1" placeholder="45"></label>
-          <button class="btn-sec" onclick="fillFiveMinTest()">5-Min Test (300s)</button>
-        </div>
-        <div class="form-row">
-          <label style="flex:1;min-width:170px;">QR Pattern (Regex) <input id="cfgQrRegex" type="text" placeholder="^(\\d{2})$"></label>
-          <label>Group <input id="cfgQrGroup" type="number" min="0" value="1" style="width:62px;"></label>
-          <label>Case Match
-            <select id="cfgQrCase">
-              <option value="true" selected>Exact Case</option>
-              <option value="false">Ignore Case</option>
-            </select>
-          </label>
-          <button class="btn-sec" onclick="fillTwoDigitQr()">Plain 2-Digit QR (e.g. 12)</button>
-          <button class="btn-sec" onclick="fillPrefixedQr()">Prefixed QR (COMP:12)</button>
-        </div>
-        <div class="form-row">
-          <label style="flex:1;">Sample QR Text to Test <input id="cfgQrSample" type="text" placeholder="e.g. 12 or COMP:12"></label>
-          <button class="btn-sec" onclick="testQrRegex()">Test Sample QR</button>
-          <button id="btnSaveFlightCfg" class="btn-ret" onclick="submitFlightConfig()">Save Flight Limits &amp; QR Rule</button>
-        </div>
-        <div id="cfgStatus" class="status-msg"></div>
-      </div>
-
-      <h3>
-        <span>Offline GPS Map, Coverage Grid &amp; Geofence</span>
-        <span class="btn-row" style="gap:6px;">
-          <label style="flex-direction:row;align-items:center;gap:4px;">View Range
-            <select id="mapZoom" onchange="drawMap()">
-              <option value="35">35m</option>
-              <option value="60" selected>60m</option>
-              <option value="100">100m</option>
-              <option value="180">180m</option>
-              <option value="400">400m</option>
-              <option value="1000">1000m (1km)</option>
-              <option value="3000">3000m (3km)</option>
-            </select>
-          </label>
-        </span>
-      </h3>
-      <canvas id="mapCanvas" width="660" height="420"></canvas>
-      <div id="planInfo" class="status-msg">Plan: not configured | GPS: waiting for satellite fix...</div>
-
-      <h3>
-        <span>Geofence Setup <span id="fenceLockBadge" class="pill">EDITABLE</span></span>
-        <button id="btnQuickGpsFence" class="btn-start" style="padding:5px 10px;font-size:12px;" onclick="quickFenceAtGps()">Quick 40m Fence at Drone GPS</button>
-      </h3>
-      <div class="tabs">
-        <button id="tabCircle" class="tab-btn active" onclick="selectTab('circle')">1. Circle (Lat/Lon + Radius/Dia)</button>
-        <button id="tabPoly" class="tab-btn" onclick="selectTab('poly')">2. Polygon (4+ Lat/Lon Edges)</button>
-        <button id="tabGrid" class="tab-btn" onclick="selectTab('grid')">3. Clickable Map Grid</button>
-      </div>
-
-      <div id="panelCircle" class="form-panel active">
-        <div class="form-row">
-          <label>Center Lat <input id="cLat" type="number" step="any" placeholder="12.9716000"></label>
-          <label>Center Lon <input id="cLon" type="number" step="any" placeholder="77.5946000"></label>
-          <label>Size Type
-            <select id="cSizeMode">
-              <option value="radius" selected>Radius (m)</option>
-              <option value="diameter">Diameter (m)</option>
-            </select>
-          </label>
-          <label>Metres <input id="cSizeVal" type="number" step="0.5" value="25"></label>
-        </div>
-        <div class="form-row">
-          <button class="btn-sec" onclick="fillCurrentGpsCircle()">Use Drone Current GPS</button>
-          <button id="btnSaveCircle" class="btn-ret" onclick="submitCircle()">Save Circle Geofence</button>
-        </div>
-      </div>
-
-      <div id="panelPoly" class="form-panel">
-        <div id="polyRows"></div>
-        <div class="form-row">
-          <button class="btn-sec" onclick="addPolyRow()">+ Add Edge</button>
-          <button class="btn-sec" onclick="fillDefaultSquarePoly()">Make 30m Box Around GPS</button>
-          <button id="btnSavePoly" class="btn-ret" onclick="submitPolygon()">Save Polygon Geofence</button>
-        </div>
-      </div>
-
-      <div id="panelGrid" class="form-panel">
-        <div class="form-row">
-          <label>Grid Draw Mode
-            <select id="gridShapeMode" onchange="drawMap()">
-              <option value="grid_polygon" selected>Click 3+ Polygon Corners on Map</option>
-              <option value="grid_circle">Click Center Point + Radius/Dia</option>
-            </select>
-          </label>
-          <label>Circle Size Type
-            <select id="gridSizeMode">
-              <option value="radius" selected>Radius (m)</option>
-              <option value="diameter">Diameter (m)</option>
-            </select>
-          </label>
-          <label>Metres <input id="gridSizeVal" type="number" step="0.5" value="25" oninput="drawMap()"></label>
-        </div>
-        <div class="form-row">
-          <button class="btn-sec" onclick="undoGridPoint()">Undo Point</button>
-          <button class="btn-sec" onclick="clearGridDraft()">Clear Draft</button>
-          <button id="btnSaveGrid" class="btn-ret" onclick="submitGridGeofence()">Save Clicked Geofence</button>
-        </div>
-        <div id="gridDraftInfo" class="status-msg">Click anywhere on the grid above to place points (0,0 = drone GPS/EKF origin).</div>
-      </div>
-      <div id="fenceStatus" class="status-msg"></div>
-    </section>
-  </main>
-
-  <script>
-    let latestState = null;
-    let activeTab = 'circle';
-    let gridDraftPoints = [];
-    let hoverNE = null;
-    let cfgPopulatedOnce = false;
-    const tileCache = new Map();
-
-    async function postJson(url, bodyObj) {
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify(bodyObj),
-      });
-      const raw = await res.text();
-      let data = {};
-      try {
-        data = raw ? JSON.parse(raw) : {};
-      } catch (_) {
-        data = { error: raw || ('Server returned HTTP ' + res.status) };
-      }
-      const text = data.message || data.error || ('Request failed (HTTP ' + res.status + ')');
-      return { ok: Boolean(data.ok), text: String(text) };
-    }
-
-    function activeGpsReference() {
-      const m = latestState && latestState.map;
-      const p = latestState && latestState.telemetry && latestState.telemetry.position;
-      const g = latestState && latestState.telemetry && latestState.telemetry.gps;
-      if (p && p.lat_deg != null && p.lon_deg != null && (p.lat_deg !== 0 || p.lon_deg !== 0)) {
-        return { lat: p.lat_deg, lon: p.lon_deg, source: 'Drone GPS' };
-      }
-      if (g && g.lat_deg != null && g.lon_deg != null && (g.lat_deg !== 0 || g.lon_deg !== 0)) {
-        return { lat: g.lat_deg, lon: g.lon_deg, source: 'Raw GPS' };
-      }
-      if (m && m.origin && (m.origin.lat_deg !== 0 || m.origin.lon_deg !== 0)) {
-        return { lat: m.origin.lat_deg, lon: m.origin.lon_deg, source: 'Geofence Origin' };
-      }
-      if (m && m.tiles_meta && m.tiles_meta.center_lat != null && m.tiles_meta.center_lon != null) {
-        return { lat: m.tiles_meta.center_lat, lon: m.tiles_meta.center_lon, source: 'Cached Offline Map' };
-      }
-      const cLat = parseFloat(document.getElementById('cLat').value);
-      const cLon = parseFloat(document.getElementById('cLon').value);
-      if (Number.isFinite(cLat) && Number.isFinite(cLon)) {
-        return { lat: cLat, lon: cLon, source: 'Entered Center' };
-      }
-      return null;
-    }
-
-    function latLonToWorldPx(lat, lon, zoom) {
-      const clamped = Math.max(-85.05112878, Math.min(85.05112878, lat));
-      const sinLat = Math.sin(clamped * Math.PI / 180.0);
-      const scale = 256 * Math.pow(2, zoom);
-      const x = ((lon + 180.0) / 360.0) * scale;
-      const y = (0.5 - Math.log((1 + sinLat) / (1 - sinLat)) / (4 * Math.PI)) * scale;
-      return [x, y];
-    }
-
-    function neToLatLon(northM, eastM, originLat, originLon) {
-      const dLat = (northM / 111320.0);
-      const cosLat = Math.max(0.1, Math.cos(originLat * Math.PI / 180.0));
-      const dLon = eastM / (111320.0 * cosLat);
-      return [originLat + dLat, originLon + dLon];
-    }
-
-    function getCachedTileImg(z, x, y) {
-      const key = `${z}/${x}/${y}`;
-      let entry = tileCache.get(key);
-      if (!entry) {
-        const img = new Image();
-        entry = { img, status: 'loading' };
-        img.onload = () => { entry.status = 'ready'; drawMap(); };
-        img.onerror = () => { entry.status = 'missing'; };
-        img.src = `/tiles/${z}/${x}/${y}.png`;
-        tileCache.set(key, entry);
-      }
-      return entry;
-    }
-
-    function initPolyRows(count = 4) {
-      const box = document.getElementById('polyRows');
-      box.innerHTML = '';
-      for (let i = 0; i < count; i++) addPolyRow();
-    }
-    function addPolyRow(lat = '', lon = '') {
-      const box = document.getElementById('polyRows');
-      const idx = box.children.length + 1;
-      const row = document.createElement('div');
-      row.className = 'form-row';
-      row.style.marginBottom = '4px';
-      row.innerHTML = `<span style="width:28px;color:#8fa3b8">#${idx}</span>
-        <input class="p-lat" type="number" step="any" placeholder="Lat" value="${lat}">
-        <input class="p-lon" type="number" step="any" placeholder="Lon" value="${lon}">
-        <button class="btn-sec" style="padding:4px 8px" onclick="this.parentElement.remove()">x</button>`;
-      box.appendChild(row);
-    }
-    initPolyRows(4);
-
-    function selectTab(name) {
-      activeTab = name;
-      ['circle','poly','grid'].forEach(t => {
-        document.getElementById('tab' + t.charAt(0).toUpperCase() + t.slice(1)).classList.toggle('active', t === name);
-        document.getElementById('panel' + t.charAt(0).toUpperCase() + t.slice(1)).classList.toggle('active', t === name);
-      });
-      drawMap();
-    }
-
-    function refreshStream() {
-      const img = document.getElementById('camImg');
-      img.src = '/stream.mjpg?t=' + Date.now();
-    }
-
-    async function sendCmd(cmd) {
-      const msg = document.getElementById('cmdStatus');
-      msg.textContent = `Sending ${cmd}...`;
-      msg.style.color = '#8fa3b8';
-      try {
-        const res = await postJson('/api/command', {command: cmd});
-        msg.textContent = res.text;
-        msg.style.color = res.ok ? '#86efac' : '#fca5a5';
-      } catch (err) {
-        msg.textContent = 'Connection error: ' + String(err);
-        msg.style.color = '#fca5a5';
-      }
-      pollStatus();
-    }
-
-    function confirmRtl() {
-      if (confirm('Trigger Pixhawk HARDWARE RTL? Pixhawk climbs to RTL_ALT, flies Home, lands, and Pi permanently stops GUIDED control.')) {
-        sendCmd('rtl');
-      }
-    }
-    function confirmLand() {
-      if (confirm('Command LAND immediately at current location?')) {
-        sendCmd('land_now');
-      }
-    }
-
-    function fillCurrentGpsCircle() {
-      const gps = latestState && latestState.telemetry && latestState.telemetry.position;
-      const raw = latestState && latestState.telemetry && latestState.telemetry.gps;
-      const lat = (gps && gps.lat_deg != null) ? gps.lat_deg : (raw ? raw.lat_deg : null);
-      const lon = (gps && gps.lon_deg != null) ? gps.lon_deg : (raw ? raw.lon_deg : null);
-      if (lat == null || lon == null) {
-        document.getElementById('fenceStatus').textContent = 'No GPS fix received yet.';
-        return;
-      }
-      document.getElementById('cLat').value = lat.toFixed(7);
-      document.getElementById('cLon').value = lon.toFixed(7);
-    }
-
-    function fillDefaultSquarePoly() {
-      const gps = latestState && latestState.telemetry && latestState.telemetry.position;
-      const raw = latestState && latestState.telemetry && latestState.telemetry.gps;
-      const lat = (gps && gps.lat_deg != null) ? gps.lat_deg : (raw ? raw.lat_deg : null);
-      const lon = (gps && gps.lon_deg != null) ? gps.lon_deg : (raw ? raw.lon_deg : null);
-      if (lat == null || lon == null) {
-        document.getElementById('fenceStatus').textContent = 'No GPS fix received yet.';
-        return;
-      }
-      const dLat = 15.0 / 111320.0;
-      const dLon = 15.0 / (111320.0 * Math.max(0.1, Math.cos(lat * Math.PI / 180.0)));
-      const pts = [
-        [lat + dLat, lon - dLon],
-        [lat + dLat, lon + dLon],
-        [lat - dLat, lon + dLon],
-        [lat - dLat, lon - dLon],
-      ];
-      const box = document.getElementById('polyRows');
-      box.innerHTML = '';
-      pts.forEach(p => addPolyRow(p[0].toFixed(7), p[1].toFixed(7)));
-    }
-
-    async function postGeofence(bodyObj) {
-      const st = document.getElementById('fenceStatus');
-      st.textContent = 'Applying geofence...';
-      st.style.color = '#8fa3b8';
-      try {
-        const res = await postJson('/api/geofence', bodyObj);
-        st.textContent = res.text;
-        st.style.color = res.ok ? '#86efac' : '#fca5a5';
-      } catch (err) {
-        st.textContent = 'Connection error: ' + String(err);
-        st.style.color = '#fca5a5';
-      }
-      pollStatus();
-    }
-
-    function fillFiveMinTest() {
-      document.getElementById('cfgMaxTime').value = '300';
-      document.getElementById('cfgStatus').textContent = 'Preset loaded: 5-minute (300s) autonomous search test. Click Save Flight Limits & QR Rule.';
-      document.getElementById('cfgStatus').style.color = '#93c5fd';
-    }
-
-    function fillTwoDigitQr() {
-      document.getElementById('cfgQrRegex').value = '^(\\\\d{2})$';
-      document.getElementById('cfgQrGroup').value = '1';
-      if (!document.getElementById('cfgQrSample').value) {
-        document.getElementById('cfgQrSample').value = '12';
-      }
-      document.getElementById('cfgStatus').textContent = 'Preset loaded: plain 2-digit QR (e.g. 12). Click Save Flight Limits & QR Rule.';
-      document.getElementById('cfgStatus').style.color = '#93c5fd';
-    }
-
-    function fillPrefixedQr() {
-      document.getElementById('cfgQrRegex').value = '^COMP:(\\\\d{2})$';
-      document.getElementById('cfgQrGroup').value = '1';
-      if (!document.getElementById('cfgQrSample').value) {
-        document.getElementById('cfgQrSample').value = 'COMP:12';
-      }
-      document.getElementById('cfgStatus').textContent = 'Preset loaded: COMP:XX format. Click Save Flight Limits & QR Rule.';
-      document.getElementById('cfgStatus').style.color = '#93c5fd';
-    }
-
-    async function testQrRegex() {
-      const st = document.getElementById('cfgStatus');
-      const regexVal = document.getElementById('cfgQrRegex').value.trim();
-      const sampleVal = document.getElementById('cfgQrSample').value;
-      if (!regexVal) {
-        st.textContent = 'Please click "Plain 2-Digit QR (e.g. 12)" or type a QR pattern first.';
-        st.style.color = '#fbbf24';
-        return;
-      }
-      if (!sampleVal) {
-        st.textContent = 'Please type a sample QR text (for example 12) in Sample QR Text.';
-        st.style.color = '#fbbf24';
-        return;
-      }
-      try {
-        const res = await postJson('/api/test_qr_regex', {
-          qr_regex: regexVal,
-          qr_capture_group: parseInt(document.getElementById('cfgQrGroup').value || '1', 10),
-          case_sensitive: document.getElementById('cfgQrCase').value === 'true',
-          sample_text: sampleVal,
-        });
-        st.textContent = res.text;
-        st.style.color = res.ok ? '#86efac' : '#fca5a5';
-      } catch (err) {
-        st.textContent = 'Test failed: ' + String(err);
-        st.style.color = '#fca5a5';
-      }
-    }
-
-    async function submitFlightConfig() {
-      const st = document.getElementById('cfgStatus');
-      const maxH = parseFloat(document.getElementById('cfgMaxH').value);
-      const searchSpd = parseFloat(document.getElementById('cfgSearchSpd').value);
-      const maxV = parseFloat(document.getElementById('cfgMaxV').value);
-      const margin = parseFloat(document.getElementById('cfgMargin').value);
-      const minAlt = parseFloat(document.getElementById('cfgMinAlt').value);
-      const searchAlt = parseFloat(document.getElementById('cfgSearchAlt').value);
-      const maxAlt = parseFloat(document.getElementById('cfgMaxAlt').value);
-      const qrRegex = document.getElementById('cfgQrRegex').value.trim();
-      if ([maxH, searchSpd, maxV, margin, minAlt, searchAlt, maxAlt].some(v => !Number.isFinite(v)) || !qrRegex) {
-        st.textContent = 'Please fill all Speed, Altitude, Safety Margin, and QR Pattern fields (only QR Scan Alt is optional).';
-        st.style.color = '#fbbf24';
-        return;
-      }
-      st.textContent = 'Saving limits & QR rule...';
-      st.style.color = '#8fa3b8';
-      const qrAltRaw = document.getElementById('cfgQrAlt').value.trim();
-      const maxTimeRaw = document.getElementById('cfgMaxTime').value.trim();
-      const camPitchRaw = document.getElementById('cfgCamPitch').value.trim();
-      const payload = {
-        max_horizontal_speed_mps: maxH,
-        search_speed_mps: searchSpd,
-        max_vertical_speed_mps: maxV,
-        boundary_margin_m: margin,
-        min_altitude_m: minAlt,
-        search_altitude_m: searchAlt,
-        max_altitude_m: maxAlt,
-        qr_scan_altitude_m: qrAltRaw === '' ? null : parseFloat(qrAltRaw),
-        max_search_time_s: maxTimeRaw === '' ? null : parseFloat(maxTimeRaw),
-        camera_pitch_deg: camPitchRaw === '' ? 45.0 : parseFloat(camPitchRaw),
-        qr_regex: qrRegex,
-        qr_capture_group: parseInt(document.getElementById('cfgQrGroup').value || '1', 10),
-        case_sensitive: document.getElementById('cfgQrCase').value === 'true',
-        example_payload: document.getElementById('cfgQrSample').value.trim() || null,
-      };
-      try {
-        const res = await postJson('/api/flight_config', payload);
-        st.textContent = res.text;
-        st.style.color = res.ok ? '#86efac' : '#fca5a5';
-      } catch (err) {
-        st.textContent = 'Save failed: ' + String(err);
-        st.style.color = '#fca5a5';
-      }
-      pollStatus();
-    }
-
-    function submitCircle() {
-      const clat = parseFloat(document.getElementById('cLat').value);
-      const clon = parseFloat(document.getElementById('cLon').value);
-      const val = parseFloat(document.getElementById('cSizeVal').value);
-      if (!Number.isFinite(clat) || !Number.isFinite(clon)) {
-        document.getElementById('fenceStatus').textContent = 'Enter Center Lat and Center Lon (or click Use Drone Current GPS once GPS locks).';
-        document.getElementById('fenceStatus').style.color = '#fbbf24';
-        return;
-      }
-      if (!Number.isFinite(val) || val <= 0) {
-        document.getElementById('fenceStatus').textContent = 'Radius / Diameter must be greater than 0 metres.';
-        document.getElementById('fenceStatus').style.color = '#fbbf24';
-        return;
-      }
-      const mode = document.getElementById('cSizeMode').value;
-      const payload = { shape: 'circle', center_lat: clat, center_lon: clon };
-      payload[mode === 'diameter' ? 'diameter_m' : 'radius_m'] = val;
-      postGeofence(payload);
-    }
-
-    function submitPolygon() {
-      const rows = Array.from(document.getElementById('polyRows').children);
-      const vertices = rows.map(r => [
-        parseFloat(r.querySelector('.p-lat').value),
-        parseFloat(r.querySelector('.p-lon').value),
-      ]).filter(p => Number.isFinite(p[0]) && Number.isFinite(p[1]));
-      if (vertices.length < 3) {
-        document.getElementById('fenceStatus').textContent = 'Enter at least 3 valid [Lat, Lon] polygon corners.';
-        document.getElementById('fenceStatus').style.color = '#fbbf24';
-        return;
-      }
-      postGeofence({ shape: 'polygon', vertices });
-    }
-
-    function quickFenceAtGps() {
-      const gps = latestState && latestState.telemetry && latestState.telemetry.position;
-      const raw = latestState && latestState.telemetry && latestState.telemetry.gps;
-      const lat = (gps && gps.lat_deg != null && gps.lat_deg !== 0) ? gps.lat_deg : (raw && raw.lat_deg !== 0 ? raw.lat_deg : null);
-      const lon = (gps && gps.lon_deg != null && gps.lon_deg !== 0) ? gps.lon_deg : (raw && raw.lon_deg !== 0 ? raw.lon_deg : null);
-      if (lat == null || lon == null) {
-        const st = document.getElementById('fenceStatus');
-        st.textContent = 'Waiting for outdoors GPS fix before placing 40m geofence at drone GPS (TX manual arming in STABILIZE still works right now).';
-        st.style.color = '#fbbf24';
-        return;
-      }
-      selectTab('circle');
-      document.getElementById('cLat').value = lat.toFixed(7);
-      document.getElementById('cLon').value = lon.toFixed(7);
-      document.getElementById('cSizeMode').value = 'radius';
-      document.getElementById('cSizeVal').value = '40';
-      postGeofence({ shape: 'circle', center_lat: lat, center_lon: lon, radius_m: 40.0 });
-    }
-
-    function submitGridGeofence() {
-      const mode = document.getElementById('gridShapeMode').value;
-      const origin = (latestState && latestState.map && latestState.map.origin) || null;
-      const pos = latestState && latestState.telemetry && latestState.telemetry.position;
-      const gps = latestState && latestState.telemetry && latestState.telemetry.gps;
-      const olat = origin ? origin.lat_deg : ((pos && pos.lat_deg != null) ? pos.lat_deg : (gps ? gps.lat_deg : null));
-      const olon = origin ? origin.lon_deg : ((pos && pos.lon_deg != null) ? pos.lon_deg : (gps ? gps.lon_deg : null));
-      if (mode === 'grid_circle') {
-        if (gridDraftPoints.length < 1) {
-          document.getElementById('fenceStatus').textContent = 'Click center point on the grid first.';
-          return;
-        }
-        const szMode = document.getElementById('gridSizeMode').value;
-        const szVal = parseFloat(document.getElementById('gridSizeVal').value);
-        const body = { shape: 'grid_circle', center_ne: gridDraftPoints[gridDraftPoints.length - 1] };
-        if (olat != null && olon != null) { body.origin_lat = olat; body.origin_lon = olon; }
-        body[szMode === 'diameter' ? 'diameter_m' : 'radius_m'] = szVal;
-        postGeofence(body);
-      } else {
-        const body = { shape: 'grid_polygon', vertices_ne: gridDraftPoints };
-        if (olat != null && olon != null) { body.origin_lat = olat; body.origin_lon = olon; }
-        postGeofence(body);
-      }
-    }
-
-    function undoGridPoint() { gridDraftPoints.pop(); updateGridDraftText(); drawMap(); }
-    function clearGridDraft() { gridDraftPoints = []; updateGridDraftText(); drawMap(); }
-    function updateGridDraftText() {
-      document.getElementById('gridDraftInfo').textContent =
-        `Draft grid points (${gridDraftPoints.length}): ` +
-        gridDraftPoints.map(p => `[N=${p[0].toFixed(1)}m, E=${p[1].toFixed(1)}m]`).join(' ');
-    }
-
-    const canvas = document.getElementById('mapCanvas');
-    const ctx = canvas.getContext('2d');
-    function canvasToNE(evt) {
-      const rect = canvas.getBoundingClientRect();
-      const px = (evt.clientX - rect.left) * (canvas.width / rect.width);
-      const py = (evt.clientY - rect.top) * (canvas.height / rect.height);
-      const halfM = parseFloat(document.getElementById('mapZoom').value) || 60;
-      const scale = (Math.min(canvas.width, canvas.height) / 2 - 24) / halfM;
-      const cx = canvas.width / 2;
-      const cy = canvas.height / 2;
-      const east = (px - cx) / scale;
-      const north = (cy - py) / scale;
-      return [north, east];
-    }
-    canvas.addEventListener('mousemove', evt => {
-      hoverNE = canvasToNE(evt);
-      drawMap();
-    });
-    canvas.addEventListener('click', evt => {
-      if (activeTab !== 'grid') return;
-      const canEdit = latestState && latestState.allowed_commands && latestState.allowed_commands.set_geofence;
-      if (!canEdit) return;
-      const pt = canvasToNE(evt);
-      if (document.getElementById('gridShapeMode').value === 'grid_circle') {
-        gridDraftPoints = [[Math.round(pt[0] * 10) / 10, Math.round(pt[1] * 10) / 10]];
-      } else {
-        gridDraftPoints.push([Math.round(pt[0] * 10) / 10, Math.round(pt[1] * 10) / 10]);
-      }
-      updateGridDraftText();
-      drawMap();
-    });
-
-    function drawMap() {
-      const w = canvas.width, h = canvas.height;
-      ctx.clearRect(0, 0, w, h);
-      ctx.fillStyle = '#0b1015';
-      ctx.fillRect(0, 0, w, h);
-
-      const halfM = parseFloat(document.getElementById('mapZoom').value) || 60;
-      const scale = (Math.min(w, h) / 2 - 24) / halfM;
-      const cx = w / 2, cy = h / 2;
-      const toPx = (n, e) => [cx + e * scale, cy - n * scale];
-
-      const mdata = latestState && latestState.map;
-      const gpsRef = activeGpsReference();
-      let tilesDrawn = 0;
-
-      // Render offline pre-cached Web Mercator map tiles when GPS or geofence lat/lon is available
-      if (gpsRef && mdata && mdata.tiles_cached) {
-        let z = halfM <= 55 ? 19 : (halfM <= 140 ? 18 : (halfM <= 320 ? 17 : (halfM <= 800 ? 16 : (halfM <= 1800 ? 15 : 14))));
-        if (mdata.tiles_meta && mdata.tiles_meta.min_zoom != null && mdata.tiles_meta.max_zoom != null) {
-          z = Math.max(mdata.tiles_meta.min_zoom, Math.min(mdata.tiles_meta.max_zoom, z));
-        }
-        const metersPerWorldPx = (156543.03392 * Math.cos(gpsRef.lat * Math.PI / 180.0)) / Math.pow(2, z);
-        const tileScreenSize = 256.0 * metersPerWorldPx * scale;
-        const [refWx, refWy] = latLonToWorldPx(gpsRef.lat, gpsRef.lon, z);
-        const minTx = Math.floor((refWx - (cx / (metersPerWorldPx * scale))) / 256.0);
-        const maxTx = Math.floor((refWx + ((w - cx) / (metersPerWorldPx * scale))) / 256.0);
-        const minTy = Math.floor((refWy - (cy / (metersPerWorldPx * scale))) / 256.0);
-        const maxTy = Math.floor((refWy + ((h - cy) / (metersPerWorldPx * scale))) / 256.0);
-        const maxIdx = Math.pow(2, z) - 1;
-        for (let tx = Math.max(0, minTx); tx <= Math.min(maxIdx, maxTx); tx++) {
-          for (let ty = Math.max(0, minTy); ty <= Math.min(maxIdx, maxTy); ty++) {
-            const ent = getCachedTileImg(z, tx, ty);
-            if (ent.status === 'ready') {
-              const sx = cx + ((tx * 256.0) - refWx) * metersPerWorldPx * scale;
-              const sy = cy + ((ty * 256.0) - refWy) * metersPerWorldPx * scale;
-              ctx.drawImage(ent.img, sx, sy, tileScreenSize + 0.5, tileScreenSize + 0.5);
-              tilesDrawn++;
-            }
-          }
-        }
-        if (tilesDrawn > 0) {
-          ctx.fillStyle = 'rgba(8, 12, 18, 0.25)';
-          ctx.fillRect(0, 0, w, h);
-        }
-      }
-
-      // Grid lines every 5m..500m depending on view range
-      const step = halfM <= 50 ? 5 : (halfM <= 150 ? 10 : (halfM <= 450 ? 50 : (halfM <= 1200 ? 100 : 500)));
-      ctx.strokeStyle = tilesDrawn > 0 ? 'rgba(255,255,255,0.18)' : '#1b2632';
-      ctx.lineWidth = 1;
-      for (let m = -Math.floor(halfM / step) * step; m <= halfM; m += step) {
-        const [px] = toPx(0, m);
-        const [, py] = toPx(m, 0);
-        ctx.beginPath(); ctx.moveTo(px, 0); ctx.lineTo(px, h); ctx.stroke();
-        ctx.beginPath(); ctx.moveTo(0, py); ctx.lineTo(w, py); ctx.stroke();
-      }
-      // Axes N/E + compass + scale bar
-      ctx.strokeStyle = tilesDrawn > 0 ? 'rgba(255,255,255,0.35)' : '#334155';
-      ctx.beginPath(); ctx.moveTo(cx, 0); ctx.lineTo(cx, h); ctx.stroke();
-      ctx.beginPath(); ctx.moveTo(0, cy); ctx.lineTo(w, cy); ctx.stroke();
-      ctx.fillStyle = '#e2e8f0';
-      ctx.font = '12px monospace';
-      ctx.fillText('N (+)', cx + 6, 14);
-      ctx.fillText('E (+)', w - 42, cy - 6);
-
-      // Metric scale bar bottom-left
-      const barM = halfM <= 50 ? 10 : (halfM <= 150 ? 20 : (halfM <= 450 ? 100 : (halfM <= 1200 ? 250 : 500)));
-      const barPx = barM * scale;
-      ctx.fillStyle = 'rgba(14,19,24,0.8)';
-      ctx.fillRect(10, h - 28, barPx + 46, 20);
-      ctx.strokeStyle = '#38bdf8';
-      ctx.lineWidth = 2;
-      ctx.beginPath(); ctx.moveTo(16, h - 14); ctx.lineTo(16 + barPx, h - 14); ctx.stroke();
-      ctx.fillStyle = '#e2e8f0';
-      ctx.fillText(`${barM} m`, 22 + barPx, h - 10);
-
-      // Clear center status badge when GPS or tiles missing outdoors
-      if (!gpsRef) {
-        ctx.fillStyle = 'rgba(15,23,42,0.85)';
-        ctx.fillRect(12, 10, 420, 24);
-        ctx.fillStyle = '#fbbf24';
-        ctx.fillText('Indoors / No GPS 3D Fix yet - Grid active for click preview', 20, 26);
-      } else {
-        ctx.fillStyle = 'rgba(15,23,42,0.85)';
-        ctx.fillRect(12, 10, 470, 24);
-        ctx.fillStyle = tilesDrawn > 0 ? '#86efac' : '#93c5fd';
-        const tileNote = tilesDrawn > 0 ? 'Offline Map Loaded' : (mdata && mdata.tiles_cached ? 'No tile at this zoom' : 'GPS Locked (no offline tiles cached yet)');
-        ctx.fillText(`${gpsRef.source}: ${gpsRef.lat.toFixed(6)}, ${gpsRef.lon.toFixed(6)} | ${tileNote}`, 20, 26);
-      }
-      if (mdata) {
-        // Coverage grid cells
-        const cellPx = Math.max(2, (mdata.cell_size_m || 1.0) * scale);
-        for (const [cn, ce, vis] of (mdata.coverage_cells || [])) {
-          const [px, py] = toPx(cn, ce);
-          ctx.fillStyle = vis ? 'rgba(34,197,94,0.35)' : 'rgba(100,116,139,0.18)';
-          ctx.fillRect(px - cellPx / 2, py - cellPx / 2, cellPx, cellPx);
-        }
-        // Saved boundary
-        const b = mdata.boundary;
-        if (b && b.shape === 'circle' && b.center_ne) {
-          const [bx, by] = toPx(b.center_ne[0], b.center_ne[1]);
-          ctx.strokeStyle = '#38bdf8';
-          ctx.lineWidth = 2;
-          ctx.beginPath(); ctx.arc(bx, by, b.radius_m * scale, 0, Math.PI * 2); ctx.stroke();
-          if (b.safe_radius_m > 0) {
-            ctx.setLineDash([5, 5]);
-            ctx.strokeStyle = '#f59e0b';
-            ctx.beginPath(); ctx.arc(bx, by, b.safe_radius_m * scale, 0, Math.PI * 2); ctx.stroke();
-            ctx.setLineDash([]);
-          }
-        } else if (b && b.shape === 'polygon' && b.vertices_ne && b.vertices_ne.length >= 3) {
-          ctx.strokeStyle = '#38bdf8';
-          ctx.lineWidth = 2;
-          ctx.beginPath();
-          b.vertices_ne.forEach((v, i) => {
-            const [vx, vy] = toPx(v[0], v[1]);
-            if (i === 0) ctx.moveTo(vx, vy); else ctx.lineTo(vx, vy);
-          });
-          ctx.closePath(); ctx.stroke();
-        }
-        // Lawnmower waypoints
-        const wps = mdata.waypoints || [];
-        if (wps.length > 0) {
-          ctx.strokeStyle = '#e879f9';
-          ctx.lineWidth = 1.5;
-          ctx.beginPath();
-          wps.forEach((wp, i) => {
-            const [wx, wy] = toPx(wp[0], wp[1]);
-            if (i === 0) ctx.moveTo(wx, wy); else ctx.lineTo(wx, wy);
-          });
-          ctx.stroke();
-          const curIdx = mdata.current_waypoint_index || 0;
-          if (curIdx < wps.length) {
-            const [tx, ty] = toPx(wps[curIdx][0], wps[curIdx][1]);
-            ctx.fillStyle = '#f0abfc';
-            ctx.beginPath(); ctx.arc(tx, ty, 5, 0, Math.PI * 2); ctx.fill();
-          }
-        }
-        // Home
-        if (mdata.home_ne) {
-          const [hx, hy] = toPx(mdata.home_ne[0], mdata.home_ne[1]);
-          ctx.fillStyle = '#38bdf8';
-          ctx.fillText('H', hx - 4, hy + 4);
-        }
-        // Target Box + 45-deg QR viewing standoff point
-        if (mdata.target_box_ne) {
-          const [tx, ty] = toPx(mdata.target_box_ne[0], mdata.target_box_ne[1]);
-          if (mdata.target_approach_ne) {
-            const [ax, ay] = toPx(mdata.target_approach_ne[0], mdata.target_approach_ne[1]);
-            ctx.setLineDash([4, 3]);
-            ctx.strokeStyle = '#38bdf8';
-            ctx.lineWidth = 1.5;
-            ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(tx, ty); ctx.stroke();
-            ctx.setLineDash([]);
-            ctx.fillStyle = '#38bdf8';
-            ctx.beginPath(); ctx.arc(ax, ay, 4, 0, Math.PI * 2); ctx.fill();
-            ctx.fillText('QR PT', ax + 6, ay - 4);
-          }
-          ctx.fillStyle = '#22c55e';
-          ctx.fillRect(tx - 6, ty - 6, 12, 12);
-          ctx.fillText('LOCKED BOX', tx + 8, ty + 4);
-        }
-        // Drone arrow
-        if (mdata.drone_ne) {
-          const [dn, de, yawDeg] = mdata.drone_ne;
-          const [dx, dy] = toPx(dn, de);
-          ctx.save();
-          ctx.translate(dx, dy);
-          ctx.rotate((yawDeg || 0) * Math.PI / 180.0);
-          ctx.fillStyle = '#fbbf24';
-          ctx.beginPath(); ctx.moveTo(0, -10); ctx.lineTo(7, 8); ctx.lineTo(0, 4); ctx.lineTo(-7, 8); ctx.closePath(); ctx.fill();
-          ctx.restore();
-        }
-      }
-
-      // Clickable Grid draft overlay
-      if (activeTab === 'grid' && gridDraftPoints.length > 0) {
-        ctx.strokeStyle = '#a3e635';
-        ctx.lineWidth = 2;
-        if (document.getElementById('gridShapeMode').value === 'grid_circle') {
-          const cpt = gridDraftPoints[gridDraftPoints.length - 1];
-          const [gx, gy] = toPx(cpt[0], cpt[1]);
-          const val = parseFloat(document.getElementById('gridSizeVal').value) || 20;
-          const rM = document.getElementById('gridSizeMode').value === 'diameter' ? val / 2.0 : val;
-          ctx.setLineDash([4, 4]);
-          ctx.beginPath(); ctx.arc(gx, gy, Math.max(1, rM * scale), 0, Math.PI * 2); ctx.stroke();
-          ctx.setLineDash([]);
-        } else {
-          ctx.beginPath();
-          gridDraftPoints.forEach((pt, idx) => {
-            const [gx, gy] = toPx(pt[0], pt[1]);
-            if (idx === 0) ctx.moveTo(gx, gy); else ctx.lineTo(gx, gy);
-          });
-          if (gridDraftPoints.length >= 3) ctx.closePath();
-          ctx.stroke();
-          gridDraftPoints.forEach((pt, idx) => {
-            const [gx, gy] = toPx(pt[0], pt[1]);
-            ctx.fillStyle = '#a3e635';
-            ctx.beginPath(); ctx.arc(gx, gy, 4, 0, Math.PI * 2); ctx.fill();
-            ctx.fillText(String(idx + 1), gx + 6, gy - 4);
-          });
-        }
-      }
-
-      if (hoverNE) {
-        let gpsCur = '';
-        if (gpsRef) {
-          const [glat, glon] = neToLatLon(hoverNE[0], hoverNE[1], gpsRef.lat, gpsRef.lon);
-          gpsCur = ` (${glat.toFixed(6)}, ${glon.toFixed(6)})`;
-        }
-        const curText = `Cursor: N=${hoverNE[0].toFixed(1)}m, E=${hoverNE[1].toFixed(1)}m${gpsCur}`;
-        const pl = (latestState && latestState.map && latestState.map.planner);
-        const planStr = pl ? `Plan: ${pl.waypoints_completed}/${pl.total_waypoints} wps | spacing ${pl.strip_spacing_m}m | ${pl.coverage_pct}%` : 'Plan: waiting for geofence';
-        document.getElementById('planInfo').textContent = `${planStr} | ${curText}`;
-      }
-    }
-
-    async function pollStatus() {
-      const t0 = performance.now();
-      try {
-        const res = await fetch('/api/status', {cache: 'no-store'});
-        const d = await res.json();
-        const rtt = Math.round(performance.now() - t0);
-        latestState = d;
-
-        const sb = document.getElementById('stateBadge');
-        sb.textContent = d.mission_state + (d.remote_hold_active ? ' (HOLD)' : '');
-        sb.className = 'pill ' + (['FAILSAFE','EMERGENCY'].includes(d.mission_state) ? 'danger' : (['MISSION_COMPLETE','SEARCHING','QR_SCANNING','READY'].includes(d.mission_state) ? 'good' : 'warn'));
-
-        const ab = document.getElementById('armBadge');
-        ab.textContent = d.telemetry.armed ? 'ARMED' : 'DISARMED';
-        ab.className = 'pill ' + (d.telemetry.armed ? 'danger' : 'good');
-        document.getElementById('modeBadge').textContent = d.telemetry.mode;
-
-        const rc = d.telemetry.rc;
-        const ch3 = rc ? rc.ch3_thr_us : null;
-        const ch5 = rc ? rc.ch5_mode_us : null;
-        document.getElementById('mRc').textContent = rc ? `RC CH3:${ch3 ?? '--'} CH5:${ch5 ?? '--'}` : 'RC: --';
-
-        const armBanner = document.getElementById('armStatusBanner');
-        if (d.telemetry.armed) {
-          armBanner.className = 'qr-banner found';
-          armBanner.style.borderColor = '';
-          armBanner.style.color = '';
-          armBanner.textContent = `ARMED in ${d.telemetry.mode} mode via RC TX (Keep clear of motors/props!).`;
-        } else if (rc && (ch3 === 0 || ch3 === 65535)) {
-          armBanner.className = 'qr-banner';
-          armBanner.style.borderColor = '#ef4444';
-          armBanner.style.color = '#fca5a5';
-          armBanner.textContent = `RC FAILSAFE CAUSE: Pixhawk sees CH3=${ch3} (no RC link on RCIN! Check FlySky RX bind, PPM/iBUS/SBUS port & RX power).`;
-        } else if (rc && ch3 != null && ch3 > 0 && ch3 < 975) {
-          armBanner.className = 'qr-banner';
-          armBanner.style.borderColor = '#ef4444';
-          armBanner.style.color = '#fca5a5';
-          armBanner.textContent = `RC FAILSAFE CAUSE: Throttle CH3=${ch3}us < 975us! Raise FlySky Ch3 min/trim above 985us or lower FS_THR_VALUE.`;
-        } else if (d.telemetry.prearm_warning) {
-          armBanner.className = 'qr-banner';
-          armBanner.style.borderColor = '#ef4444';
-          armBanner.style.color = '#fca5a5';
-          armBanner.textContent = `PIXHAWK PRE-ARM BLOCKER: ${d.telemetry.prearm_warning}`;
-        } else {
-          armBanner.className = 'qr-banner';
-          armBanner.style.borderColor = '';
-          armBanner.style.color = '';
-          const rcNote = rc ? `CH3=${ch3}us CH5=${ch5}us` : 'RC waiting';
-          armBanner.textContent = `TX ARMING: Pi NEVER blocks FlySky TX arming (Mode=${d.telemetry.mode}, ${rcNote}; switch to STABILIZE indoors props-off).`;
-        }
-
-        const alt = d.telemetry.position.relative_alt_m;
-        document.getElementById('mAlt').textContent = `ALT: ${alt == null ? '--' : alt.toFixed(1)} m`;
-        const fm = d.flight_metrics || {};
-        const dHome = fm.distance_from_home_m;
-        const dMax = fm.max_distance_from_home_m;
-        const dTot = fm.total_distance_flown_m;
-        document.getElementById('mDist').textContent =
-          `DIST: ${dHome == null ? '--' : dHome.toFixed(1)}m (max ${dMax == null ? '0.0' : dMax.toFixed(1)}m | path ${dTot == null ? '0.0' : dTot.toFixed(1)}m)`;
-        const fmtSec = s => {
-          const v = Math.max(0, Math.round(s || 0));
-          return String(Math.floor(v / 60)).padStart(2, '0') + ':' + String(v % 60).padStart(2, '0');
-        };
-        const tStr = fm.max_search_time_s != null ? `${fmtSec(fm.search_elapsed_s)}/${fmtSec(fm.max_search_time_s)}` : fmtSec(fm.search_elapsed_s);
-        document.getElementById('mTimer').textContent = `TIME: ${tStr}`;
-        const bv = d.telemetry.battery.voltage_v;
-        const bp = d.telemetry.battery.remaining_pct;
-        document.getElementById('mBatt').textContent = `BATT: ${bv == null ? '--' : bv.toFixed(2)}V${bp == null ? '' : ' ('+bp+'%)'}`;
-        const g = d.telemetry.gps;
-        document.getElementById('mGps').textContent = `GPS: ${g.fix_type_name} (${g.satellites_visible ?? '--'} sat)`;
-        const pl = d.map.planner;
-        document.getElementById('mCov').textContent = `COV: ${pl ? pl.coverage_pct : '--'}%`;
-        document.getElementById('mRtt').textContent = `WIFI: ${rtt} ms`;
-
-        const rd = d.readiness;
-        if (rd) {
-          const mkPill = (label, ok, warnOnly = false) =>
-            `<span class="pill ${ok ? 'good' : (warnOnly ? 'warn' : 'danger')}">${ok ? 'OK' : (warnOnly ? 'WAIT' : 'CHECK')}: ${label}</span>`;
-          document.getElementById('readinessPanel').innerHTML = [
-            mkPill('Pixhawk', rd.heartbeat_ok),
-            mkPill(`Mode ${rd.mode}`, rd.indoor_mode_ok || rd.mode === 'GUIDED', true),
-            mkPill('RC TX', rd.rc_ok),
-            mkPill('PreArm', rd.prearm_ok),
-            mkPill('Battery', rd.battery_ok),
-            mkPill(`Cam/${rd.detector_backend} ${rd.camera_pitch_deg}°`, rd.camera_ok),
-            mkPill('GPS/EKF (Outdoors)', rd.gps_ok && rd.ekf_ok, true),
-            mkPill('Geofence+QR', rd.geofence_ok && rd.qr_rule_ok, true),
-          ].join('');
-          const rh = document.getElementById('readinessHint');
-          if (rd.outdoor_ready) {
-            rh.style.color = '#86efac';
-            rh.textContent = 'OUTDOOR AUTONOMOUS READY: Arm via FlySky TX inside geofence, climb to GUIDED hover, then press Start Mission.';
-          } else if (rd.indoor_ready) {
-            rh.style.color = '#93c5fd';
-            rh.textContent = 'INDOOR BENCH READY (PROPS OFF): Click STABILIZE above and arm/disarm using FlySky TX sticks (GPS/Geofence only needed outdoors).';
-          } else {
-            rh.style.color = '#fbbf24';
-            rh.textContent = 'INDOOR CHECKLIST INCOMPLETE: Resolve red items above before arming with FlySky TX (props off).';
-          }
-        }
-
-        document.getElementById('stateReason').textContent = 'Status: ' + d.status_reason;
-        const off = d.vision.ground_offset_m;
-        const lockTag = d.vision.box_coord_locked ? ' | COORD LOCKED' : '';
-        const cFps = d.vision.camera_fps != null ? d.vision.camera_fps.toFixed(1) : '--';
-        const sFps = d.vision.stream_fps != null ? d.vision.stream_fps.toFixed(1) : '--';
-        const yFps = d.vision.yolo_fps != null ? d.vision.yolo_fps.toFixed(1) : '--';
-        const camInfo = d.camera || {};
-        const expTag = camInfo.exposure_us != null ? ` | Exp: ${camInfo.exposure_us}us G${camInfo.analogue_gain ?? '--'}` : '';
-        document.getElementById('visionLine').textContent =
-          `FPS: cam ${cFps} / stream ${sFps} / yolo ${yFps}${expTag} | Box hits: ${d.vision.box_hits}/${d.vision.box_window} | Conf: ${d.vision.box_confidence ?? '--'} | Pitch: ${d.vision.camera_pitch_deg ?? 0}°${lockTag} | ` +
-          `Offset: ${off ? `fwd=${off.forward_m}m right=${off.right_m}m` : 'none'}`;
-
-        const qb = document.getElementById('qrBanner');
-        if (d.qr.two_digit_code) {
-          qb.className = 'qr-banner found';
-          qb.textContent = `MISSION QR SAVED: CODE=${d.qr.two_digit_code} (raw=${d.qr.decoded_text}, result #${d.qr.saved_result_id})`;
-        } else if (d.qr.live_qr_text) {
-          qb.className = 'qr-banner found';
-          const codeTag = d.qr.live_qr_code ? ` -> CODE=${d.qr.live_qr_code}` : '';
-          const noteTag = d.qr.live_qr_note ? ` | ${d.qr.live_qr_note}` : '';
-          qb.textContent = `LIVE QR SEEN: "${d.qr.live_qr_text}" (${d.qr.live_qr_decoder || 'qr'})${codeTag}${noteTag}`;
-        } else {
-          qb.className = 'qr-banner';
-          qb.textContent = `QR RESULT: scanning camera preview... (mission attempts=${d.qr.qr_attempts})`;
-        }
-
-        const ac = d.allowed_commands;
-        document.getElementById('btnModeStab').disabled = !ac.set_manual_mode;
-        document.getElementById('btnModeAltHold').disabled = !ac.set_manual_mode;
-        document.getElementById('btnModeLoiter').disabled = !ac.set_manual_mode;
-        document.getElementById('btnStart').disabled = !ac.start_mission;
-        document.getElementById('btnHold').disabled = !ac.hold;
-        document.getElementById('btnResume').disabled = !ac.resume;
-        document.getElementById('btnReturnGuided').disabled = !ac.return_guided;
-        document.getElementById('btnRtl').disabled = !ac.rtl;
-        document.getElementById('btnLandNow').disabled = !ac.land_now;
-
-        const lockB = document.getElementById('fenceLockBadge');
-        lockB.textContent = ac.set_geofence ? 'EDITABLE (DISARMED)' : 'LOCKED IN FLIGHT';
-        lockB.className = 'pill ' + (ac.set_geofence ? 'good' : 'danger');
-        ['btnSaveCircle','btnSavePoly','btnSaveGrid','btnSaveFlightCfg','btnQuickGpsFence'].forEach(id => {
-          document.getElementById(id).disabled = !ac.set_geofence;
-        });
-
-        const cfgLock = document.getElementById('cfgLockBadge');
-        cfgLock.textContent = ac.set_geofence ? 'EDITABLE (DISARMED)' : 'LOCKED IN FLIGHT';
-        cfgLock.className = 'pill ' + (ac.set_geofence ? 'good' : 'danger');
-
-        const fc = d.flight_config;
-        if (fc) {
-          if (!cfgPopulatedOnce) {
-            cfgPopulatedOnce = true;
-            if (fc.max_horizontal_speed_mps != null) document.getElementById('cfgMaxH').value = fc.max_horizontal_speed_mps;
-            if (fc.search_speed_mps != null) document.getElementById('cfgSearchSpd').value = fc.search_speed_mps;
-            if (fc.max_vertical_speed_mps != null) document.getElementById('cfgMaxV').value = fc.max_vertical_speed_mps;
-            if (fc.boundary_margin_m != null) document.getElementById('cfgMargin').value = fc.boundary_margin_m;
-            if (fc.min_altitude_m != null) document.getElementById('cfgMinAlt').value = fc.min_altitude_m;
-            if (fc.search_altitude_m != null) document.getElementById('cfgSearchAlt').value = fc.search_altitude_m;
-            if (fc.max_altitude_m != null) document.getElementById('cfgMaxAlt').value = fc.max_altitude_m;
-            if (fc.qr_scan_altitude_m != null) document.getElementById('cfgQrAlt').value = fc.qr_scan_altitude_m;
-            if (fc.max_search_time_s != null) document.getElementById('cfgMaxTime').value = fc.max_search_time_s;
-            if (fc.camera_pitch_deg != null) document.getElementById('cfgCamPitch').value = fc.camera_pitch_deg;
-            if (fc.qr_regex != null) document.getElementById('cfgQrRegex').value = fc.qr_regex;
-            if (fc.qr_capture_group != null) document.getElementById('cfgQrGroup').value = fc.qr_capture_group;
-            document.getElementById('cfgQrCase').value = fc.qr_case_sensitive === false ? 'false' : 'true';
-            if (fc.example_payload != null) document.getElementById('cfgQrSample').value = fc.example_payload;
-          }
-          const pend = document.getElementById('setupPendingBanner');
-          const items = fc.pending_items || [];
-          if (items.length === 1 && items[0] === 'geofence boundary is not configured') {
-            pend.style.display = 'block';
-            pend.style.color = '#93c5fd';
-            pend.textContent = 'Autonomous Standby: Field geofence not set yet (manual FlySky TX arming & STABILIZE/ALT_HOLD work right now). Outdoors, click "Quick 40m Fence at Drone GPS" to unlock Autonomous Mission.';
-          } else if (items.length > 0) {
-            pend.style.display = 'block';
-            pend.style.color = '#fbbf24';
-            pend.textContent = 'Still needed before READY: ' + items.join(' | ');
-          } else {
-            pend.style.display = 'none';
-          }
-        }
-
-        const lines = [];
-        for (const t of (d.transitions || []).slice().reverse()) {
-          lines.push(`[t=+${t.t_mono}s] ${t.from} -> ${t.to}: ${t.reason}`);
-        }
-        for (const s of (d.telemetry.statustext_recent || []).slice().reverse()) {
-          lines.push(`[PIXHAWK] ${s}`);
-        }
-        document.getElementById('logBox').innerHTML = lines.map(x => x.replace(/</g,'&lt;')).join('<br>') || 'No events yet.';
-        drawMap();
-      } catch (err) {
-        document.getElementById('mRtt').textContent = 'WIFI: OFFLINE';
-      }
-    }
-
-    setInterval(pollStatus, 250);
-    pollStatus();
-  </script>
-</body>
-</html>
-"""
-
-
 _TILE_PATH_RE = re.compile(r"^/tiles/(\d{1,2})/(\d{1,7})/(\d{1,7})(?:\.(?:png|jpg|jpeg))?$")
 
 
@@ -1409,6 +375,10 @@ class WebGcsServer:
         self._httpd: ThreadingHTTPServer | None = None
         self._server_thread: threading.Thread | None = None
         self._started = False
+        self._pi_health_lock = threading.Lock()
+        self._pi_health_cache: dict[str, Any] | None = None
+        self._pi_health_mono: float = 0.0
+        self._prev_proc_stat: tuple[int, int] | None = None
 
     @property
     def server_address(self) -> tuple[str, int] | None:
@@ -1443,6 +413,65 @@ class WebGcsServer:
             return parsed if isinstance(parsed, dict) else None
         except Exception:
             return None
+
+    def _sample_pi_health(self) -> dict[str, Any]:
+        cpu_pct: float | None = None
+        proc_stat = Path("/proc/stat")
+        if proc_stat.is_file():
+            try:
+                first_line = proc_stat.read_text(encoding="utf-8").splitlines()[0]
+                parts = [int(x) for x in first_line.split()[1:9]]
+                if len(parts) >= 4:
+                    idle = parts[3] + (parts[4] if len(parts) > 4 else 0)
+                    total = sum(parts)
+                    if self._prev_proc_stat is not None:
+                        prev_idle, prev_total = self._prev_proc_stat
+                        dt_tot = total - prev_total
+                        dt_idle = idle - prev_idle
+                        if dt_tot > 0:
+                            cpu_pct = round(max(0.0, min(100.0, 100.0 * (1.0 - dt_idle / dt_tot))), 1)
+                    self._prev_proc_stat = (idle, total)
+            except Exception:
+                cpu_pct = None
+
+        temp_c: float | None = None
+        temp_path = Path("/sys/class/thermal/thermal_zone0/temp")
+        if temp_path.is_file():
+            try:
+                temp_c = round(int(temp_path.read_text(encoding="utf-8").strip()) / 1000.0, 1)
+            except Exception:
+                temp_c = None
+
+        raw_throttled: str | None = None
+        vcgencmd = shutil.which("vcgencmd")
+        if vcgencmd is not None:
+            try:
+                res = subprocess.run(
+                    [vcgencmd, "get_throttled"],
+                    capture_output=True,
+                    text=True,
+                    timeout=0.3,
+                    check=False,
+                )
+                if res.returncode == 0:
+                    raw_throttled = res.stdout.strip()
+            except Exception:
+                raw_throttled = None
+
+        thr = parse_vcgencmd_throttled(raw_throttled)
+        return {
+            "cpu_percent": cpu_pct,
+            "temp_c": temp_c,
+            **thr,
+        }
+
+    def _get_pi_health(self) -> dict[str, Any]:
+        now = time.monotonic()
+        with self._pi_health_lock:
+            if self._pi_health_cache is None or (now - self._pi_health_mono) >= 2.0:
+                self._pi_health_cache = self._sample_pi_health()
+                self._pi_health_mono = now
+            return dict(self._pi_health_cache)
 
     def start(self) -> None:
         """Start background preview encoder and HTTP server thread."""
@@ -1499,6 +528,7 @@ class WebGcsServer:
                         snap_out["map"]["tiles_meta"] = tiles_meta
                     if isinstance(snap_out.get("vision"), dict):
                         snap_out["vision"]["stream_fps"] = gcs._preview.stream_fps
+                    snap_out["system"] = gcs._get_pi_health()
                     self._send_json(HTTPStatus.OK, snap_out)
                     return
 

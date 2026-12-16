@@ -26,6 +26,7 @@ import queue
 import re
 import threading
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
@@ -195,6 +196,7 @@ class MissionManager:
         self._last_track_pos: LocalPointNE | None = None
         self._total_distance_flown_m: float = 0.0
         self._max_distance_from_home_m: float = 0.0
+        self._flight_trail: deque[tuple[float, float]] = deque(maxlen=400)
 
         self._qr_scan_in_progress = False
         self._qr_attempts = 0
@@ -690,6 +692,16 @@ class MissionManager:
 
         yaw_deg = math.degrees(att.yaw_rad) % 360.0 if att is not None else (pos.heading_deg if pos else None)
         alt_m = self._current_alt_m(snap)
+        climb_rate_mps: float | None = None
+        if pos is not None:
+            if pos.vd_mps is not None:
+                climb_rate_mps = -pos.vd_mps
+            elif pos.global_vz_mps is not None:
+                climb_rate_mps = -pos.global_vz_mps
+        if self._state in {MissionState.BOX_DETECTED, MissionState.TARGET_ALIGNMENT, MissionState.QR_SCANNING}:
+            target_alt_m = self._settings.mission.qr_scan_altitude_m or self._settings.navigation.search_altitude_m
+        else:
+            target_alt_m = self._settings.navigation.search_altitude_m
         ground_speed = (
             math.hypot(pos.vn_mps, pos.ve_mps)
             if (pos is not None and pos.vn_mps is not None and pos.ve_mps is not None)
@@ -737,6 +749,22 @@ class MissionManager:
             target_box_ne = self._target_box_ne
             target_approach_ne = self._target_approach_ne
             box_coord_locked = self._box_coord_locked
+            flight_trail_payload = [[pt[0], pt[1]] for pt in self._flight_trail]
+            cur_ne_pt = (
+                LocalPointNE(pos.north_m, pos.east_m)
+                if (pos is not None and pos.north_m is not None and pos.east_m is not None)
+                else None
+            )
+            distance_to_box_m = (
+                round(distance_ne_m(cur_ne_pt, target_box_ne), 2)
+                if (cur_ne_pt is not None and target_box_ne is not None)
+                else None
+            )
+            distance_to_fence_m = (
+                round(bm.signed_margin_distance_m(cur_ne_pt.north_m, cur_ne_pt.east_m), 2)
+                if (bm is not None and cur_ne_pt is not None)
+                else None
+            )
 
             if bm is not None:
                 if bm.shape == "circle":
@@ -832,6 +860,14 @@ class MissionManager:
             if self._search_start_mono is not None
             else 0.0
         )
+        max_search_t = self._settings.navigation.max_search_time_s
+        time_remaining_s = round(max(0.0, max_search_t - search_elapsed_s), 1) if max_search_t is not None else None
+        batt_cells = self._settings.safety.battery_cells
+        per_cell_v = (
+            round(bat.voltage_v / batt_cells, 2)
+            if (bat is not None and bat.voltage_v is not None and batt_cells is not None and batt_cells > 0)
+            else None
+        )
 
         # Indoor & outdoor pre-arm flight readiness checklist (strictly read-only, RC-only arming)
         hb_ok = (
@@ -897,8 +933,11 @@ class MissionManager:
                 "distance_from_home_m": dist_from_home_m,
                 "max_distance_from_home_m": round(self._max_distance_from_home_m, 2),
                 "total_distance_flown_m": round(self._total_distance_flown_m, 2),
+                "distance_to_box_m": distance_to_box_m,
+                "distance_to_fence_m": distance_to_fence_m,
                 "search_elapsed_s": search_elapsed_s,
-                "max_search_time_s": self._settings.navigation.max_search_time_s,
+                "max_search_time_s": max_search_t,
+                "time_remaining_s": time_remaining_s,
             },
             "readiness": {
                 "heartbeat_ok": hb_ok,
@@ -961,6 +1000,8 @@ class MissionManager:
                     "lat_deg": pos.lat_deg if pos else None,
                     "lon_deg": pos.lon_deg if pos else None,
                     "relative_alt_m": round(alt_m, 2) if alt_m is not None else None,
+                    "climb_rate_mps": round(climb_rate_mps, 2) if climb_rate_mps is not None else None,
+                    "target_alt_m": round(target_alt_m, 2) if target_alt_m is not None else None,
                     "north_m": round(pos.north_m, 2) if (pos and pos.north_m is not None) else None,
                     "east_m": round(pos.east_m, 2) if (pos and pos.east_m is not None) else None,
                     "yaw_deg": round(yaw_deg, 1) if yaw_deg is not None else None,
@@ -968,8 +1009,11 @@ class MissionManager:
                 },
                 "battery": {
                     "voltage_v": round(bat.voltage_v, 2) if (bat and bat.voltage_v is not None) else None,
+                    "per_cell_v": per_cell_v,
+                    "cells": batt_cells,
                     "remaining_pct": bat.remaining_pct if bat else None,
                     "reserve_v": self._settings.safety.min_battery_voltage_v,
+                    "reserve_cell_v": self._settings.safety.battery_reserve_cell_v,
                 },
                 "ekf_ok": (ekf.attitude_ok and ekf.pos_horiz_abs_ok) if ekf else None,
                 "prearm_warning": prearm_warning,
@@ -1034,6 +1078,7 @@ class MissionManager:
                     if target_approach_ne is not None
                     else None
                 ),
+                "flight_trail": flight_trail_payload,
                 "geofence_editable": geofence_editable,
             },
             "allowed_commands": {
@@ -1354,6 +1399,9 @@ class MissionManager:
         self._last_track_pos = self._home_pos
         self._total_distance_flown_m = 0.0
         self._max_distance_from_home_m = 0.0
+        with self._nav_lock:
+            self._flight_trail.clear()
+            self._flight_trail.append((round(pos.north_m, 2), round(pos.east_m, 2)))
         self._search_start_mono = now_mono
         self._clear_box_target_lock()
         self._box_tracker.reset()
@@ -1382,6 +1430,14 @@ class MissionManager:
             home_d = distance_ne_m(self._home_pos, cur)
             if home_d > self._max_distance_from_home_m:
                 self._max_distance_from_home_m = home_d
+        with self._nav_lock:
+            if not self._flight_trail:
+                self._flight_trail.append((round(cur.north_m, 2), round(cur.east_m, 2)))
+            else:
+                last_n, last_e = self._flight_trail[-1]
+                trail_step = math.hypot(cur.north_m - last_n, cur.east_m - last_e)
+                if 0.5 <= trail_step <= 25.0:
+                    self._flight_trail.append((round(cur.north_m, 2), round(cur.east_m, 2)))
 
     def _clear_box_target_lock(self) -> None:
         with self._nav_lock:
