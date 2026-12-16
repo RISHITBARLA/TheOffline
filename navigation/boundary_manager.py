@@ -13,9 +13,9 @@ artifacts on sharp or concave corners.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 from core.config_loader import ConfigError, load_json_file
 from navigation.geo import GeoOrigin, LocalPointNE, gps_to_local_ne, validate_lat_lon
@@ -33,6 +33,7 @@ class BoundaryDefinition:
     polygon_vertices_gps: tuple[tuple[float, float], ...] = ()
     circle_center_gps: tuple[float, float] | None = None
     circle_radius_m: float | None = None
+    grid_meta: dict[str, Any] | None = field(default=None, compare=False)
 
 
 def load_boundary_definition(path: str | Path = "config/boundary.json") -> BoundaryDefinition:
@@ -67,7 +68,9 @@ def load_boundary_definition(path: str | Path = "config/boundary.json") -> Bound
             verts.pop()
         if len(verts) < 3:
             raise ConfigError(f"'{path}' -> polygon requires at least 3 distinct vertices.")
-        return BoundaryDefinition(shape="polygon", polygon_vertices_gps=tuple(verts))
+        raw_grid = raw.get("grid_meta")
+        grid_meta = raw_grid if isinstance(raw_grid, dict) else None
+        return BoundaryDefinition(shape="polygon", polygon_vertices_gps=tuple(verts), grid_meta=grid_meta)
 
     circle_obj = raw.get("circle")
     if not isinstance(circle_obj, dict):
@@ -189,6 +192,8 @@ class BoundaryManager:
                 )
             self._vertices_ne: tuple[LocalPointNE, ...] = ()
             self._safe_anchor = self._circle_center_ne
+            self._safe_preview_step_m = 0.0
+            self._safe_preview_points_ne: tuple[tuple[float, float], ...] = ()
         else:
             verts_gps = definition.polygon_vertices_gps
             if origin is None:
@@ -205,6 +210,7 @@ class BoundaryManager:
             self._outer_radius_m = 0.0
             self._safe_radius_m = 0.0
             self._safe_anchor = self._find_interior_safe_anchor()
+            self._safe_preview_step_m, self._safe_preview_points_ne = self._compute_safe_preview_grid()
 
     @property
     def shape(self) -> str:
@@ -250,6 +256,30 @@ class BoundaryManager:
     def safe_anchor(self) -> LocalPointNE:
         """Return a deep-interior safe anchor point inside the boundary."""
         return self._safe_anchor
+
+    def safe_preview_grid(self) -> tuple[float, tuple[tuple[float, float], ...]]:
+        """Return ``(cell_step_m, interior_safe_centers_ne)`` for UI safe-margin rendering."""
+        return (self._safe_preview_step_m, self._safe_preview_points_ne)
+
+    def _compute_safe_preview_grid(self) -> tuple[float, tuple[tuple[float, float], ...]]:
+        ns = [v.north_m for v in self._vertices_ne]
+        es = [v.east_m for v in self._vertices_ne]
+        min_n, max_n = min(ns), max(ns)
+        min_e, max_e = min(es), max(es)
+        span = max(max_n - min_n, max_e - min_e, 1.0)
+        step = max(1.0, round(span / 24.0, 2))
+        pts: list[tuple[float, float]] = []
+        n = min_n + 0.5 * step
+        while n <= max_n:
+            e = min_e + 0.5 * step
+            while e <= max_e:
+                if point_in_polygon(n, e, self._vertices_ne):
+                    d_edge = distance_to_polygon_edges_m(n, e, self._vertices_ne)
+                    if d_edge >= self._margin_m - 1e-6:
+                        pts.append((round(n, 2), round(e, 2)))
+                e += step
+            n += step
+        return (step, tuple(pts))
 
     def _find_interior_safe_anchor(self) -> LocalPointNE:
         """Find a point guaranteed inside the safe polygon region or raise BoundaryError."""

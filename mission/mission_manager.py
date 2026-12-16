@@ -60,6 +60,7 @@ from navigation.geo import (
     distance_ne_m,
     estimate_ekf_origin,
 )
+from navigation.grid_geofence import grid_cells_to_boundary_definition
 from navigation.search_planner import SearchOutcome, SearchPlanStatus, SearchPlanner, validate_navigation_ready
 from vision.box_detection import (
     BoxConfirmationTracker,
@@ -418,7 +419,7 @@ class MissionManager:
 
         if origin is not None:
             chosen_origin = origin
-            ekf_aligned = True
+            ekf_aligned = bool(origin.lat_deg != 0.0 or origin.lon_deg != 0.0)
         else:
             est_origin, ekf_aligned = self._current_ekf_origin_from_snapshot(snap)
             if ekf_aligned:
@@ -464,6 +465,8 @@ class MissionManager:
                     },
                     "circle": {"center_lat": None, "center_lon": None, "radius_m": None},
                 }
+                if definition.grid_meta is not None:
+                    out_obj["grid_meta"] = definition.grid_meta
             atomic_write_bytes(
                 self._settings.project.boundary_config,
                 (json.dumps(out_obj, indent=2) + "\n").encode("utf-8"),
@@ -783,7 +786,13 @@ class MissionManager:
                 if (bm is not None and cur_ne_pt is not None)
                 else None
             )
+            drone_inside_safe: bool | None = (
+                bm.is_inside_safe(cur_ne_pt.north_m, cur_ne_pt.east_m)
+                if (bm is not None and cur_ne_pt is not None)
+                else None
+            )
 
+            safe_preview_payload: dict[str, Any] | None = None
             if bm is not None:
                 if bm.shape == "circle":
                     boundary_payload: dict[str, Any] | None = {
@@ -798,6 +807,12 @@ class MissionManager:
                         "shape": "polygon",
                         "vertices_ne": [[round(p.north_m, 2), round(p.east_m, 2)] for p in bm.local_vertices],
                         "vertices_gps": [list(v) for v in bm.definition.polygon_vertices_gps],
+                        "grid_meta": bm.definition.grid_meta,
+                    }
+                    step_prev, pts_prev = bm.safe_preview_grid()
+                    safe_preview_payload = {
+                        "step_m": step_prev,
+                        "points_ne": [[n, e] for n, e in pts_prev],
                     }
                 origin_payload: dict[str, float] | None = {
                     "lat_deg": bm.origin.lat_deg,
@@ -1130,10 +1145,12 @@ class MissionManager:
                     else None
                 ),
                 "flight_trail": flight_trail_payload,
+                "safe_preview": safe_preview_payload,
+                "drone_inside_safe": drone_inside_safe,
                 "geofence_editable": geofence_editable,
             },
             "allowed_commands": {
-                "start_mission": self._state == MissionState.AWAIT_START and required_fresh_ok,
+                "start_mission": self._state == MissionState.AWAIT_START and required_fresh_ok and (drone_inside_safe is not False),
                 "hold": self._state in (ACTIVE_GUIDED_STATES - {MissionState.RETURN_OR_LAND}) and not self._remote_hold_active,
                 "resume": self._state in (ACTIVE_GUIDED_STATES - {MissionState.RETURN_OR_LAND}) and self._remote_hold_active,
                 "return_guided": self._state in ACTIVE_GUIDED_STATES,
@@ -1387,7 +1404,16 @@ class MissionManager:
         if not self._boundary_ekf_aligned and self._boundary is not None:
             ekf_origin, aligned = self._current_ekf_origin_from_snapshot(snap)
             if aligned:
-                ok, _ = self.update_boundary_disarmed(self._boundary.definition, origin=ekf_origin, save_to_disk=False)
+                bdef = self._boundary.definition
+                gm = bdef.grid_meta
+                if (
+                    gm is not None
+                    and gm.get("origin_gps") == [0.0, 0.0]
+                    and isinstance(gm.get("cells"), list)
+                    and isinstance(gm.get("cell_size_m"), (int, float))
+                ):
+                    bdef = grid_cells_to_boundary_definition(gm["cells"], float(gm["cell_size_m"]), ekf_origin)
+                ok, _ = self.update_boundary_disarmed(bdef, origin=ekf_origin, save_to_disk=True)
                 if not ok:
                     return
 
@@ -1449,6 +1475,19 @@ class MissionManager:
             LOGGER.warning(
                 "Rejected start button event: requires GUIDED mode, altitude >= %.1fm, and valid local position.",
                 min_alt,
+            )
+            return
+
+        if self._boundary is not None and not self._boundary.is_inside_safe(pos.north_m, pos.east_m):
+            margin_d = self._boundary.signed_margin_distance_m(pos.north_m, pos.east_m)
+            self._status_reason = (
+                f"Start Mission blocked: drone is outside safe geofence area (margin={margin_d:.2f}m)."
+            )
+            LOGGER.warning(
+                "Rejected start event: drone at (%.2f, %.2f) is outside safe geofence area (margin=%.2fm).",
+                pos.north_m,
+                pos.east_m,
+                margin_d,
             )
             return
 

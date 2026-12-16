@@ -760,12 +760,29 @@ _INDEX_HTML = """<!doctype html>
             <div id="planInfo" class="status-msg mono">Plan: not configured | GPS: waiting for satellite fix...</div>
 
             <div class="sub-tabs">
-              <button id="tabCircle" class="tab-btn active" onclick="selectTab('circle')">1. Circle (Lat/Lon + Radius/Dia)</button>
-              <button id="tabPoly" class="tab-btn" onclick="selectTab('poly')">2. Polygon (4+ Lat/Lon Edges)</button>
-              <button id="tabGrid" class="tab-btn" onclick="selectTab('grid')">3. Clickable Map Grid</button>
+              <button id="tabGridCells" class="tab-btn active" onclick="selectTab('grid_cells')">1. Grid Cells (5m / 10m)</button>
+              <button id="tabCircle" class="tab-btn" onclick="selectTab('circle')">2. Circle (Lat/Lon + Radius/Dia)</button>
+              <button id="tabPoly" class="tab-btn" onclick="selectTab('poly')">3. Polygon (4+ Lat/Lon Edges)</button>
+              <button id="tabGrid" class="tab-btn" onclick="selectTab('grid')">4. Clickable Map Grid</button>
             </div>
 
-            <div id="panelCircle" class="form-panel active">
+            <div id="panelGridCells" class="form-panel active">
+              <div class="form-grid">
+                <label>Grid Cell Size
+                  <select id="gridCellSize" onchange="changeGridCellSize(this.value)">
+                    <option value="5" selected>5 m x 5 m Cells (Default)</option>
+                    <option value="10">10 m x 10 m Cells</option>
+                  </select>
+                </label>
+                <div class="btn-row" style="align-self:end;">
+                  <button class="btn-sec btn-sm" onclick="clearGridCells()">Clear Grid</button>
+                  <button id="btnSaveGridCells" class="btn-ret btn-sm" onclick="submitGridCells()">Save Grid Geofence</button>
+                </div>
+              </div>
+              <div id="gridCellsInfo" class="status-msg mono">Tap or drag on the map above to paint one hole-free connected region (works with or without tiles).</div>
+            </div>
+
+            <div id="panelCircle" class="form-panel">
               <div class="form-grid">
                 <label>Center Lat <input id="cLat" type="number" step="any" placeholder="17.2830574"></label>
                 <label>Center Lon <input id="cLon" type="number" step="any" placeholder="78.5529811"></label>
@@ -892,9 +909,13 @@ _INDEX_HTML = """<!doctype html>
   <script>
     let latestState = null;
     let activeMainTab = 'map';
-    let activeTab = 'circle';
+    let activeTab = 'grid_cells';
     let mapCenterMode = 'auto'; // 'auto' | 'drone' | 'field'
     let gridDraftPoints = [];
+    let gridCellSizeM = 5;
+    let selectedGridCells = new Map(); // key "r,c" -> [r, c]
+    let gridCellsLoadedOnce = false;
+    let gridDragMode = null; // 'paint' | 'erase' | null
     let hoverNE = null;
     let cfgPopulatedOnce = false;
     const tileCache = new Map();
@@ -928,10 +949,15 @@ _INDEX_HTML = """<!doctype html>
 
     function selectTab(name) {
       activeTab = name;
-      ['circle', 'poly', 'grid'].forEach(t => {
-        const cap = t.charAt(0).toUpperCase() + t.slice(1);
-        document.getElementById('tab' + cap).classList.toggle('active', t === name);
-        document.getElementById('panel' + cap).classList.toggle('active', t === name);
+      const tabMap = {
+        grid_cells: ['tabGridCells', 'panelGridCells'],
+        circle: ['tabCircle', 'panelCircle'],
+        poly: ['tabPoly', 'panelPoly'],
+        grid: ['tabGrid', 'panelGrid'],
+      };
+      Object.entries(tabMap).forEach(([k, ids]) => {
+        document.getElementById(ids[0]).classList.toggle('active', k === name);
+        document.getElementById(ids[1]).classList.toggle('active', k === name);
       });
       drawMap();
     }
@@ -987,7 +1013,7 @@ _INDEX_HTML = """<!doctype html>
     function activeViewCenterNE() {
       const m = latestState && latestState.map;
       if (!m || !m.drone_ne) return [0.0, 0.0];
-      if (activeTab === 'grid' && mapCenterMode === 'auto') return [0.0, 0.0];
+      if ((activeTab === 'grid' || activeTab === 'grid_cells') && mapCenterMode === 'auto') return [0.0, 0.0];
       if (mapCenterMode === 'field') return [0.0, 0.0];
       const armed = Boolean(latestState && latestState.telemetry && latestState.telemetry.armed);
       if (mapCenterMode === 'drone' || (mapCenterMode === 'auto' && armed)) {
@@ -1318,6 +1344,123 @@ _INDEX_HTML = """<!doctype html>
       }
     }
 
+    function cellKey(r, c) { return `${r},${c}`; }
+
+    function cellFromNE(northM, eastM) {
+      const s = Math.max(1, Number(gridCellSizeM) || 5);
+      return [Math.floor(northM / s), Math.floor(eastM / s)];
+    }
+
+    function changeGridCellSize(val) {
+      const next = Number(val) === 10 ? 10 : 5;
+      if (next !== gridCellSizeM) {
+        gridCellSizeM = next;
+        selectedGridCells.clear();
+        validateGridCellsClient();
+        drawMap();
+      }
+    }
+
+    function clearGridCells() {
+      selectedGridCells.clear();
+      validateGridCellsClient();
+      drawMap();
+    }
+
+    function validateGridCellsClient() {
+      const infoEl = document.getElementById('gridCellsInfo');
+      if (selectedGridCells.size === 0) {
+        infoEl.textContent = `Grid (${gridCellSizeM}m cells): Tap or drag on map to select cells (0 selected).`;
+        infoEl.style.color = '#8ea4bc';
+        return { ok: false, reason: 'Grid selection is empty.' };
+      }
+      const cells = Array.from(selectedGridCells.values());
+      const startKey = cellKey(cells[0][0], cells[0][1]);
+      const visited = new Set([startKey]);
+      const q = [cells[0]];
+      while (q.length > 0) {
+        const [r, c] = q.shift();
+        for (const [nr, nc] of [[r - 1, c], [r + 1, c], [r, c - 1], [r, c + 1]]) {
+          const nk = cellKey(nr, nc);
+          if (selectedGridCells.has(nk) && !visited.has(nk)) {
+            visited.add(nk);
+            q.push([nr, nc]);
+          }
+        }
+      }
+      if (visited.size !== selectedGridCells.size) {
+        infoEl.textContent = `Invalid grid (${selectedGridCells.size} cells): Disconnected regions detected; select ONE single connected area.`;
+        infoEl.style.color = '#fca5a5';
+        return { ok: false, reason: 'Disconnected regions.' };
+      }
+      let minR = Infinity, maxR = -Infinity, minC = Infinity, maxC = -Infinity;
+      for (const [r, c] of cells) {
+        if (r < minR) minR = r; if (r > maxR) maxR = r;
+        if (c < minC) minC = c; if (c > maxC) maxC = c;
+      }
+      minR -= 1; maxR += 1; minC -= 1; maxC += 1;
+      const exterior = new Set([cellKey(minR, minC)]);
+      const eq = [[minR, minC]];
+      while (eq.length > 0) {
+        const [r, c] = eq.shift();
+        for (const [nr, nc] of [[r - 1, c], [r + 1, c], [r, c - 1], [r, c + 1]]) {
+          if (nr < minR || nr > maxR || nc < minC || nc > maxC) continue;
+          const nk = cellKey(nr, nc);
+          if (selectedGridCells.has(nk) || exterior.has(nk)) continue;
+          exterior.add(nk);
+          eq.push([nr, nc]);
+        }
+      }
+      for (let r = minR + 1; r < maxR; r++) {
+        for (let c = minC + 1; c < maxC; c++) {
+          const k = cellKey(r, c);
+          if (!selectedGridCells.has(k) && !exterior.has(k)) {
+            infoEl.textContent = `Invalid grid (${selectedGridCells.size} cells): Contains an interior hole; fill enclosed cells.`;
+            infoEl.style.color = '#fca5a5';
+            return { ok: false, reason: 'Contains an interior hole.' };
+          }
+        }
+      }
+      for (let vr = minR + 1; vr <= maxR; vr++) {
+        for (let vc = minC + 1; vc <= maxC; vc++) {
+          const bl = selectedGridCells.has(cellKey(vr - 1, vc - 1));
+          const br = selectedGridCells.has(cellKey(vr - 1, vc));
+          const tl = selectedGridCells.has(cellKey(vr, vc - 1));
+          const tr = selectedGridCells.has(cellKey(vr, vc));
+          if ((bl && tr && !br && !tl) || (br && tl && !bl && !tr)) {
+            infoEl.textContent = `Invalid grid (${selectedGridCells.size} cells): Diagonal pinch corner; add adjacent cell to connect edge-to-edge.`;
+            infoEl.style.color = '#fca5a5';
+            return { ok: false, reason: 'Diagonal pinch corner.' };
+          }
+        }
+      }
+      const areaM2 = selectedGridCells.size * gridCellSizeM * gridCellSizeM;
+      infoEl.textContent = `Valid connected hole-free grid: ${selectedGridCells.size} x ${gridCellSizeM}m cells (~${areaM2} m²). Click Save Grid Geofence.`;
+      infoEl.style.color = '#86efac';
+      return { ok: true };
+    }
+
+    function submitGridCells() {
+      const check = validateGridCellsClient();
+      const st = document.getElementById('fenceStatus');
+      if (!check.ok) {
+        st.textContent = check.reason;
+        st.style.color = '#fca5a5';
+        return;
+      }
+      const gpsRef = activeGpsReference();
+      const body = {
+        shape: 'grid_cells',
+        cell_size_m: gridCellSizeM,
+        cells: Array.from(selectedGridCells.values()),
+      };
+      if (gpsRef) {
+        body.origin_lat = gpsRef.lat;
+        body.origin_lon = gpsRef.lon;
+      }
+      postGeofence(body);
+    }
+
     function undoGridPoint() { gridDraftPoints.pop(); updateGridDraftText(); drawMap(); }
     function clearGridDraft() { gridDraftPoints = []; updateGridDraftText(); drawMap(); }
     function updateGridDraftText() {
@@ -1330,8 +1473,10 @@ _INDEX_HTML = """<!doctype html>
     const ctx = canvas.getContext('2d');
     function canvasToNE(evt) {
       const rect = canvas.getBoundingClientRect();
-      const px = (evt.clientX - rect.left) * (canvas.width / rect.width);
-      const py = (evt.clientY - rect.top) * (canvas.height / rect.height);
+      const clientX = evt.touches && evt.touches[0] ? evt.touches[0].clientX : evt.clientX;
+      const clientY = evt.touches && evt.touches[0] ? evt.touches[0].clientY : evt.clientY;
+      const px = (clientX - rect.left) * (canvas.width / rect.width);
+      const py = (clientY - rect.top) * (canvas.height / rect.height);
       const halfM = parseFloat(document.getElementById('mapZoom').value) || 60;
       const scale = (Math.min(canvas.width, canvas.height) / 2 - 22) / halfM;
       const cx = canvas.width / 2;
@@ -1341,10 +1486,51 @@ _INDEX_HTML = """<!doctype html>
       const north = vn + (cy - py) / scale;
       return [north, east];
     }
-    canvas.addEventListener('mousemove', evt => {
-      hoverNE = canvasToNE(evt);
+    function applyGridCellBrush(ne, mode) {
+      const [r, c] = cellFromNE(ne[0], ne[1]);
+      const k = cellKey(r, c);
+      if (mode === 'paint') selectedGridCells.set(k, [r, c]);
+      else if (mode === 'erase') selectedGridCells.delete(k);
+      validateGridCellsClient();
+    }
+    canvas.addEventListener('mousedown', evt => {
+      if (activeTab !== 'grid_cells') return;
+      const canEdit = !latestState || !latestState.allowed_commands || latestState.allowed_commands.set_geofence;
+      if (!canEdit) return;
+      const ne = canvasToNE(evt);
+      const [r, c] = cellFromNE(ne[0], ne[1]);
+      gridDragMode = selectedGridCells.has(cellKey(r, c)) ? 'erase' : 'paint';
+      applyGridCellBrush(ne, gridDragMode);
       drawMap();
     });
+    window.addEventListener('mouseup', () => { gridDragMode = null; });
+    canvas.addEventListener('mousemove', evt => {
+      hoverNE = canvasToNE(evt);
+      if (activeTab === 'grid_cells' && gridDragMode) {
+        applyGridCellBrush(hoverNE, gridDragMode);
+      }
+      drawMap();
+    });
+    canvas.addEventListener('touchstart', evt => {
+      if (activeTab !== 'grid_cells') return;
+      const canEdit = !latestState || !latestState.allowed_commands || latestState.allowed_commands.set_geofence;
+      if (!canEdit) return;
+      evt.preventDefault();
+      const ne = canvasToNE(evt);
+      hoverNE = ne;
+      const [r, c] = cellFromNE(ne[0], ne[1]);
+      gridDragMode = selectedGridCells.has(cellKey(r, c)) ? 'erase' : 'paint';
+      applyGridCellBrush(ne, gridDragMode);
+      drawMap();
+    }, {passive: false});
+    canvas.addEventListener('touchmove', evt => {
+      if (activeTab !== 'grid_cells' || !gridDragMode) return;
+      evt.preventDefault();
+      hoverNE = canvasToNE(evt);
+      applyGridCellBrush(hoverNE, gridDragMode);
+      drawMap();
+    }, {passive: false});
+    window.addEventListener('touchend', () => { gridDragMode = null; });
     canvas.addEventListener('click', evt => {
       if (activeTab !== 'grid') return;
       const canEdit = latestState && latestState.allowed_commands && latestState.allowed_commands.set_geofence;
@@ -1465,6 +1651,41 @@ _INDEX_HTML = """<!doctype html>
         ctx.restore();
       }
 
+      // Interactive 5m/10m grid cell overlay (works with or without tiles and before GPS/mdata)
+      if (activeTab === 'grid_cells') {
+        const s = Math.max(1, Number(gridCellSizeM) || 5);
+        const gsMinE = Math.floor((viewE - halfM * 1.6) / s) * s;
+        const gsMaxE = Math.ceil((viewE + halfM * 1.6) / s) * s;
+        const gsMinN = Math.floor((viewN - halfM * 1.3) / s) * s;
+        const gsMaxN = Math.ceil((viewN + halfM * 1.3) / s) * s;
+        ctx.strokeStyle = tilesDrawn > 0 ? 'rgba(56, 189, 248, 0.24)' : 'rgba(56, 189, 248, 0.14)';
+        ctx.lineWidth = 1;
+        for (let e = gsMinE; e <= gsMaxE; e += s) {
+          const [gx] = toPx(0, e);
+          ctx.beginPath(); ctx.moveTo(gx, 0); ctx.lineTo(gx, h); ctx.stroke();
+        }
+        for (let n = gsMinN; n <= gsMaxN; n += s) {
+          const [, gy] = toPx(n, 0);
+          ctx.beginPath(); ctx.moveTo(0, gy); ctx.lineTo(w, gy); ctx.stroke();
+        }
+        const cellBoxPx = s * scale;
+        for (const [r, c] of selectedGridCells.values()) {
+          const [tlx, tly] = toPx((r + 1) * s, c * s);
+          ctx.fillStyle = 'rgba(56, 189, 248, 0.30)';
+          ctx.fillRect(tlx, tly, cellBoxPx, cellBoxPx);
+          ctx.strokeStyle = '#38bdf8';
+          ctx.lineWidth = 1.3;
+          ctx.strokeRect(tlx, tly, cellBoxPx, cellBoxPx);
+        }
+        if (hoverNE) {
+          const [hr, hc] = cellFromNE(hoverNE[0], hoverNE[1]);
+          const [hx, hy] = toPx((hr + 1) * s, hc * s);
+          ctx.strokeStyle = '#fbbf24';
+          ctx.lineWidth = 1.5;
+          ctx.strokeRect(hx, hy, cellBoxPx, cellBoxPx);
+        }
+      }
+
       if (mdata) {
         // Coverage grid cells
         const cellPx = Math.max(2, (mdata.cell_size_m || 1.0) * scale);
@@ -1472,6 +1693,16 @@ _INDEX_HTML = """<!doctype html>
           const [px, py] = toPx(cn, ce);
           ctx.fillStyle = vis ? 'rgba(34,197,94,0.34)' : 'rgba(100,116,139,0.16)';
           ctx.fillRect(px - cellPx / 2, py - cellPx / 2, cellPx, cellPx);
+        }
+
+        // Safe inward area preview (2m inward margin)
+        if (mdata.safe_preview && Array.isArray(mdata.safe_preview.points_ne)) {
+          const spPx = Math.max(2, (mdata.safe_preview.step_m || 2.0) * scale);
+          ctx.fillStyle = 'rgba(245, 158, 11, 0.17)';
+          for (const [sn, se] of mdata.safe_preview.points_ne) {
+            const [spx, spy] = toPx(sn, se);
+            ctx.fillRect(spx - spPx / 2, spy - spPx / 2, spPx, spPx);
+          }
         }
 
         // Saved geofence boundary
@@ -2299,9 +2530,26 @@ _INDEX_HTML = """<!doctype html>
         const lockB = document.getElementById('fenceLockBadge');
         lockB.textContent = ac.set_geofence ? 'EDITABLE (DISARMED)' : 'LOCKED IN FLIGHT';
         lockB.className = 'pill ' + (ac.set_geofence ? 'good' : 'danger');
-        ['btnSaveCircle','btnSavePoly','btnSaveGrid','btnSaveFlightCfg','btnQuickGpsFence'].forEach(id => {
+        ['btnSaveCircle','btnSavePoly','btnSaveGrid','btnSaveGridCells','btnSaveFlightCfg','btnQuickGpsFence'].forEach(id => {
           document.getElementById(id).disabled = !ac.set_geofence;
         });
+        if (!gridCellsLoadedOnce && d.map && d.map.boundary && d.map.boundary.grid_meta) {
+          const gm = d.map.boundary.grid_meta;
+          gridCellsLoadedOnce = true;
+          if (gm.cell_size_m === 5 || gm.cell_size_m === 10) {
+            gridCellSizeM = gm.cell_size_m;
+            document.getElementById('gridCellSize').value = String(gm.cell_size_m);
+          }
+          if (Array.isArray(gm.cells)) {
+            selectedGridCells.clear();
+            gm.cells.forEach(pair => {
+              if (Array.isArray(pair) && pair.length === 2) {
+                selectedGridCells.set(cellKey(pair[0], pair[1]), [pair[0], pair[1]]);
+              }
+            });
+            validateGridCellsClient();
+          }
+        }
 
         const cfgLock = document.getElementById('cfgLockBadge');
         cfgLock.textContent = ac.set_geofence ? 'EDITABLE (DISARMED)' : 'LOCKED IN FLIGHT';

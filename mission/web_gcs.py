@@ -47,6 +47,7 @@ from mission.qr_payload_parser import QRPayloadParseError, QrRuleConfig, extract
 from mission.web_gcs_ui import _INDEX_HTML
 from navigation.boundary_manager import BoundaryDefinition, BoundaryError
 from navigation.geo import GeoOrigin, local_ne_to_gps, validate_lat_lon
+from navigation.grid_geofence import GridGeofenceError, grid_cells_to_boundary_definition
 from vision.recorder import RecordedFrameData, annotate_mission_frame
 
 LOGGER = logging.getLogger(__name__)
@@ -185,8 +186,22 @@ def parse_geofence_payload(
             raise ValueError("Grid polygon geofence requires at least 3 distinct corners.")
         return (BoundaryDefinition(shape="polygon", polygon_vertices_gps=tuple(gps_verts)), origin)
 
+    if shape == "grid_cells":
+        origin = _extract_grid_origin(payload, fallback_origin, allow_zero_origin=True)
+        raw_step = payload.get("cell_size_m", 5.0)
+        if isinstance(raw_step, bool) or not isinstance(raw_step, (int, float)) or not math.isfinite(float(raw_step)):
+            raise ValueError("Grid cell_size_m must be 5 or 10 metres.")
+        cell_size_m = float(raw_step)
+        if cell_size_m not in {5.0, 10.0}:
+            raise ValueError("Grid cell_size_m must be 5 or 10 metres.")
+        cells = payload.get("cells")
+        if not isinstance(cells, list):
+            raise ValueError("grid_cells requires a 'cells' list of [row, col] pairs.")
+        bdef = grid_cells_to_boundary_definition(cells, cell_size_m, origin)
+        return (bdef, origin)
+
     raise ValueError(
-        f"Unsupported geofence shape {shape!r}. Expected 'circle', 'polygon', 'grid_circle', or 'grid_polygon'."
+        f"Unsupported geofence shape {shape!r}. Expected 'grid_cells', 'circle', 'polygon', 'grid_circle', or 'grid_polygon'."
     )
 
 
@@ -202,7 +217,12 @@ def _resolve_radius_m(payload: Mapping[str, Any]) -> float:
     return float(rad)
 
 
-def _extract_grid_origin(payload: Mapping[str, Any], fallback_origin: GeoOrigin | None) -> GeoOrigin:
+def _extract_grid_origin(
+    payload: Mapping[str, Any],
+    fallback_origin: GeoOrigin | None,
+    *,
+    allow_zero_origin: bool = False,
+) -> GeoOrigin:
     olat = payload.get("origin_lat")
     olon = payload.get("origin_lon")
     if olat is not None and olon is not None:
@@ -211,6 +231,8 @@ def _extract_grid_origin(payload: Mapping[str, Any], fallback_origin: GeoOrigin 
         return GeoOrigin(float(olat), float(olon))
     if fallback_origin is not None and (fallback_origin.lat_deg != 0.0 or fallback_origin.lon_deg != 0.0):
         return fallback_origin
+    if allow_zero_origin:
+        return GeoOrigin(0.0, 0.0)
     raise ValueError(
         "Clickable grid requires valid reference GPS coordinates (wait for GPS lock or enter origin_lat/origin_lon)."
     )
@@ -748,18 +770,31 @@ class WebGcsServer:
                 if path == "/api/geofence":
                     try:
                         body = self._read_json_body()
-                        snap_map = gcs._manager.get_gcs_snapshot().get("map", {})
+                        snap_full = gcs._manager.get_gcs_snapshot()
+                        snap_map = snap_full.get("map", {})
                         orig_d = snap_map.get("origin")
-                        fallback_orig = (
-                            GeoOrigin(float(orig_d["lat_deg"]), float(orig_d["lon_deg"]))
-                            if isinstance(orig_d, dict) and orig_d.get("lat_deg") is not None
-                            else None
-                        )
+                        pos_d = snap_full.get("telemetry", {}).get("position", {})
+                        gps_d = snap_full.get("telemetry", {}).get("gps", {})
+                        tiles_meta = gcs._load_tiles_meta() or {}
+                        fallback_orig: GeoOrigin | None = None
+                        for lat_c, lon_c in (
+                            (orig_d.get("lat_deg"), orig_d.get("lon_deg")) if isinstance(orig_d, dict) else (None, None),
+                            (pos_d.get("lat_deg"), pos_d.get("lon_deg")) if isinstance(pos_d, dict) else (None, None),
+                            (gps_d.get("lat_deg"), gps_d.get("lon_deg")) if isinstance(gps_d, dict) else (None, None),
+                            (tiles_meta.get("center_lat"), tiles_meta.get("center_lon")),
+                        ):
+                            if (
+                                isinstance(lat_c, (int, float))
+                                and isinstance(lon_c, (int, float))
+                                and (float(lat_c) != 0.0 or float(lon_c) != 0.0)
+                            ):
+                                fallback_orig = GeoOrigin(float(lat_c), float(lon_c))
+                                break
                         bdef, explicit_orig = parse_geofence_payload(body, fallback_origin=fallback_orig)
                         ok, msg = gcs._manager.update_boundary_disarmed(bdef, origin=explicit_orig)
                         code = HTTPStatus.OK if ok else HTTPStatus.CONFLICT
                         self._send_json(code, {"ok": ok, "message": msg})
-                    except (ValueError, BoundaryError) as exc:
+                    except (ValueError, BoundaryError, GridGeofenceError) as exc:
                         self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                     except Exception as exc:
                         self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
