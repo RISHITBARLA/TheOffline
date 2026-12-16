@@ -1,13 +1,16 @@
 {
-  "input_size": 416,
-  "conf_threshold": 0.45,
+  "input_size": 320,
+  "input_height": 256,
+  "input_width": 320,
+  "conf_threshold": 0.35,
   "iou_threshold": 0.45,
   "box_class_ids": [
     0
   ],
   "a3_class_ids": [],
   "allow_standalone_a3": false,
-  "ncnn_threads": 2,
+  "ncnn_threads": 3,
+  "ncnn_fp16": true,
   "input_blob": "in0",
   "output_blob": "out0",
   "min_box_side_px": null,

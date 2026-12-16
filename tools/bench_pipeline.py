@@ -250,6 +250,9 @@ def run_benchmark(
             t.join(timeout=2.0)
         if camera is not None:
             camera.close()
+        close_det = getattr(detector, "close", None)
+        if callable(close_det):
+            close_det()
 
     cpu1 = _read_proc_cpu_ticks()
     cpu_pct: float | None = None

@@ -109,19 +109,19 @@ def parse_openimages_validation_csv(
             label = row["LabelName"]
             if label == BOX_MID:
                 all_box_image_ids.add(img_id)
-                if row.get("IsGroupOf") == "1" or row.get("IsDepiction") == "1" or row.get("IsInside") == "1":
+                if row.get("IsGroupOf") == "1" or row.get("IsDepiction") == "1":
                     continue
                 x0, x1 = float(row["XMin"]), float(row["XMax"])
                 y0, y1 = float(row["YMin"]), float(row["YMax"])
                 w, h = x1 - x0, y1 - y0
-                if 0.04 <= w <= 0.88 and 0.04 <= h <= 0.88 and (w * h) >= 0.004:
+                if 0.03 <= w <= 0.94 and 0.03 <= h <= 0.94 and (w * h) >= 0.003:
                     clean_boxes[img_id].append((0.5 * (x0 + x1), 0.5 * (y0 + y1), w, h))
             elif label in HARD_NEG_MIDS:
                 neg_candidates.add(img_id)
 
-    # Keep images with 1..4 clean box instances (matching target search scenes, avoiding 20-box piles)
+    # Keep images with 1..6 clean box instances
     filtered_pos_ids = sorted(
-        img_id for img_id, boxes in clean_boxes.items() if 1 <= len(boxes) <= 4
+        img_id for img_id, boxes in clean_boxes.items() if 1 <= len(boxes) <= 6
     )
     filtered_neg_ids = sorted(neg_candidates - all_box_image_ids)
 
@@ -426,6 +426,248 @@ def _render_nadir_box(
     return (bx0, by0, bx1 - bx0, by1 - by0)
 
 
+def _render_oblique_3d_box(
+    bg: Any,
+    cx: float,
+    cy: float,
+    box_w_px: float,
+    box_d_px: float,
+    box_h_px: float,
+    yaw_deg: float,
+    pitch_deg: float,
+    base_bgr: tuple[int, int, int],
+    rng: random.Random,
+    with_qr: bool,
+    with_markings: bool,
+) -> tuple[int, int, int, int]:
+    """Render a realistic 3D perspective cardboard box seen from a ~35-55 deg pitched camera.
+
+    Draws true 3D top + front + visible side faces with directional shading, corrugated
+    grain, packing tape seam, faint printed logo/lines, optional perspective-warped top QR
+    sheet, and ground contact shadow. Returns tight outer ``(x, y, w, h)`` bbox.
+    """
+    h_img, w_img = bg.shape[:2]
+    hw, hd, hh = 0.5 * box_w_px, 0.5 * box_d_px, 0.5 * box_h_px
+    # 8 corners in box frame (x=right, y=depth-forward, z=up)
+    corners_3d = np.array(
+        [
+            [-hw, -hd, -hh],  # 0: bottom front-left
+            [+hw, -hd, -hh],  # 1: bottom front-right
+            [+hw, +hd, -hh],  # 2: bottom back-right
+            [-hw, +hd, -hh],  # 3: bottom back-left
+            [-hw, -hd, +hh],  # 4: top front-left
+            [+hw, -hd, +hh],  # 5: top front-right
+            [+hw, +hd, +hh],  # 6: top back-right
+            [-hw, +hd, +hh],  # 7: top back-left
+        ],
+        dtype=np.float32,
+    )
+    yaw_r = math.radians(yaw_deg)
+    cy_r, sy_r = math.cos(yaw_r), math.sin(yaw_r)
+    rot_z = np.array([[cy_r, -sy_r, 0.0], [sy_r, cy_r, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+    pts_w = corners_3d @ rot_z.T
+
+    # Camera pitched down by `pitch_deg` from horizontal (45 deg = looking 45 deg down)
+    el_r = math.radians(pitch_deg)
+    cel, sel = math.cos(el_r), math.sin(el_r)
+    cam_dist = max(240.0, max(box_w_px, box_d_px, box_h_px) * rng.uniform(3.2, 6.5))
+    f_len = cam_dist
+
+    # Project onto 2D camera plane: right=X, depth=Y*cos(el)-Z*sin(el)+dist, down=-Y*sin(el)-Z*cos(el)
+    px_x = pts_w[:, 0]
+    px_depth = pts_w[:, 1] * cel - pts_w[:, 2] * sel + cam_dist
+    px_down = -(pts_w[:, 1] * sel + pts_w[:, 2] * cel)
+    scale = f_len / np.maximum(20.0, px_depth)
+    pts_2d = np.stack([cx + px_x * scale, cy + px_down * scale], axis=1)
+
+    # Soft ground contact shadow under bottom polygon (0,1,2,3)
+    bot_poly = np.round(pts_2d[[0, 1, 2, 3]]).astype(np.int32)
+    sh_off = np.array([[int(rng.uniform(-0.14, 0.14) * box_w_px), int(rng.uniform(0.04, 0.16) * box_h_px)]], dtype=np.int32)
+    sh_mask = np.zeros((h_img, w_img), dtype=np.uint8)
+    cv2.fillConvexPoly(sh_mask, bot_poly + sh_off, 255)
+    sh_mask = cv2.GaussianBlur(sh_mask, (15, 15), 0)
+    sh_alpha = (sh_mask.astype(np.float32) / 255.0) * rng.uniform(0.28, 0.52)
+    bg[:] = np.clip(bg.astype(np.float32) * (1.0 - sh_alpha[..., None]), 0, 255).astype(np.uint8)
+
+    # Candidate faces: (indices, outward normal in local box frame, shade multiplier)
+    faces = [
+        ([0, 1, 5, 4], np.array([0.0, -1.0, 0.0], dtype=np.float32), rng.uniform(0.62, 0.80), "front"),
+        ([1, 2, 6, 5], np.array([1.0, 0.0, 0.0], dtype=np.float32), rng.uniform(0.52, 0.72), "right"),
+        ([2, 3, 7, 6], np.array([0.0, 1.0, 0.0], dtype=np.float32), rng.uniform(0.56, 0.76), "back"),
+        ([3, 0, 4, 7], np.array([-1.0, 0.0, 0.0], dtype=np.float32), rng.uniform(0.52, 0.72), "left"),
+        ([4, 5, 6, 7], np.array([0.0, 0.0, 1.0], dtype=np.float32), rng.uniform(0.95, 1.15), "top"),
+    ]
+    cam_dir_world = np.array([0.0, -cel, sel], dtype=np.float32)  # vector from box toward camera
+
+    visible: list[tuple[float, list[int], float, str]] = []
+    for idx_list, n_local, shade, fname in faces:
+        n_world = rot_z @ n_local
+        if float(np.dot(n_world, cam_dir_world)) > 0.03:
+            avg_depth = float(np.mean(px_depth[idx_list]))
+            visible.append((avg_depth, idx_list, shade, fname))
+    # Painter's algorithm: farthest first, top always cleanly on top
+    visible.sort(key=lambda item: (item[3] == "top", -item[0]))
+
+    box_mask = np.zeros((h_img, w_img), dtype=np.uint8)
+    for _depth, idx_list, shade, fname in visible:
+        dst_quad = pts_2d[idx_list].astype(np.float32)
+        tex_w, tex_h = 160, 160
+        face_bgr = tuple(min(248, max(12, int(c * shade + rng.randint(-6, 6)))) for c in base_bgr)
+        tex = np.full((tex_h, tex_w, 3), face_bgr, dtype=np.uint8)
+        # Cardboard corrugated grain + subtle shading gradient
+        grain = np.random.default_rng(rng.randint(0, 999999)).normal(0, rng.uniform(3.0, 8.0), (tex_h, tex_w, 1))
+        grad = np.linspace(rng.uniform(-10, 8), rng.uniform(-8, 10), tex_h, dtype=np.float32)[:, None, None]
+        tex = np.clip(tex.astype(np.float32) + grain + grad, 0, 255).astype(np.uint8)
+
+        # Packing tape & cardboard flap seam on top face (and wrapped onto front/back lip)
+        seam_col = tuple(max(6, int(c * 0.68)) for c in face_bgr)
+        tape_col = tuple(min(245, int(c * rng.uniform(0.88, 1.14))) for c in face_bgr)
+        if fname == "top":
+            cv2.rectangle(tex, (70, 0), (90, tex_h), tape_col, -1)
+            cv2.line(tex, (80, 0), (80, tex_h), seam_col, 2)
+            if with_qr:
+                aw = rng.randint(58, 96)
+                ah = rng.randint(48, 84)
+                ax = (tex_w - aw) // 2 + rng.randint(-12, 12)
+                ay = (tex_h - ah) // 2 + rng.randint(-12, 12)
+                _draw_qr_sheet(tex, max(6, ax), max(6, ay), min(aw, tex_w - 12), min(ah, tex_h - 12), rng)
+        else:
+            # Subtle top-lip tape & faint printed carton markings / logo lines
+            if rng.random() < 0.7:
+                cv2.rectangle(tex, (70, 0), (90, rng.randint(14, 28)), tape_col, -1)
+            if with_markings and rng.random() < 0.7:
+                ink = tuple(max(6, int(c * rng.uniform(0.42, 0.65))) for c in face_bgr)
+                # Faint schematic box/icon/text lines like shipping cartons
+                cv2.rectangle(tex, (20, 28), (rng.randint(60, 120), rng.randint(65, 115)), ink, 2)
+                for ly in range(122, 148, 9):
+                    cv2.line(tex, (20, ly), (rng.randint(70, 140), ly), ink, 2)
+            # Shipping sticker distractor on side occasionally
+            if rng.random() < 0.35:
+                sx, sy = rng.randint(14, 100), rng.randint(14, 90)
+                sw, sh = rng.randint(24, 48), rng.randint(16, 36)
+                cv2.rectangle(tex, (sx, sy), (sx + sw, sy + sh), (225, 225, 220), -1)
+                cv2.line(tex, (sx + 4, sy + sh // 2), (sx + sw - 4, sy + sh // 2), (40, 40, 40), 2)
+
+        # Crisp box edge crease
+        edge_col = tuple(max(4, int(c * 0.75)) for c in face_bgr)
+        cv2.rectangle(tex, (0, 0), (tex_w - 1, tex_h - 1), edge_col, 2)
+
+        src_quad = np.array([[0, 0], [tex_w - 1, 0], [tex_w - 1, tex_h - 1], [0, tex_h - 1]], dtype=np.float32)
+        h_mat = cv2.getPerspectiveTransform(src_quad, dst_quad)
+        warped = cv2.warpPerspective(tex, h_mat, (w_img, h_img), flags=cv2.INTER_LINEAR)
+        fmask = np.zeros((h_img, w_img), dtype=np.uint8)
+        cv2.fillConvexPoly(fmask, np.round(dst_quad).astype(np.int32), 255)
+        bg[fmask > 127] = warped[fmask > 127]
+        box_mask[fmask > 127] = 255
+
+    ys, xs = np.where(box_mask > 127)
+    if len(xs) < 16 or len(ys) < 16:
+        return (0, 0, 0, 0)
+    x0, x1 = int(xs.min()), int(xs.max()) + 1
+    y0, y1 = int(ys.min()), int(ys.max()) + 1
+    return (x0, y0, x1 - x0, y1 - y0)
+
+
+def generate_oblique_3d_pack(
+    raw_img_dir: Path,
+    raw_lbl_dir: Path,
+    num_pos: int = 500,
+    real_neg_bg_dir: Path | None = None,
+    tile_bg_path: Path | None = None,
+    seed: int = 123,
+) -> dict[str, int]:
+    """Generate 45-deg oblique 3D cardboard boxes composited onto real rooms/floors + outdoor surfaces."""
+    if cv2 is None or np is None:
+        raise RuntimeError("OpenCV and NumPy are required.")
+    raw_img_dir.mkdir(parents=True, exist_ok=True)
+    raw_lbl_dir.mkdir(parents=True, exist_ok=True)
+
+    real_bgs: list[Path] = []
+    if real_neg_bg_dir is not None and real_neg_bg_dir.is_dir():
+        for p in sorted(real_neg_bg_dir.glob("oi_*_neg_*.jpg")):
+            real_bgs.append(p)
+    tile_bg = cv2.imread(str(tile_bg_path)) if tile_bg_path and tile_bg_path.is_file() else None
+    surfaces = ["tile", "concrete", "grass", "sand"] + (["real_tile"] if tile_bg is not None else [])
+    rng = random.Random(seed)
+
+    # Extra cardboard-heavy palette (kraft & dark kraft weighted higher, plus white/grey/black/blue)
+    oblique_palette = list(BOX_PALETTE_BGR) + [
+        ("kraft2", (92, 128, 165)),
+        ("kraft3", (64, 96, 130)),
+        ("warmbox", (82, 118, 154)),
+    ]
+
+    created = 0
+    for i in range(num_pos):
+        color_name, bgr = oblique_palette[i % len(oblique_palette)]
+        use_real_bg = bool(real_bgs) and (rng.random() < 0.60)
+        if use_real_bg:
+            bg_raw = cv2.imread(str(real_bgs[rng.randrange(len(real_bgs))]))
+            if bg_raw is not None:
+                bg = cv2.resize(bg_raw, (640, 480), interpolation=cv2.INTER_AREA)
+                if rng.random() < 0.5:
+                    bg = cv2.flip(bg, 1)
+                surf_tag = "realbg"
+            else:
+                surf_tag = surfaces[i % len(surfaces)]
+                bg = _make_surface_background(surf_tag, rng, tile_bg=tile_bg)
+        else:
+            surf_tag = surfaces[i % len(surfaces)]
+            bg = _make_surface_background(surf_tag, rng, tile_bg=tile_bg)
+
+        sess = f"oblique3d_{surf_tag}_{color_name}_s{i // 18:02d}"
+        stem = f"{sess}_f{i:05d}"
+
+        # Scale bands: close bench/1-2m (140-260px), medium 2-4m (75-150px), far 4-7m (32-80px)
+        band = i % 3
+        if band == 0:
+            bw = rng.uniform(140.0, 255.0)
+        elif band == 1:
+            bw = rng.uniform(72.0, 148.0)
+        else:
+            bw = rng.uniform(30.0, 78.0)
+        bd = bw * rng.uniform(0.65, 1.15)
+        bh = bw * rng.uniform(0.55, 1.10)
+
+        margin_x = max(35.0, bw * 0.55)
+        margin_y = max(35.0, bh * 0.65)
+        cx = rng.uniform(margin_x, max(margin_x + 1.0, 640.0 - margin_x))
+        cy = rng.uniform(margin_y, max(margin_y + 1.0, 480.0 - margin_y))
+        yaw_deg = rng.uniform(-75.0, 75.0)
+        pitch_deg = rng.uniform(22.0, 62.0)  # centered around 45 deg forward mount
+        with_qr = rng.random() < 0.35
+        with_markings = rng.random() < 0.65
+
+        # Vary box brightness to match both dim indoor (luma~45) and sunny outdoor lighting!
+        illum_scale = rng.uniform(0.45, 1.25)
+        scaled_bgr = tuple(min(248, max(14, int(c * illum_scale))) for c in bgr)
+        if illum_scale < 0.72:
+            bg = np.clip(bg.astype(np.float32) * rng.uniform(0.55, 0.85), 0, 255).astype(np.uint8)
+
+        x0, y0, w_box, h_box = _render_oblique_3d_box(
+            bg, cx, cy, bw, bd, bh, yaw_deg, pitch_deg, scaled_bgr, rng, with_qr, with_markings
+        )
+        if w_box < 16 or h_box < 16:
+            continue
+
+        if rng.random() < 0.30:
+            k = rng.choice([3, 5])
+            bg = cv2.GaussianBlur(bg, (k, k), 0)
+        if rng.random() < 0.35:
+            noise = np.random.default_rng(rng.randint(0, 999999)).normal(0, rng.uniform(3.0, 10.0), bg.shape)
+            bg = np.clip(bg.astype(np.float32) + noise, 0, 255).astype(np.uint8)
+
+        cv2.imwrite(str(raw_img_dir / f"{stem}.jpg"), bg, [cv2.IMWRITE_JPEG_QUALITY, rng.randint(76, 94)])
+        ncx = (x0 + 0.5 * w_box) / 640.0
+        ncy = (y0 + 0.5 * h_box) / 480.0
+        nw = w_box / 640.0
+        nh = h_box / 480.0
+        (raw_lbl_dir / f"{stem}.txt").write_text(f"0 {ncx:.6f} {ncy:.6f} {nw:.6f} {nh:.6f}\n", encoding="utf-8")
+        created += 1
+
+    return {"oblique_positives": created}
+
+
 def generate_nadir_synthetic_pack(
     raw_img_dir: Path,
     raw_lbl_dir: Path,
@@ -532,9 +774,10 @@ def main() -> int:
     parser.add_argument("--work-dir", type=Path, default=REPO_ROOT / "raw_data" / "box_v1")
     parser.add_argument("--out-dataset", type=Path, default=REPO_ROOT / "dataset_yolo_v1")
     parser.add_argument("--oi-pos", type=int, default=360)
-    parser.add_argument("--oi-neg", type=int, default=180)
-    parser.add_argument("--syn-pos", type=int, default=480)
-    parser.add_argument("--syn-neg", type=int, default=160)
+    parser.add_argument("--oi-neg", type=int, default=220)
+    parser.add_argument("--syn-pos", type=int, default=260)
+    parser.add_argument("--oblique-pos", type=int, default=540)
+    parser.add_argument("--syn-neg", type=int, default=180)
     parser.add_argument("--tile-bg", type=Path, default=None)
     parser.add_argument("--skip-openimages", action="store_true")
     args = parser.parse_args()
@@ -555,15 +798,27 @@ def main() -> int:
             )
         )
 
-    summary.update(
-        generate_nadir_synthetic_pack(
-            raw_img_dir=raw_img,
-            raw_lbl_dir=raw_lbl,
-            num_pos=args.syn_pos,
-            num_neg=args.syn_neg,
-            tile_bg_path=args.tile_bg,
+    if args.syn_pos > 0 or args.syn_neg > 0:
+        summary.update(
+            generate_nadir_synthetic_pack(
+                raw_img_dir=raw_img,
+                raw_lbl_dir=raw_lbl,
+                num_pos=args.syn_pos,
+                num_neg=args.syn_neg,
+                tile_bg_path=args.tile_bg,
+            )
         )
-    )
+
+    if args.oblique_pos > 0:
+        summary.update(
+            generate_oblique_3d_pack(
+                raw_img_dir=raw_img,
+                raw_lbl_dir=raw_lbl,
+                num_pos=args.oblique_pos,
+                real_neg_bg_dir=raw_img,
+                tile_bg_path=args.tile_bg,
+            )
+        )
 
     if args.out_dataset.exists():
         import shutil

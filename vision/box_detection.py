@@ -430,12 +430,15 @@ class YoloNcnnBoxDetector:
         if meta_path.is_file():
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
         self._input_size = int(meta.get("input_size", 416))
+        self._input_height = int(meta.get("input_height", self._input_size))
+        self._input_width = int(meta.get("input_width", self._input_size))
         self._conf_thresh = float(meta.get("conf_threshold", 0.35))
         self._iou_thresh = float(meta.get("iou_threshold", 0.45))
         self._box_class_ids = tuple(int(x) for x in meta.get("box_class_ids", [0]))
         self._a3_class_ids = tuple(int(x) for x in meta.get("a3_class_ids", []))
         self._allow_standalone_a3 = bool(meta.get("allow_standalone_a3", False))
-        self._ncnn_threads = max(1, min(4, int(meta.get("ncnn_threads", 2))))
+        self._ncnn_threads = max(1, min(4, int(meta.get("ncnn_threads", 3))))
+        self._ncnn_fp16 = bool(meta.get("ncnn_fp16", False))
         self._min_box_side_px = int(meta["min_box_side_px"]) if meta.get("min_box_side_px") is not None else None
         self._max_box_side_px = int(meta["max_box_side_px"]) if meta.get("max_box_side_px") is not None else None
         self._ncnn_input_blob = "in0"
@@ -454,6 +457,8 @@ class YoloNcnnBoxDetector:
                 net = ncnn.Net()
                 net.opt.use_vulkan_compute = False
                 net.opt.num_threads = self._ncnn_threads
+                if self._ncnn_fp16 and hasattr(net.opt, "use_fp16_storage"):
+                    net.opt.use_fp16_storage = True
                 net.load_param(str(param_files[0]))
                 net.load_model(str(bin_files[0]))
                 self._ncnn_input_blob, self._ncnn_output_blob = detect_ncnn_blob_names(param_files[0], meta)
@@ -509,24 +514,24 @@ class YoloNcnnBoxDetector:
             raise BoxDetectionError("YoloNcnnBoxDetector expects an HxWx3 BGR image.")
         frame_h, frame_w = int(shape[0]), int(shape[1])
         bgr = image[:, :, :3]
-        sz = self._input_size
-        scale = min(float(sz) / float(frame_w), float(sz) / float(frame_h))
+        in_h, in_w = self._input_height, self._input_width
+        scale = min(float(in_w) / float(frame_w), float(in_h) / float(frame_h))
         nw, nh = max(1, int(round(frame_w * scale))), max(1, int(round(frame_h * scale)))
         resized = cv2.resize(bgr, (nw, nh), interpolation=cv2.INTER_LINEAR)
-        canvas = np.full((sz, sz, 3), 114, dtype=np.uint8)
-        pad_x = (sz - nw) // 2
-        pad_y = (sz - nh) // 2
+        canvas = np.full((in_h, in_w, 3), 114, dtype=np.uint8)
+        pad_x = (in_w - nw) // 2
+        pad_y = (in_h - nh) // 2
         canvas[pad_y : pad_y + nh, pad_x : pad_x + nw] = resized
 
         if self._backend_kind == "yolo_onnx":
-            blob = cv2.dnn.blobFromImage(canvas, scalefactor=1.0 / 255.0, size=(sz, sz), swapRB=True, crop=False)
+            blob = cv2.dnn.blobFromImage(canvas, scalefactor=1.0 / 255.0, size=(in_w, in_h), swapRB=True, crop=False)
             self._net.setInput(blob)
             raw_out = self._net.forward()
             cands = decode_yolo_detections(
                 raw_out,
                 frame_w=frame_w,
                 frame_h=frame_h,
-                input_size=sz,
+                input_size=max(in_w, in_h),
                 scale_ratio=scale,
                 pad_x=float(pad_x),
                 pad_y=float(pad_y),
@@ -541,7 +546,7 @@ class YoloNcnnBoxDetector:
 
         import ncnn  # type: ignore
 
-        mat_in = ncnn.Mat.from_pixels(canvas, ncnn.Mat.PixelType.PIXEL_BGR2RGB, sz, sz)
+        mat_in = ncnn.Mat.from_pixels(canvas, ncnn.Mat.PixelType.PIXEL_BGR2RGB, in_w, in_h)
         mat_in.substract_mean_normalize([0.0, 0.0, 0.0], [1.0 / 255.0, 1.0 / 255.0, 1.0 / 255.0])
         ex = self._net.create_extractor()
         ex.input(self._ncnn_input_blob, mat_in)
@@ -550,7 +555,7 @@ class YoloNcnnBoxDetector:
             np.array(mat_out),
             frame_w=frame_w,
             frame_h=frame_h,
-            input_size=sz,
+            input_size=max(in_w, in_h),
             scale_ratio=scale,
             pad_x=float(pad_x),
             pad_y=float(pad_y),
@@ -562,6 +567,38 @@ class YoloNcnnBoxDetector:
             source_name="yolo_ncnn",
         )
         return self._filter_box_size(cands)
+
+
+class HailoBoxDetector:
+    """Drop-in ``BoxDetector`` stub for future Raspberry Pi 5 + Hailo-8L HEF acceleration.
+
+    Implements the identical ``BoxDetector`` protocol so MissionManager never needs changes
+    when migrating from Pi 4 NCNN to Pi 5 Hailo-8L.
+    """
+
+    def __init__(self, config: VisionConfig) -> None:
+        self._config = config
+        self._model_dir = Path(config.box_model_path)
+        hef_files = sorted(self._model_dir.glob("*.hef")) if self._model_dir.exists() else []
+        if not hef_files:
+            raise NotImplementedError(
+                f"HailoBoxDetector stub: no .hef model found in {self._model_dir}. "
+                "Compile a YOLO11n HEF with Hailo Dataflow Compiler for Pi 5 + Hailo-8L."
+            )
+        try:
+            import hailo_platform  # type: ignore  # noqa: F401
+        except ImportError as exc:
+            raise NotImplementedError(
+                "HailoBoxDetector stub: 'hailo_platform' (HailoRT Python bindings) is not installed on this host."
+            ) from exc
+        raise NotImplementedError("HailoBoxDetector runtime execution will be enabled on Pi 5 + Hailo-8L hardware.")
+
+    @property
+    def name(self) -> str:
+        return "hailo"
+
+    def detect(self, image: Any) -> list[BoxCandidate]:
+        raise NotImplementedError("HailoBoxDetector requires Pi 5 + Hailo-8L hardware.")
 
 
 def _bbox_center(bbox: tuple[int, int, int, int]) -> tuple[float, float]:
@@ -1158,9 +1195,15 @@ def create_box_detector(
     if backend == "classical":
         return ClassicalBoxDetector(config, calibration=calib)
     if backend == "yolo_ncnn":
+        if getattr(config, "detector_multiprocess", False):
+            from vision.detector_process import DetectorProcess
+
+            return DetectorProcess(config)
         return YoloNcnnBoxDetector(config)
     if backend == "hybrid":
         return HybridBoxDetector(config, calibration=calib)
+    if backend == "hailo":
+        return HailoBoxDetector(config)
     raise BoxDetectionError(f"Unsupported vision.box_detector_backend: {config.box_detector_backend!r}")
 
 

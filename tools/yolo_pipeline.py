@@ -322,6 +322,7 @@ def train_yolo_box_model(
     name: str = "box_exp",
     patience: int = 20,
     device: str = "0",
+    oblique_45: bool = False,
 ) -> Path:
     """Train YOLO11n or YOLOv8n on GPU (PC/Colab) with aerial-specific augmentations."""
     try:
@@ -360,16 +361,16 @@ def train_yolo_box_model(
         "cos_lr": True,
         "weight_decay": 0.0005,
         "warmup_epochs": 3.0,
-        "degrees": 180.0,
+        "degrees": 22.0 if oblique_45 else 180.0,
         "translate": 0.15,
-        "scale": 0.55,
-        "shear": 2.0,
-        "perspective": 0.0005,
-        "flipud": 0.5,
+        "scale": 0.60 if oblique_45 else 0.55,
+        "shear": 3.0 if oblique_45 else 2.0,
+        "perspective": 0.0012 if oblique_45 else 0.0005,
+        "flipud": 0.0 if oblique_45 else 0.5,
         "fliplr": 0.5,
-        "hsv_h": 0.25,
+        "hsv_h": 0.15 if oblique_45 else 0.25,
         "hsv_s": 0.60,
-        "hsv_v": 0.40,
+        "hsv_v": 0.55 if oblique_45 else 0.40,
         "mosaic": 0.70,
         "mixup": 0.10,
         "copy_paste": 0.15,
@@ -390,20 +391,37 @@ def train_yolo_box_model(
 def export_for_pi(
     weights_pt: Path,
     out_dir: Path = REPO_ROOT / "models" / "box_detector",
-    imgsz: int = 416,
+    imgsz: int | Sequence[int] = 416,
     conf_threshold: float = 0.45,
     iou_threshold: float = 0.45,
-    ncnn_threads: int = 2,
+    ncnn_threads: int = 3,
     box_class_ids: Sequence[int] = (0,),
     a3_class_ids: Sequence[int] = (),
     int8_ncnn: bool = False,
+    half_ncnn: bool = False,
     data_yaml: Path | None = None,
 ) -> dict[str, Any]:
-    """Export trained Ultralytics `.pt` weights into NCNN (first) + ONNX (fallback) + `model_meta.json`."""
+    """Export trained Ultralytics `.pt` weights into NCNN (first) + ONNX (fallback) + `model_meta.json`.
+
+    Supports square ``imgsz=320`` or rectangular ``imgsz=(256, 320)`` ``(height, width)``.
+    """
     try:
         from ultralytics import YOLO  # type: ignore
     except ImportError as exc:
         raise RuntimeError("ultralytics is required to export models.") from exc
+
+    if isinstance(imgsz, (list, tuple)):
+        if len(imgsz) == 1:
+            in_h = in_w = int(imgsz[0])
+            export_imgsz: Any = in_h
+        elif len(imgsz) == 2:
+            in_h, in_w = int(imgsz[0]), int(imgsz[1])
+            export_imgsz = [in_h, in_w]
+        else:
+            raise ValueError(f"imgsz must be an int or [H, W] pair, got {imgsz!r}")
+    else:
+        in_h = in_w = int(imgsz)
+        export_imgsz = in_h
 
     out_dir.mkdir(parents=True, exist_ok=True)
     # Remove stale artifacts so YoloNcnnBoxDetector loads cleanly
@@ -412,9 +430,10 @@ def export_for_pi(
             old_file.unlink()
 
     model = YOLO(str(weights_pt))
-    ncnn_kwargs: dict[str, Any] = {"format": "ncnn", "imgsz": int(imgsz), "half": False}
+    ncnn_kwargs: dict[str, Any] = {"format": "ncnn", "imgsz": export_imgsz, "half": bool(half_ncnn)}
     if int8_ncnn:
         ncnn_kwargs["int8"] = True
+        ncnn_kwargs["half"] = False
         if data_yaml is not None:
             ncnn_kwargs["data"] = str(data_yaml)
 
@@ -429,19 +448,22 @@ def export_for_pi(
     shutil.copy2(param_src, param_dst)
     shutil.copy2(bin_src, bin_dst)
 
-    onnx_exported = Path(model.export(format="onnx", imgsz=int(imgsz), opset=12, simplify=True, dynamic=False))
+    onnx_exported = Path(model.export(format="onnx", imgsz=export_imgsz, opset=12, simplify=True, dynamic=False))
     onnx_dst = out_dir / "box_detector.onnx"
     shutil.copy2(onnx_exported, onnx_dst)
 
     in_blob, out_blob = detect_ncnn_blob_names(param_dst)
     meta = {
-        "input_size": int(imgsz),
+        "input_size": max(in_h, in_w),
+        "input_height": in_h,
+        "input_width": in_w,
         "conf_threshold": float(conf_threshold),
         "iou_threshold": float(iou_threshold),
         "box_class_ids": [int(x) for x in box_class_ids],
         "a3_class_ids": [int(x) for x in a3_class_ids],
         "allow_standalone_a3": False,
         "ncnn_threads": int(ncnn_threads),
+        "ncnn_fp16": bool(half_ncnn and not int8_ncnn),
         "input_blob": in_blob,
         "output_blob": out_blob,
         "min_box_side_px": None,
@@ -718,14 +740,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_trn.add_argument("--batch", type=int, default=32)
     p_trn.add_argument("--device", type=str, default="0")
     p_trn.add_argument("--name", type=str, default="box_exp")
+    p_trn.add_argument("--oblique", action="store_true", help="Use 45-deg forward-camera augmentations (no flipud, +/-22 deg)")
 
     p_exp = sub.add_parser("export", help="Export best.pt -> NCNN (.param+.bin) + ONNX fallback + model_meta.json.")
     p_exp.add_argument("--weights", type=Path, required=True)
     p_exp.add_argument("--out-dir", type=Path, default=REPO_ROOT / "models" / "box_detector")
-    p_exp.add_argument("--imgsz", type=int, default=416)
+    p_exp.add_argument("--imgsz", type=int, nargs="+", default=[416], help="Square int (e.g. 320) or H W pair (e.g. 256 320)")
     p_exp.add_argument("--conf", type=float, default=0.45)
     p_exp.add_argument("--iou", type=float, default=0.45)
-    p_exp.add_argument("--threads", type=int, default=2)
+    p_exp.add_argument("--threads", type=int, default=3)
+    p_exp.add_argument("--half", action="store_true", help="Export NCNN with FP16 weight storage")
     p_exp.add_argument("--int8", action="store_true")
     p_exp.add_argument("--data", type=Path, default=None)
 
@@ -765,13 +789,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     elif args.cmd == "train":
         best = train_yolo_box_model(
             args.data, weights=args.weights, imgsz=args.imgsz, epochs=args.epochs, batch=args.batch,
-            device=args.device, name=args.name,
+            device=args.device, name=args.name, oblique_45=args.oblique,
         )
         res = {"best_weights": str(best)}
     elif args.cmd == "export":
+        imgsz_arg: Any = args.imgsz[0] if len(args.imgsz) == 1 else tuple(args.imgsz)
         res = export_for_pi(
-            args.weights, out_dir=args.out_dir, imgsz=args.imgsz, conf_threshold=args.conf,
-            iou_threshold=args.iou, ncnn_threads=args.threads, int8_ncnn=args.int8, data_yaml=args.data,
+            args.weights, out_dir=args.out_dir, imgsz=imgsz_arg, conf_threshold=args.conf,
+            iou_threshold=args.iou, ncnn_threads=args.threads, int8_ncnn=args.int8,
+            half_ncnn=args.half, data_yaml=args.data,
         )
     elif args.cmd == "eval-fp":
         res = evaluate_negative_fp_rate(

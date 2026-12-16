@@ -441,6 +441,8 @@ class FastCamera:
         self._ring: deque[CapturedFrame] = deque(maxlen=max(2, int(config.fast_ring_size)))
         self._frame_seq: int = 0
         self._last_popped_seq: int = 0
+        self._main_y_decimate: int = 4
+        self._last_main_y: Any = None
         self._measured_fps: float = 0.0
         self._fps_window_ts: deque[float] = deque(maxlen=45)
         self._profile_started_mono: float = 0.0
@@ -649,23 +651,29 @@ class FastCamera:
             try:
                 metadata = dict(request.get_metadata() or {}) if hasattr(request, "get_metadata") else {}
                 lores_buf = request.make_array("lores")
-                # Zero-copy mmap of main stream on real Picamera2 so only the Y plane is copied (saves 33% RAM BW)
-                if MappedArray is not None and not getattr(picam2, "_is_mock_picamera", False):
-                    try:
-                        with MappedArray(request, "main") as m:
+                # Copy 2028x1520 main_y at ~10 Hz (every 4th frame) to cut Pi RAM bandwidth by 4x at 40 FPS
+                want_main_y = (self._frame_seq % self._main_y_decimate == 0) or (self._last_main_y is None)
+                if want_main_y:
+                    # Zero-copy mmap of main stream on real Picamera2 so only the Y plane is copied
+                    if MappedArray is not None and not getattr(picam2, "_is_mock_picamera", False):
+                        try:
+                            with MappedArray(request, "main") as m:
+                                main_y = extract_main_y_plane(
+                                    m.array, mw, mh, prof.main_format, cv2_mod=self._cv2, np_mod=self._np
+                                )
+                        except Exception:
+                            main_buf = request.make_array("main")
                             main_y = extract_main_y_plane(
-                                m.array, mw, mh, prof.main_format, cv2_mod=self._cv2, np_mod=self._np
+                                main_buf, mw, mh, prof.main_format, cv2_mod=self._cv2, np_mod=self._np
                             )
-                    except Exception:
+                    else:
                         main_buf = request.make_array("main")
                         main_y = extract_main_y_plane(
                             main_buf, mw, mh, prof.main_format, cv2_mod=self._cv2, np_mod=self._np
                         )
+                    self._last_main_y = main_y
                 else:
-                    main_buf = request.make_array("main")
-                    main_y = extract_main_y_plane(
-                        main_buf, mw, mh, prof.main_format, cv2_mod=self._cv2, np_mod=self._np
-                    )
+                    main_y = self._last_main_y
             finally:
                 if hasattr(request, "release"):
                     request.release()

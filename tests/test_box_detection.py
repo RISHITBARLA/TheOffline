@@ -333,7 +333,12 @@ class BoxDetectionTest(unittest.TestCase):
                     self.model_loaded = path
 
             fake_ncnn = types.SimpleNamespace(Net=FakeNet)
-            cfg = dataclasses.replace(self.vis_cfg, box_detector_backend="yolo_ncnn", box_model_path=model_dir)
+            cfg = dataclasses.replace(
+                self.vis_cfg,
+                box_detector_backend="yolo_ncnn",
+                box_model_path=model_dir,
+                detector_multiprocess=False,
+            )
 
             with mock.patch.dict(sys.modules, {"ncnn": fake_ncnn}):
                 det = create_box_detector(cfg)

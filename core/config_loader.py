@@ -277,6 +277,8 @@ class VisionConfig:
     box_track_max_jump_px: float
     camera_yaw_offset_deg: float
     camera_pitch_deg: float = 0.0
+    detector_multiprocess: bool = False
+    detector_cpu_cores: tuple[int, ...] = (1, 2, 3)
 
 
 @dataclass(frozen=True)
@@ -625,6 +627,19 @@ def load_settings(
     if isinstance(cam_pitch_deg, bool) or not isinstance(cam_pitch_deg, (int, float)) or not (-60.0 <= float(cam_pitch_deg) <= 80.0):
         raise ConfigError("'vision.camera_pitch_deg' must be a number between -60 and 80 degrees (0=nadir, 45=45 deg forward).")
 
+    det_mp = vis_raw.get("detector_multiprocess", False)
+    if not isinstance(det_mp, bool):
+        raise ConfigError("'vision.detector_multiprocess' must be a boolean.")
+
+    raw_cores = vis_raw.get("detector_cpu_cores", [1, 2, 3])
+    if (
+        not isinstance(raw_cores, list)
+        or not raw_cores
+        or any(isinstance(c, bool) or not isinstance(c, int) or c < 0 for c in raw_cores)
+    ):
+        raise ConfigError("'vision.detector_cpu_cores' must be a non-empty list of non-negative CPU core indices.")
+    det_cores = tuple(raw_cores)
+
     vision_cfg = VisionConfig(
         qr_size_m=_require_positive_number(vis_raw, "qr_size_m", "vision"),
         qr_default_modules=_require_positive_int(vis_raw, "qr_default_modules", "vision"),
@@ -659,6 +674,8 @@ def load_settings(
         box_track_max_jump_px=_require_positive_number(vis_raw, "box_track_max_jump_px", "vision"),
         camera_yaw_offset_deg=float(cam_yaw_off),
         camera_pitch_deg=float(cam_pitch_deg),
+        detector_multiprocess=det_mp,
+        detector_cpu_cores=det_cores,
     )
 
     yaw_aligned = nav_raw.get("yaw_aligned_strips", False)

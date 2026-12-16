@@ -310,6 +310,9 @@ class MissionManager:
             self._qr_preview_thread = None
             self._qr_thread = None
             self._camera.close()
+            close_det = getattr(self._box_detector, "close", None)
+            if callable(close_det):
+                close_det()
             self._start_button.close()
             if self._recorder is not None:
                 self._recorder.close()
