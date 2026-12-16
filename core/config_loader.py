@@ -223,6 +223,21 @@ class CameraConfig:
     flip_horizontal: bool
     flip_vertical: bool
     jpeg_quality: int
+    backend: str = "legacy"
+    fast_main_width: int = 2028
+    fast_main_height: int = 1520
+    fast_main_format: str = "YUV420"
+    fast_fps: int = 40
+    fast_buffer_count: int = 6
+    fast_ring_size: int = 8
+    fast_exposure_us: int = 1500
+    fast_min_exposure_us: int = 200
+    fast_max_exposure_us: int = 4000
+    fast_min_gain: float = 1.0
+    fast_max_gain: float = 16.0
+    fast_target_luma: float = 115.0
+    fast_sharpest_window_s: float = 0.12
+    fast_fallback_min_fps: float = 32.0
 
 
 @dataclass(frozen=True)
@@ -523,6 +538,37 @@ def load_settings(
         require_armed_for_motion=require_armed_ctrl,
     )
 
+    cam_backend = str(cam_raw.get("backend", "legacy")).strip().lower()
+    if cam_backend not in {"legacy", "fast"}:
+        raise ConfigError("'camera.backend' must be 'legacy' or 'fast'.")
+
+    fast_main_fmt = str(cam_raw.get("fast_main_format", "YUV420")).strip().upper()
+    if fast_main_fmt not in {"YUV420", "RGB888"}:
+        raise ConfigError("'camera.fast_main_format' must be 'YUV420' or 'RGB888'.")
+
+    def _cam_pos_int(key: str, default: int) -> int:
+        val = cam_raw.get(key, default)
+        if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+            raise ConfigError(f"'camera.{key}' must be a positive integer.")
+        return val
+
+    def _cam_pos_float(key: str, default: float) -> float:
+        val = cam_raw.get(key, default)
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or float(val) <= 0.0:
+            raise ConfigError(f"'camera.{key}' must be a positive number.")
+        return float(val)
+
+    fast_min_exp = _cam_pos_int("fast_min_exposure_us", 200)
+    fast_exp = _cam_pos_int("fast_exposure_us", 1500)
+    fast_max_exp = _cam_pos_int("fast_max_exposure_us", 4000)
+    if not (fast_min_exp <= fast_exp <= fast_max_exp):
+        raise ConfigError("'camera.fast_min_exposure_us' <= 'fast_exposure_us' <= 'fast_max_exposure_us' required.")
+
+    fast_min_gain = _cam_pos_float("fast_min_gain", 1.0)
+    fast_max_gain = _cam_pos_float("fast_max_gain", 16.0)
+    if fast_min_gain > fast_max_gain:
+        raise ConfigError("'camera.fast_min_gain' must be <= 'camera.fast_max_gain'.")
+
     camera_cfg = CameraConfig(
         low_res_width=_require_positive_int(cam_raw, "low_res_width", "camera"),
         low_res_height=_require_positive_int(cam_raw, "low_res_height", "camera"),
@@ -542,6 +588,21 @@ def load_settings(
         flip_horizontal=flip_h,
         flip_vertical=flip_v,
         jpeg_quality=_require_positive_int(cam_raw, "jpeg_quality", "camera"),
+        backend=cam_backend,
+        fast_main_width=_cam_pos_int("fast_main_width", 2028),
+        fast_main_height=_cam_pos_int("fast_main_height", 1520),
+        fast_main_format=fast_main_fmt,
+        fast_fps=_cam_pos_int("fast_fps", 40),
+        fast_buffer_count=_cam_pos_int("fast_buffer_count", 6),
+        fast_ring_size=_cam_pos_int("fast_ring_size", 8),
+        fast_exposure_us=fast_exp,
+        fast_min_exposure_us=fast_min_exp,
+        fast_max_exposure_us=fast_max_exp,
+        fast_min_gain=fast_min_gain,
+        fast_max_gain=fast_max_gain,
+        fast_target_luma=_cam_pos_float("fast_target_luma", 115.0),
+        fast_sharpest_window_s=_cam_pos_float("fast_sharpest_window_s", 0.12),
+        fast_fallback_min_fps=_cam_pos_float("fast_fallback_min_fps", 32.0),
     )
 
     raw_tile_grid = vis_raw.get("qr_clahe_tile_grid_size", [8, 8])

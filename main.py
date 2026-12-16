@@ -47,6 +47,7 @@ from navigation.geo import GeoOrigin, estimate_ekf_origin
 from navigation.search_planner import SearchPlanner
 from vision.box_detection import BoxConfirmationTracker, create_box_detector, load_camera_calibration
 from vision.camera import CameraError, DownwardCamera
+from vision.fast_camera import create_camera
 from vision.qr_scanner import QRScanner
 from vision.recorder import RunRecorder
 
@@ -275,7 +276,7 @@ def run_mission_app(
         )
         watchdog = FailsafeWatchdog(settings.safety, settings.mavlink)
 
-        camera = camera_factory(settings.camera) if camera_factory is not None else DownwardCamera(settings.camera)
+        camera = camera_factory(settings.camera) if camera_factory is not None else create_camera(settings.camera)
         detector = create_box_detector(settings.vision, calibration=calib)
         tracker = BoxConfirmationTracker(
             required_hits=settings.vision.confirmation_frames,

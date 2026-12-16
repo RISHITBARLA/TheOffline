@@ -69,7 +69,8 @@ from vision.box_detection import (
     estimate_ground_offset_m,
     load_camera_calibration,
 )
-from vision.camera import DownwardCamera
+from vision.camera import CapturedFrame, DownwardCamera
+from vision.fast_camera import FastCamera
 from vision.qr_scanner import QRBurstVoter, QRDecodeResult, QRScanner
 from vision.recorder import RecordedFrameData, RunRecorder
 
@@ -862,11 +863,33 @@ class MissionManager:
         indoor_ready = bool(hb_ok and rc_ok and prearm_ok and batt_ok and cam_ok)
         outdoor_ready = bool(indoor_ready and gps_ok and ekf_ok_bool and geofence_ok and qr_rule_ok)
 
+        cam_status: dict[str, Any] | None = None
+        if isinstance(self._camera, FastCamera):
+            cam_status = self._camera.get_status()
+        else:
+            st_fn = getattr(self._camera, "get_status", None)
+            if callable(st_fn):
+                maybe_st = st_fn()
+                if isinstance(maybe_st, dict):
+                    cam_status = maybe_st
+        measured_cam_fps = (
+            float(cam_status["measured_fps"])
+            if (cam_status is not None and isinstance(cam_status.get("measured_fps"), (int, float)))
+            else round(self._camera_fps, 1)
+        )
+
         return {
             "timestamp_mono": round(time.monotonic(), 3),
             "mission_state": self._state.value,
             "status_reason": self._status_reason,
             "remote_hold_active": self._remote_hold_active,
+            "camera": cam_status
+            if cam_status is not None
+            else {
+                "backend": getattr(self._settings.camera, "backend", "legacy"),
+                "measured_fps": round(self._camera_fps, 1),
+                "target_fps": self._settings.camera.fps,
+            },
             "flight_metrics": {
                 "distance_from_home_m": dist_from_home_m,
                 "max_distance_from_home_m": round(self._max_distance_from_home_m, 2),
@@ -954,7 +977,7 @@ class MissionManager:
                 "box_confirmed": bool(box_state and box_state.confirmed),
                 "box_coord_locked": box_coord_locked,
                 "camera_pitch_deg": self._settings.vision.camera_pitch_deg,
-                "camera_fps": round(self._camera_fps, 1),
+                "camera_fps": round(measured_cam_fps, 1),
                 "yolo_fps": round(self._yolo_fps, 1),
                 "box_hits": box_state.hits if box_state else 0,
                 "box_window": box_state.window_size if box_state else self._settings.vision.confirmation_window,
@@ -1915,6 +1938,10 @@ class MissionManager:
                 with self._frame_slot_lock:
                     frame = self._yolo_pending_frame
                     self._yolo_pending_frame = None
+                if isinstance(self._camera, FastCamera):
+                    sharp_frame = self._camera.get_sharpest(window_s=self._settings.camera.fast_sharpest_window_s)
+                    if isinstance(sharp_frame, CapturedFrame):
+                        frame = sharp_frame
                 if frame is None:
                     continue
 

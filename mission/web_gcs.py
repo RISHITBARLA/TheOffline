@@ -1277,10 +1277,13 @@ _INDEX_HTML = """<!doctype html>
         document.getElementById('stateReason').textContent = 'Status: ' + d.status_reason;
         const off = d.vision.ground_offset_m;
         const lockTag = d.vision.box_coord_locked ? ' | COORD LOCKED' : '';
+        const cFps = d.vision.camera_fps != null ? d.vision.camera_fps.toFixed(1) : '--';
         const sFps = d.vision.stream_fps != null ? d.vision.stream_fps.toFixed(1) : '--';
         const yFps = d.vision.yolo_fps != null ? d.vision.yolo_fps.toFixed(1) : '--';
+        const camInfo = d.camera || {};
+        const expTag = camInfo.exposure_us != null ? ` | Exp: ${camInfo.exposure_us}us G${camInfo.analogue_gain ?? '--'}` : '';
         document.getElementById('visionLine').textContent =
-          `FPS: stream ${sFps} / yolo ${yFps} | Box hits: ${d.vision.box_hits}/${d.vision.box_window} | Conf: ${d.vision.box_confidence ?? '--'} | Pitch: ${d.vision.camera_pitch_deg ?? 0}°${lockTag} | ` +
+          `FPS: cam ${cFps} / stream ${sFps} / yolo ${yFps}${expTag} | Box hits: ${d.vision.box_hits}/${d.vision.box_window} | Conf: ${d.vision.box_confidence ?? '--'} | Pitch: ${d.vision.camera_pitch_deg ?? 0}°${lockTag} | ` +
           `Offset: ${off ? `fwd=${off.forward_m}m right=${off.right_m}m` : 'none'}`;
 
         const qb = document.getElementById('qrBanner');

@@ -57,6 +57,10 @@ class CapturedFrame:
     height: int
     stream_mode: str
     metadata: dict[str, Any] = field(default_factory=dict)
+    sharpness: float | None = None
+    main_y: Any = None
+    main_size: tuple[int, int] | None = None
+    lores_y: Any = None
 
 
 def _default_picamera2_factory() -> Any:

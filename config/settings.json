@@ -92,7 +92,22 @@
     "frame_queue_size": 2,
     "flip_horizontal": false,
     "flip_vertical": false,
-    "jpeg_quality": 95
+    "jpeg_quality": 95,
+    "backend": "fast",
+    "fast_main_width": 2028,
+    "fast_main_height": 1520,
+    "fast_main_format": "YUV420",
+    "fast_fps": 40,
+    "fast_buffer_count": 6,
+    "fast_ring_size": 8,
+    "fast_exposure_us": 1500,
+    "fast_min_exposure_us": 200,
+    "fast_max_exposure_us": 4000,
+    "fast_min_gain": 1.0,
+    "fast_max_gain": 16.0,
+    "fast_target_luma": 115.0,
+    "fast_sharpest_window_s": 0.12,
+    "fast_fallback_min_fps": 32.0
   },
   "vision": {
     "_todo": "TODO: Measure exact printed QR side length (25-29 cm on A3) and tune box detection in Stage 4-5.",
