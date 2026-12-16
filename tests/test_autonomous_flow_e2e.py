@@ -68,7 +68,6 @@ class AutonomousFlowE2ETest(unittest.TestCase):
             align_tolerance_m=0.4,
             qr_scan_altitude_m=None,
             approach_timeout_s=30.0,
-            max_uav_phase_time_s=180.0,
         )
         self.vis_cfg = dataclasses.replace(
             base.vision,
@@ -133,7 +132,7 @@ class AutonomousFlowE2ETest(unittest.TestCase):
             FakeMavMsg("SYS_STATUS", voltage_battery=int(batt_v * 1000), current_battery=500, battery_remaining=batt_pct, load=200, drop_rate_comm=0, errors_comm=0)
         )
 
-    def _make_mgr(self, tmp_dir: str, scan_fn=None) -> tuple[MissionManager, StartButtonListener]:
+    def _make_mgr(self, tmp_dir: str, scan_fn=None, **options) -> tuple[MissionManager, StartButtonListener]:
         btn = StartButtonListener(self.mis_cfg, simulate_only=True)
         fake_cam = mock.MagicMock()
         fake_cam.is_open = True
@@ -160,6 +159,7 @@ class AutonomousFlowE2ETest(unittest.TestCase):
             result_logger=ResultLogger(Path(tmp_dir) / "results", image_encoder=lambda *_: b"JPG"),
             failsafe_check=FailsafeWatchdog(self.safety_cfg, self.mav_cfg),
             lock_path=Path(tmp_dir) / "m.lock",
+            **options,
         )
         return mgr, btn
 
@@ -216,6 +216,9 @@ class AutonomousFlowE2ETest(unittest.TestCase):
         self._push_telem(mode="GUIDED", armed=True, alt_m=5.5, north_m=0.0, east_m=0.0)
         with tempfile.TemporaryDirectory() as tmp:
             mgr, btn = self._make_mgr(tmp)
+            # A deliberately shorter custom configuration still works.
+            mgr._settings = dataclasses.replace(mgr._settings, mission=dataclasses.replace(
+                mgr._settings.mission, max_uav_phase_time_s=180.0))
             for _ in range(4):
                 mgr.step()
             btn.trigger_simulated_hold()

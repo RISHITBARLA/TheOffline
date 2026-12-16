@@ -61,6 +61,7 @@ class CapturedFrame:
     main_y: Any = None
     main_size: tuple[int, int] | None = None
     lores_y: Any = None
+    main_y_timestamp_mono: float | None = None
 
 
 def _default_picamera2_factory() -> Any:

@@ -16,6 +16,7 @@
 - [ ] **Altitude & speed limits confirmed in `config/settings.json`:**
   - Verify `safety.min_altitude_m`, `safety.max_altitude_m`, `safety.max_horizontal_speed_mps`, `safety.max_vertical_speed_mps`.
   - Verify `navigation.boundary_margin_m`, `navigation.search_altitude_m`, `navigation.search_speed_mps`, `navigation.max_search_time_s`, and `mission.qr_scan_altitude_m`.
+  - Confirm both `mission.max_uav_phase_time_s` and `navigation.max_search_time_s` are 300, and `mission.return_home_before_land` is true. The [Pi timer](QR_TRIAL.md#five-minute-mission-clock) begins on accepted Start Mission. Confirm the Start position is clear for landing. At 05:00 guided return begins if the task is still active.
 - [ ] **Strict READY validation passes on Pi:**
   ```bash
   cd ~/autonomous_drone

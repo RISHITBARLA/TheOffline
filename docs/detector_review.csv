@@ -1,0 +1,381 @@
+split,image,source,labels,ncnn_tp,ncnn_fp,ncnn_fn,ncnn_max_score,onnx_tp,onnx_fp,onnx_fn,onnx_max_score
+test,dataset_yolo_v2/images/test/oblique3d_realbg_kraft2_s27_f00487.jpg,Synthetic oblique,1,1,1,0,0.91963,1,1,0,0.92033
+test,dataset_yolo_v2/images/test/oblique3d_realbg_kraft_s13_f00250.jpg,Synthetic oblique,1,0,0,1,,0,0,1,
+test,dataset_yolo_v2/images/test/oblique3d_realbg_white_s00_f00002.jpg,Synthetic oblique,1,0,0,1,,0,0,1,
+test,dataset_yolo_v2/images/test/oblique3d_realbg_white_s26_f00482.jpg,Synthetic oblique,1,0,0,1,,0,0,1,
+test,dataset_yolo_v2/images/test/oi_val_neg_s03_f00045.jpg,Open Images,0,0,1,0,0.44484,0,1,0,0.4501
+test,dataset_yolo_v2/images/test/oi_val_neg_s09_f00137.jpg,Open Images,0,0,1,0,0.57889,0,1,0,0.58311
+test,dataset_yolo_v2/images/test/oi_val_neg_s09_f00144.jpg,Open Images,0,0,1,0,0.40529,0,1,0,0.40997
+test,dataset_yolo_v2/images/test/syn_concrete_white_s10_f00205.jpg,Synthetic,1,0,0,1,,0,0,1,
+test,dataset_yolo_v2/images/test/syn_grass_white_s00_f00002.jpg,Synthetic,1,0,0,1,,0,0,1,
+test,dataset_yolo_v2/images/test/syn_neg_grass_s05_f00086.jpg,Synthetic,0,0,1,0,0.58988,0,1,0,0.59271
+test,dataset_yolo_v2/images/test/syn_neg_grass_s10_f00162.jpg,Synthetic,0,0,1,0,0.78032,0,1,0,0.78287
+test,dataset_yolo_v2/images/test/syn_neg_grass_s10_f00166.jpg,Synthetic,0,0,1,0,0.41869,0,1,0,0.4276
+test,dataset_yolo_v2/images/test/syn_sand_white_s03_f00079.jpg,Synthetic,1,0,0,1,,0,0,1,
+test,dataset_yolo_v2/images/test/oblique3d_realbg_kraft3_s20_f00368.jpg,Synthetic oblique,1,1,0,0,0.81872,1,1,0,0.81928
+test,dataset_yolo_v2/images/test/oi_val_neg_s09_f00146.jpg,Open Images,0,0,0,0,,0,1,0,0.35212
+test,dataset_yolo_v2/images/test/oblique3d_concrete_blue_s02_f00045.jpg,Synthetic oblique,1,1,0,0,0.89556,1,0,0,0.89631
+test,dataset_yolo_v2/images/test/oblique3d_concrete_blue_s16_f00305.jpg,Synthetic oblique,1,1,0,0,0.88468,1,0,0,0.88536
+test,dataset_yolo_v2/images/test/oblique3d_concrete_blue_s20_f00365.jpg,Synthetic oblique,1,1,0,0,0.84302,1,0,0,0.84394
+test,dataset_yolo_v2/images/test/oblique3d_concrete_blue_s22_f00405.jpg,Synthetic oblique,1,1,0,0,0.91815,1,0,0,0.91869
+test,dataset_yolo_v2/images/test/oblique3d_concrete_darkkraft_s04_f00081.jpg,Synthetic oblique,1,1,0,0,0.92616,1,0,0,0.92656
+test,dataset_yolo_v2/images/test/oblique3d_concrete_darkkraft_s13_f00241.jpg,Synthetic oblique,1,1,0,0,0.94268,1,0,0,0.94309
+test,dataset_yolo_v2/images/test/oblique3d_concrete_darkkraft_s32_f00581.jpg,Synthetic oblique,1,1,0,0,0.92287,1,0,0,0.92365
+test,dataset_yolo_v2/images/test/oblique3d_concrete_grey_s21_f00393.jpg,Synthetic oblique,1,1,0,0,0.90615,1,0,0,0.90665
+test,dataset_yolo_v2/images/test/oblique3d_concrete_grey_s25_f00453.jpg,Synthetic oblique,1,1,0,0,0.88398,1,0,0,0.88566
+test,dataset_yolo_v2/images/test/oblique3d_concrete_kraft2_s03_f00057.jpg,Synthetic oblique,1,1,0,0,0.91652,1,0,0,0.91711
+test,dataset_yolo_v2/images/test/oblique3d_concrete_warmbox_s07_f00129.jpg,Synthetic oblique,1,1,0,0,0.93791,1,0,0,0.93842
+test,dataset_yolo_v2/images/test/oblique3d_grass_charcoal_s07_f00134.jpg,Synthetic oblique,1,1,0,0,0.94529,1,0,0,0.94584
+test,dataset_yolo_v2/images/test/oblique3d_grass_charcoal_s31_f00574.jpg,Synthetic oblique,1,1,0,0,0.73484,1,0,0,0.73627
+test,dataset_yolo_v2/images/test/oblique3d_grass_kraft3_s12_f00218.jpg,Synthetic oblique,1,1,0,0,0.93584,1,0,0,0.93636
+test,dataset_yolo_v2/images/test/oblique3d_grass_kraft_s17_f00310.jpg,Synthetic oblique,1,1,0,0,0.94463,1,0,0,0.94511
+test,dataset_yolo_v2/images/test/oblique3d_grass_terracotta_s29_f00526.jpg,Synthetic oblique,1,1,0,0,0.92092,1,0,0,0.92147
+test,dataset_yolo_v2/images/test/oblique3d_grass_white_s07_f00142.jpg,Synthetic oblique,1,1,0,0,0.87803,1,0,0,0.87864
+test,dataset_yolo_v2/images/test/oblique3d_realbg_blue_s25_f00455.jpg,Synthetic oblique,1,1,0,0,0.91992,1,0,0,0.92055
+test,dataset_yolo_v2/images/test/oblique3d_realbg_blue_s25_f00465.jpg,Synthetic oblique,1,1,0,0,0.85203,1,0,0,0.85436
+test,dataset_yolo_v2/images/test/oblique3d_realbg_charcoal_s05_f00104.jpg,Synthetic oblique,1,1,0,0,0.89587,1,0,0,0.89647
+test,dataset_yolo_v2/images/test/oblique3d_realbg_charcoal_s24_f00434.jpg,Synthetic oblique,1,1,0,0,0.87045,1,0,0,0.87134
+test,dataset_yolo_v2/images/test/oblique3d_realbg_charcoal_s32_f00584.jpg,Synthetic oblique,1,1,0,0,0.89953,1,0,0,0.90036
+test,dataset_yolo_v2/images/test/oblique3d_realbg_darkkraft_s01_f00021.jpg,Synthetic oblique,1,1,0,0,0.9171,1,0,0,0.91758
+test,dataset_yolo_v2/images/test/oblique3d_realbg_darkkraft_s01_f00031.jpg,Synthetic oblique,1,1,0,0,0.90472,1,0,0,0.90528
+test,dataset_yolo_v2/images/test/oblique3d_realbg_darkkraft_s02_f00041.jpg,Synthetic oblique,1,1,0,0,0.91333,1,0,0,0.91402
+test,dataset_yolo_v2/images/test/oblique3d_realbg_darkkraft_s02_f00051.jpg,Synthetic oblique,1,1,0,0,0.89039,1,0,0,0.8914
+test,dataset_yolo_v2/images/test/oblique3d_realbg_darkkraft_s06_f00111.jpg,Synthetic oblique,1,1,0,0,0.92102,1,0,0,0.92164
+test,dataset_yolo_v2/images/test/oblique3d_realbg_darkkraft_s06_f00121.jpg,Synthetic oblique,1,1,0,0,0.90471,1,0,0,0.90539
+test,dataset_yolo_v2/images/test/oblique3d_realbg_darkkraft_s09_f00171.jpg,Synthetic oblique,1,1,0,0,0.91831,1,0,0,0.91886
+test,dataset_yolo_v2/images/test/oblique3d_realbg_darkkraft_s15_f00281.jpg,Synthetic oblique,1,1,0,0,0.75508,1,0,0,0.75692
+test,dataset_yolo_v2/images/test/oblique3d_realbg_darkkraft_s20_f00371.jpg,Synthetic oblique,1,1,0,0,0.91639,1,0,0,0.9172
+test,dataset_yolo_v2/images/test/oblique3d_realbg_darkkraft_s25_f00451.jpg,Synthetic oblique,1,1,0,0,0.93854,1,0,0,0.93906
+test,dataset_yolo_v2/images/test/oblique3d_realbg_grey_s00_f00013.jpg,Synthetic oblique,1,1,0,0,0.87536,1,0,0,0.87665
+test,dataset_yolo_v2/images/test/oblique3d_realbg_grey_s20_f00373.jpg,Synthetic oblique,1,1,0,0,0.86692,1,0,0,0.86778
+test,dataset_yolo_v2/images/test/oblique3d_realbg_kraft2_s13_f00247.jpg,Synthetic oblique,1,1,0,0,0.92142,1,0,0,0.92201
+test,dataset_yolo_v2/images/test/oblique3d_realbg_kraft2_s27_f00497.jpg,Synthetic oblique,1,1,0,0,0.85806,1,0,0,0.85999
+test,dataset_yolo_v2/images/test/oblique3d_realbg_kraft_s00_f00000.jpg,Synthetic oblique,1,1,0,0,0.91873,1,0,0,0.9192
+test,dataset_yolo_v2/images/test/oblique3d_realbg_kraft_s29_f00530.jpg,Synthetic oblique,1,1,0,0,0.36463,1,0,0,0.36978
+test,dataset_yolo_v2/images/test/oblique3d_realbg_terracotta_s07_f00126.jpg,Synthetic oblique,1,1,0,0,0.91154,1,0,0,0.91208
+test,dataset_yolo_v2/images/test/oblique3d_realbg_terracotta_s30_f00556.jpg,Synthetic oblique,1,1,0,0,0.94683,1,0,0,0.94732
+test,dataset_yolo_v2/images/test/oblique3d_realbg_warmbox_s06_f00119.jpg,Synthetic oblique,1,1,0,0,0.93452,1,0,0,0.93506
+test,dataset_yolo_v2/images/test/oblique3d_realbg_warmbox_s07_f00139.jpg,Synthetic oblique,1,1,0,0,0.92472,1,0,0,0.9253
+test,dataset_yolo_v2/images/test/oblique3d_realbg_warmbox_s08_f00149.jpg,Synthetic oblique,1,1,0,0,0.86173,1,0,0,0.86261
+test,dataset_yolo_v2/images/test/oblique3d_realbg_warmbox_s08_f00159.jpg,Synthetic oblique,1,1,0,0,0.8553,1,0,0,0.85655
+test,dataset_yolo_v2/images/test/oblique3d_realbg_white_s22_f00412.jpg,Synthetic oblique,1,1,0,0,0.92987,1,0,0,0.9304
+test,dataset_yolo_v2/images/test/oblique3d_realbg_white_s23_f00422.jpg,Synthetic oblique,1,1,0,0,0.92447,1,0,0,0.92506
+test,dataset_yolo_v2/images/test/oblique3d_realbg_white_s30_f00552.jpg,Synthetic oblique,1,1,0,0,0.8796,1,0,0,0.88021
+test,dataset_yolo_v2/images/test/oblique3d_sand_grey_s04_f00083.jpg,Synthetic oblique,1,1,0,0,0.90198,1,0,0,0.90283
+test,dataset_yolo_v2/images/test/oblique3d_sand_grey_s09_f00163.jpg,Synthetic oblique,1,1,0,0,0.90901,1,0,0,0.90949
+test,dataset_yolo_v2/images/test/oblique3d_sand_grey_s16_f00303.jpg,Synthetic oblique,1,1,0,0,0.94363,1,0,0,0.9441
+test,dataset_yolo_v2/images/test/oblique3d_sand_kraft2_s29_f00527.jpg,Synthetic oblique,1,1,0,0,0.95717,1,0,0,0.95757
+test,dataset_yolo_v2/images/test/oblique3d_sand_warmbox_s15_f00279.jpg,Synthetic oblique,1,1,0,0,0.91395,1,0,0,0.9145
+test,dataset_yolo_v2/images/test/oblique3d_sand_warmbox_s21_f00379.jpg,Synthetic oblique,1,1,0,0,0.90364,1,0,0,0.90425
+test,dataset_yolo_v2/images/test/oblique3d_sand_warmbox_s33_f00599.jpg,Synthetic oblique,1,1,0,0,0.88715,1,0,0,0.88792
+test,dataset_yolo_v2/images/test/oblique3d_tile_charcoal_s12_f00224.jpg,Synthetic oblique,1,1,0,0,0.75944,1,0,0,0.76143
+test,dataset_yolo_v2/images/test/oblique3d_tile_kraft3_s12_f00228.jpg,Synthetic oblique,1,1,0,0,0.87437,1,0,0,0.87488
+test,dataset_yolo_v2/images/test/oblique3d_tile_kraft3_s14_f00268.jpg,Synthetic oblique,1,1,0,0,0.91062,1,0,0,0.91128
+test,dataset_yolo_v2/images/test/oblique3d_tile_kraft3_s24_f00448.jpg,Synthetic oblique,1,1,0,0,0.92364,1,0,0,0.92405
+test,dataset_yolo_v2/images/test/oblique3d_tile_terracotta_s07_f00136.jpg,Synthetic oblique,1,1,0,0,0.9353,1,0,0,0.9358
+test,dataset_yolo_v2/images/test/oblique3d_tile_terracotta_s14_f00256.jpg,Synthetic oblique,1,1,0,0,0.83509,1,0,0,0.83652
+test,dataset_yolo_v2/images/test/oblique3d_tile_terracotta_s17_f00316.jpg,Synthetic oblique,1,1,0,0,0.93633,1,0,0,0.93686
+test,dataset_yolo_v2/images/test/oblique3d_tile_white_s01_f00032.jpg,Synthetic oblique,1,1,0,0,0.95453,1,0,0,0.95494
+test,dataset_yolo_v2/images/test/oblique3d_tile_white_s19_f00352.jpg,Synthetic oblique,1,1,0,0,0.90256,1,0,0,0.90308
+test,dataset_yolo_v2/images/test/oi_val_neg_s03_f00046.jpg,Open Images,0,0,0,0,,0,0,0,
+test,dataset_yolo_v2/images/test/oi_val_neg_s03_f00047.jpg,Open Images,0,0,0,0,,0,0,0,
+test,dataset_yolo_v2/images/test/oi_val_neg_s03_f00048.jpg,Open Images,0,0,0,0,,0,0,0,
+test,dataset_yolo_v2/images/test/oi_val_neg_s03_f00049.jpg,Open Images,0,0,0,0,,0,0,0,
+test,dataset_yolo_v2/images/test/oi_val_neg_s03_f00050.jpg,Open Images,0,0,0,0,,0,0,0,
+test,dataset_yolo_v2/images/test/oi_val_neg_s03_f00051.jpg,Open Images,0,0,0,0,,0,0,0,
+test,dataset_yolo_v2/images/test/oi_val_neg_s03_f00052.jpg,Open Images,0,0,0,0,,0,0,0,
+test,dataset_yolo_v2/images/test/oi_val_neg_s03_f00053.jpg,Open Images,0,0,0,0,,0,0,0,
+test,dataset_yolo_v2/images/test/oi_val_neg_s03_f00054.jpg,Open Images,0,0,0,0,,0,0,0,
+test,dataset_yolo_v2/images/test/oi_val_neg_s03_f00055.jpg,Open Images,0,0,0,0,,0,0,0,
+test,dataset_yolo_v2/images/test/oi_val_neg_s03_f00056.jpg,Open Images,0,0,0,0,,0,0,0,
+test,dataset_yolo_v2/images/test/oi_val_neg_s03_f00057.jpg,Open Images,0,0,0,0,,0,0,0,
+test,dataset_yolo_v2/images/test/oi_val_neg_s03_f00058.jpg,Open Images,0,0,0,0,,0,0,0,
+test,dataset_yolo_v2/images/test/oi_val_neg_s03_f00059.jpg,Open Images,0,0,0,0,,0,0,0,
+test,dataset_yolo_v2/images/test/oi_val_neg_s04_f00060.jpg,Open Images,0,0,0,0,,0,0,0,
+test,dataset_yolo_v2/images/test/oi_val_neg_s04_f00061.jpg,Open Images,0,0,0,0,,0,0,0,
+test,dataset_yolo_v2/images/test/oi_val_neg_s04_f00062.jpg,Open Images,0,0,0,0,,0,0,0,
+test,dataset_yolo_v2/images/test/oi_val_neg_s04_f00063.jpg,Open Images,0,0,0,0,,0,0,0,
+test,dataset_yolo_v2/images/test/oi_val_neg_s04_f00064.jpg,Open Images,0,0,0,0,,0,0,0,
+test,dataset_yolo_v2/images/test/oi_val_neg_s04_f00065.jpg,Open Images,0,0,0,0,,0,0,0,
+test,dataset_yolo_v2/images/test/oi_val_neg_s04_f00066.jpg,Open Images,0,0,0,0,,0,0,0,
+test,dataset_yolo_v2/images/test/oi_val_neg_s04_f00067.jpg,Open Images,0,0,0,0,,0,0,0,
+test,dataset_yolo_v2/images/test/oi_val_neg_s04_f00068.jpg,Open Images,0,0,0,0,,0,0,0,
+test,dataset_yolo_v2/images/test/oi_val_neg_s04_f00069.jpg,Open Images,0,0,0,0,,0,0,0,
+test,dataset_yolo_v2/images/test/oi_val_neg_s04_f00070.jpg,Open Images,0,0,0,0,,0,0,0,
+test,dataset_yolo_v2/images/test/oi_val_neg_s04_f00071.jpg,Open Images,0,0,0,0,,0,0,0,
+test,dataset_yolo_v2/images/test/oi_val_neg_s04_f00072.jpg,Open Images,0,0,0,0,,0,0,0,
+test,dataset_yolo_v2/images/test/oi_val_neg_s04_f00073.jpg,Open Images,0,0,0,0,,0,0,0,
+test,dataset_yolo_v2/images/test/oi_val_neg_s04_f00074.jpg,Open Images,0,0,0,0,,0,0,0,
+test,dataset_yolo_v2/images/test/oi_val_neg_s09_f00135.jpg,Open Images,0,0,0,0,,0,0,0,
+test,dataset_yolo_v2/images/test/oi_val_neg_s09_f00136.jpg,Open Images,0,0,0,0,,0,0,0,
+test,dataset_yolo_v2/images/test/oi_val_neg_s09_f00138.jpg,Open Images,0,0,0,0,,0,0,0,
+test,dataset_yolo_v2/images/test/oi_val_neg_s09_f00139.jpg,Open Images,0,0,0,0,,0,0,0,
+test,dataset_yolo_v2/images/test/oi_val_neg_s09_f00140.jpg,Open Images,0,0,0,0,,0,0,0,
+test,dataset_yolo_v2/images/test/oi_val_neg_s09_f00141.jpg,Open Images,0,0,0,0,,0,0,0,
+test,dataset_yolo_v2/images/test/oi_val_neg_s09_f00142.jpg,Open Images,0,0,0,0,,0,0,0,
+test,dataset_yolo_v2/images/test/oi_val_neg_s09_f00143.jpg,Open Images,0,0,0,0,,0,0,0,
+test,dataset_yolo_v2/images/test/oi_val_neg_s09_f00145.jpg,Open Images,0,0,0,0,,0,0,0,
+test,dataset_yolo_v2/images/test/oi_val_neg_s09_f00147.jpg,Open Images,0,0,0,0,,0,0,0,
+test,dataset_yolo_v2/images/test/oi_val_neg_s09_f00148.jpg,Open Images,0,0,0,0,,0,0,0,
+test,dataset_yolo_v2/images/test/oi_val_neg_s09_f00149.jpg,Open Images,0,0,0,0,,0,0,0,
+test,dataset_yolo_v2/images/test/syn_concrete_blue_s00_f00005.jpg,Synthetic,1,1,0,0,0.7987,1,0,0,0.79945
+test,dataset_yolo_v2/images/test/syn_concrete_blue_s10_f00201.jpg,Synthetic,1,1,0,0,0.87759,1,0,0,0.87856
+test,dataset_yolo_v2/images/test/syn_concrete_darkkraft_s09_f00197.jpg,Synthetic,1,1,0,0,0.90796,1,0,0,0.90877
+test,dataset_yolo_v2/images/test/syn_concrete_grey_s05_f00101.jpg,Synthetic,1,1,0,0,0.79478,1,0,0,0.79653
+test,dataset_yolo_v2/images/test/syn_concrete_grey_s06_f00129.jpg,Synthetic,1,1,0,0,0.88815,1,0,0,0.88899
+test,dataset_yolo_v2/images/test/syn_concrete_grey_s10_f00213.jpg,Synthetic,1,1,0,0,0.84182,1,0,0,0.84289
+test,dataset_yolo_v2/images/test/syn_concrete_kraft_s05_f00105.jpg,Synthetic,1,1,0,0,0.84397,1,0,0,0.8448
+test,dataset_yolo_v2/images/test/syn_grass_blue_s05_f00110.jpg,Synthetic,1,1,0,0,0.82563,1,0,0,0.8258
+test,dataset_yolo_v2/images/test/syn_grass_blue_s08_f00166.jpg,Synthetic,1,1,0,0,0.87431,1,0,0,0.87513
+test,dataset_yolo_v2/images/test/syn_grass_darkkraft_s08_f00162.jpg,Synthetic,1,1,0,0,0.89122,1,0,0,0.89195
+test,dataset_yolo_v2/images/test/syn_grass_grey_s10_f00206.jpg,Synthetic,1,1,0,0,0.63252,1,0,0,0.63711
+test,dataset_yolo_v2/images/test/syn_grass_kraft_s00_f00014.jpg,Synthetic,1,1,0,0,0.83259,1,0,0,0.83297
+test,dataset_yolo_v2/images/test/syn_grass_terracotta_s04_f00090.jpg,Synthetic,1,1,0,0,0.88329,1,0,0,0.8842
+test,dataset_yolo_v2/images/test/syn_grass_terracotta_s08_f00174.jpg,Synthetic,1,1,0,0,0.87805,1,0,0,0.87854
+test,dataset_yolo_v2/images/test/syn_grass_terracotta_s10_f00202.jpg,Synthetic,1,1,0,0,0.52554,1,0,0,0.53012
+test,dataset_yolo_v2/images/test/syn_neg_grass_s05_f00082.jpg,Synthetic,0,0,0,0,,0,0,0,
+test,dataset_yolo_v2/images/test/syn_neg_grass_s05_f00090.jpg,Synthetic,0,0,0,0,,0,0,0,
+test,dataset_yolo_v2/images/test/syn_neg_grass_s05_f00094.jpg,Synthetic,0,0,0,0,,0,0,0,
+test,dataset_yolo_v2/images/test/syn_neg_grass_s10_f00170.jpg,Synthetic,0,0,0,0,,0,0,0,
+test,dataset_yolo_v2/images/test/syn_neg_grass_s10_f00174.jpg,Synthetic,0,0,0,0,,0,0,0,
+test,dataset_yolo_v2/images/test/syn_neg_tile_s03_f00048.jpg,Synthetic,0,0,0,0,,0,0,0,
+test,dataset_yolo_v2/images/test/syn_neg_tile_s03_f00052.jpg,Synthetic,0,0,0,0,,0,0,0,
+test,dataset_yolo_v2/images/test/syn_neg_tile_s03_f00056.jpg,Synthetic,0,0,0,0,,0,0,0,
+test,dataset_yolo_v2/images/test/syn_neg_tile_s03_f00060.jpg,Synthetic,0,0,0,0,,0,0,0,
+test,dataset_yolo_v2/images/test/syn_sand_blue_s00_f00019.jpg,Synthetic,1,1,0,0,0.86962,1,0,0,0.87023
+test,dataset_yolo_v2/images/test/syn_sand_blue_s03_f00075.jpg,Synthetic,1,1,0,0,0.88295,1,0,0,0.88374
+test,dataset_yolo_v2/images/test/syn_sand_charcoal_s00_f00011.jpg,Synthetic,1,1,0,0,0.79018,1,0,0,0.79102
+test,dataset_yolo_v2/images/test/syn_sand_charcoal_s03_f00067.jpg,Synthetic,1,1,0,0,0.77975,1,0,0,0.78181
+test,dataset_yolo_v2/images/test/syn_sand_charcoal_s04_f00095.jpg,Synthetic,1,1,0,0,0.8524,1,0,0,0.85311
+test,dataset_yolo_v2/images/test/syn_sand_darkkraft_s11_f00239.jpg,Synthetic,1,1,0,0,0.86594,1,0,0,0.867
+test,dataset_yolo_v2/images/test/syn_sand_terracotta_s05_f00111.jpg,Synthetic,1,1,0,0,0.88728,1,0,0,0.88808
+test,dataset_yolo_v2/images/test/syn_sand_terracotta_s11_f00223.jpg,Synthetic,1,1,0,0,0.85869,1,0,0,0.85998
+test,dataset_yolo_v2/images/test/syn_sand_white_s02_f00051.jpg,Synthetic,1,1,0,0,0.81853,1,0,0,0.82062
+test,dataset_yolo_v2/images/test/syn_tile_charcoal_s00_f00004.jpg,Synthetic,1,1,0,0,0.88382,1,0,0,0.88476
+test,dataset_yolo_v2/images/test/syn_tile_charcoal_s01_f00032.jpg,Synthetic,1,1,0,0,0.87047,1,0,0,0.87094
+test,dataset_yolo_v2/images/test/syn_tile_darkkraft_s00_f00008.jpg,Synthetic,1,1,0,0,0.76078,1,0,0,0.7623
+test,dataset_yolo_v2/images/test/syn_tile_grey_s06_f00136.jpg,Synthetic,1,1,0,0,0.70042,1,0,0,0.70235
+test,dataset_yolo_v2/images/test/syn_tile_grey_s09_f00192.jpg,Synthetic,1,1,0,0,0.75712,1,0,0,0.75866
+test,dataset_yolo_v2/images/test/syn_tile_kraft_s02_f00056.jpg,Synthetic,1,1,0,0,0.80203,1,0,0,0.80282
+test,dataset_yolo_v2/images/test/syn_tile_terracotta_s02_f00048.jpg,Synthetic,1,1,0,0,0.88008,1,0,0,0.88087
+test,dataset_yolo_v2/images/test/syn_tile_white_s02_f00044.jpg,Synthetic,1,1,0,0,0.83602,1,0,0,0.83732
+val,dataset_yolo_v2/images/val/oi_test_pos_s14_f00169.jpg,Open Images,4,0,0,4,,0,0,4,
+val,dataset_yolo_v2/images/val/oi_test_pos_s12_f00145.jpg,Open Images,1,0,2,1,0.64299,0,2,1,0.64592
+val,dataset_yolo_v2/images/val/oi_test_pos_s04_f00053.jpg,Open Images,1,0,1,1,0.80343,0,1,1,0.80546
+val,dataset_yolo_v2/images/val/oi_test_pos_s12_f00147.jpg,Open Images,1,0,1,1,0.43147,0,1,1,0.43519
+val,dataset_yolo_v2/images/val/oi_test_pos_s12_f00154.jpg,Open Images,3,1,0,2,0.63822,1,0,2,0.64174
+val,dataset_yolo_v2/images/val/oi_test_pos_s14_f00170.jpg,Open Images,1,0,1,1,0.6775,0,1,1,0.68327
+val,dataset_yolo_v2/images/val/oi_test_pos_s14_f00175.jpg,Open Images,1,0,1,1,0.78051,0,1,1,0.78246
+val,dataset_yolo_v2/images/val/oi_test_pos_s14_f00178.jpg,Open Images,1,0,1,1,0.50676,0,1,1,0.50784
+val,dataset_yolo_v2/images/val/oi_val_pos_s02_f00027.jpg,Open Images,1,0,1,1,0.66279,0,1,1,0.66618
+val,dataset_yolo_v2/images/val/oi_val_pos_s02_f00029.jpg,Open Images,1,0,1,1,0.71507,0,1,1,0.71767
+val,dataset_yolo_v2/images/val/oi_val_pos_s02_f00032.jpg,Open Images,2,0,0,2,,0,0,2,
+val,dataset_yolo_v2/images/val/oi_val_pos_s02_f00034.jpg,Open Images,1,0,1,1,0.48596,0,1,1,0.49255
+val,dataset_yolo_v2/images/val/oblique3d_realbg_white_s10_f00182.jpg,Synthetic oblique,1,1,1,0,0.70711,1,1,0,0.70922
+val,dataset_yolo_v2/images/val/oi_test_pos_s04_f00049.jpg,Open Images,1,0,0,1,,0,0,1,
+val,dataset_yolo_v2/images/val/oi_test_pos_s04_f00057.jpg,Open Images,1,0,0,1,,0,0,1,
+val,dataset_yolo_v2/images/val/oi_test_pos_s04_f00058.jpg,Open Images,2,1,0,1,0.72741,1,0,1,0.73021
+val,dataset_yolo_v2/images/val/oi_test_pos_s12_f00144.jpg,Open Images,2,1,0,1,0.42462,1,0,1,0.43162
+val,dataset_yolo_v2/images/val/oi_test_pos_s12_f00146.jpg,Open Images,1,0,0,1,,0,0,1,
+val,dataset_yolo_v2/images/val/oi_test_pos_s12_f00148.jpg,Open Images,1,0,0,1,,0,0,1,
+val,dataset_yolo_v2/images/val/oi_test_pos_s12_f00150.jpg,Open Images,1,0,0,1,,0,0,1,
+val,dataset_yolo_v2/images/val/oi_test_pos_s12_f00152.jpg,Open Images,1,1,1,0,0.53342,1,1,0,0.54129
+val,dataset_yolo_v2/images/val/oi_test_pos_s14_f00171.jpg,Open Images,1,0,0,1,,0,0,1,
+val,dataset_yolo_v2/images/val/oi_test_pos_s14_f00172.jpg,Open Images,1,0,0,1,,0,0,1,
+val,dataset_yolo_v2/images/val/oi_test_pos_s14_f00176.jpg,Open Images,1,1,1,0,0.82245,1,1,0,0.82334
+val,dataset_yolo_v2/images/val/oi_test_pos_s14_f00177.jpg,Open Images,1,0,0,1,,0,0,1,
+val,dataset_yolo_v2/images/val/oi_val_neg_s12_f00193.jpg,Open Images,0,0,1,0,0.50987,0,1,0,0.51604
+val,dataset_yolo_v2/images/val/oi_val_neg_s14_f00213.jpg,Open Images,0,0,1,0,0.53769,0,1,0,0.54274
+val,dataset_yolo_v2/images/val/oi_val_neg_s14_f00215.jpg,Open Images,0,0,1,0,0.49993,0,1,0,0.50687
+val,dataset_yolo_v2/images/val/oi_val_neg_s14_f00219.jpg,Open Images,0,0,1,0,0.48812,0,1,0,0.49401
+val,dataset_yolo_v2/images/val/oi_val_pos_s02_f00028.jpg,Open Images,2,1,0,1,0.656,1,0,1,0.66268
+val,dataset_yolo_v2/images/val/oi_val_pos_s02_f00031.jpg,Open Images,2,1,0,1,0.79036,1,0,1,0.79351
+val,dataset_yolo_v2/images/val/oi_val_pos_s04_f00048.jpg,Open Images,1,0,0,1,,0,0,1,
+val,dataset_yolo_v2/images/val/syn_grass_darkkraft_s02_f00050.jpg,Synthetic,1,0,0,1,,0,0,1,
+val,dataset_yolo_v2/images/val/syn_grass_terracotta_s07_f00146.jpg,Synthetic,1,0,0,1,,0,0,1,
+val,dataset_yolo_v2/images/val/syn_sand_white_s01_f00023.jpg,Synthetic,1,0,0,1,,0,0,1,
+val,dataset_yolo_v2/images/val/oblique3d_concrete_blue_s08_f00145.jpg,Synthetic oblique,1,1,0,0,0.95895,1,0,0,0.95935
+val,dataset_yolo_v2/images/val/oblique3d_concrete_darkkraft_s11_f00201.jpg,Synthetic oblique,1,1,0,0,0.91444,1,0,0,0.9156
+val,dataset_yolo_v2/images/val/oblique3d_concrete_grey_s14_f00253.jpg,Synthetic oblique,1,1,0,0,0.91004,1,0,0,0.91052
+val,dataset_yolo_v2/images/val/oblique3d_concrete_grey_s29_f00533.jpg,Synthetic oblique,1,1,0,0,0.91472,1,0,0,0.91548
+val,dataset_yolo_v2/images/val/oblique3d_concrete_kraft2_s00_f00017.jpg,Synthetic oblique,1,1,0,0,0.93045,1,0,0,0.93101
+val,dataset_yolo_v2/images/val/oblique3d_concrete_kraft2_s09_f00177.jpg,Synthetic oblique,1,1,0,0,0.8967,1,0,0,0.89744
+val,dataset_yolo_v2/images/val/oblique3d_concrete_warmbox_s02_f00049.jpg,Synthetic oblique,1,1,0,0,0.91591,1,0,0,0.91644
+val,dataset_yolo_v2/images/val/oblique3d_grass_kraft_s11_f00210.jpg,Synthetic oblique,1,1,0,0,0.87978,1,0,0,0.88078
+val,dataset_yolo_v2/images/val/oblique3d_grass_kraft_s28_f00510.jpg,Synthetic oblique,1,1,0,0,0.94602,1,0,0,0.94651
+val,dataset_yolo_v2/images/val/oblique3d_grass_white_s27_f00502.jpg,Synthetic oblique,1,1,0,0,0.91112,1,0,0,0.91167
+val,dataset_yolo_v2/images/val/oblique3d_realbg_blue_s01_f00035.jpg,Synthetic oblique,1,1,0,0,0.91281,1,0,0,0.91356
+val,dataset_yolo_v2/images/val/oblique3d_realbg_blue_s10_f00195.jpg,Synthetic oblique,1,1,0,0,0.93277,1,0,0,0.93329
+val,dataset_yolo_v2/images/val/oblique3d_realbg_blue_s15_f00285.jpg,Synthetic oblique,1,1,0,0,0.75694,1,0,0,0.75953
+val,dataset_yolo_v2/images/val/oblique3d_realbg_blue_s19_f00345.jpg,Synthetic oblique,1,1,0,0,0.93137,1,0,0,0.93186
+val,dataset_yolo_v2/images/val/oblique3d_realbg_blue_s19_f00355.jpg,Synthetic oblique,1,1,0,0,0.90899,1,0,0,0.90948
+val,dataset_yolo_v2/images/val/oblique3d_realbg_blue_s26_f00475.jpg,Synthetic oblique,1,1,0,0,0.92425,1,0,0,0.92481
+val,dataset_yolo_v2/images/val/oblique3d_realbg_charcoal_s06_f00114.jpg,Synthetic oblique,1,1,0,0,0.93262,1,0,0,0.93309
+val,dataset_yolo_v2/images/val/oblique3d_realbg_charcoal_s06_f00124.jpg,Synthetic oblique,1,1,0,0,0.89654,1,0,0,0.89722
+val,dataset_yolo_v2/images/val/oblique3d_realbg_charcoal_s09_f00164.jpg,Synthetic oblique,1,1,0,0,0.89071,1,0,0,0.89135
+val,dataset_yolo_v2/images/val/oblique3d_realbg_darkkraft_s14_f00261.jpg,Synthetic oblique,1,1,0,0,0.89546,1,0,0,0.89726
+val,dataset_yolo_v2/images/val/oblique3d_realbg_darkkraft_s21_f00381.jpg,Synthetic oblique,1,1,0,0,0.65332,1,0,0,0.65534
+val,dataset_yolo_v2/images/val/oblique3d_realbg_darkkraft_s21_f00391.jpg,Synthetic oblique,1,1,0,0,0.89947,1,0,0,0.90014
+val,dataset_yolo_v2/images/val/oblique3d_realbg_darkkraft_s31_f00561.jpg,Synthetic oblique,1,1,0,0,0.90135,1,0,0,0.90194
+val,dataset_yolo_v2/images/val/oblique3d_realbg_kraft2_s06_f00117.jpg,Synthetic oblique,1,1,0,0,0.91397,1,0,0,0.91444
+val,dataset_yolo_v2/images/val/oblique3d_realbg_kraft2_s16_f00297.jpg,Synthetic oblique,1,1,0,0,0.93574,1,0,0,0.93621
+val,dataset_yolo_v2/images/val/oblique3d_realbg_kraft2_s19_f00347.jpg,Synthetic oblique,1,1,0,0,0.69661,1,0,0,0.70041
+val,dataset_yolo_v2/images/val/oblique3d_realbg_kraft2_s19_f00357.jpg,Synthetic oblique,1,1,0,0,0.90264,1,0,0,0.90315
+val,dataset_yolo_v2/images/val/oblique3d_realbg_kraft3_s08_f00148.jpg,Synthetic oblique,1,1,0,0,0.91258,1,0,0,0.91325
+val,dataset_yolo_v2/images/val/oblique3d_realbg_kraft3_s08_f00158.jpg,Synthetic oblique,1,1,0,0,0.87925,1,0,0,0.87998
+val,dataset_yolo_v2/images/val/oblique3d_realbg_kraft3_s14_f00258.jpg,Synthetic oblique,1,1,0,0,0.92994,1,0,0,0.93039
+val,dataset_yolo_v2/images/val/oblique3d_realbg_kraft3_s27_f00498.jpg,Synthetic oblique,1,1,0,0,0.92524,1,0,0,0.92579
+val,dataset_yolo_v2/images/val/oblique3d_realbg_kraft_s05_f00090.jpg,Synthetic oblique,1,1,0,0,0.92395,1,0,0,0.92458
+val,dataset_yolo_v2/images/val/oblique3d_realbg_kraft_s05_f00100.jpg,Synthetic oblique,1,1,0,0,0.93431,1,0,0,0.93483
+val,dataset_yolo_v2/images/val/oblique3d_realbg_kraft_s25_f00450.jpg,Synthetic oblique,1,1,0,0,0.9459,1,0,0,0.94636
+val,dataset_yolo_v2/images/val/oblique3d_realbg_kraft_s28_f00520.jpg,Synthetic oblique,1,1,0,0,0.93899,1,0,0,0.93966
+val,dataset_yolo_v2/images/val/oblique3d_realbg_kraft_s30_f00550.jpg,Synthetic oblique,1,1,0,0,0.9273,1,0,0,0.92786
+val,dataset_yolo_v2/images/val/oblique3d_realbg_terracotta_s08_f00146.jpg,Synthetic oblique,1,1,0,0,0.90393,1,0,0,0.90486
+val,dataset_yolo_v2/images/val/oblique3d_realbg_terracotta_s14_f00266.jpg,Synthetic oblique,1,1,0,0,0.88496,1,0,0,0.88591
+val,dataset_yolo_v2/images/val/oblique3d_realbg_terracotta_s25_f00466.jpg,Synthetic oblique,1,1,0,0,0.89952,1,0,0,0.90011
+val,dataset_yolo_v2/images/val/oblique3d_realbg_terracotta_s29_f00536.jpg,Synthetic oblique,1,1,0,0,0.93961,1,0,0,0.94017
+val,dataset_yolo_v2/images/val/oblique3d_realbg_warmbox_s13_f00239.jpg,Synthetic oblique,1,1,0,0,0.7959,1,0,0,0.79713
+val,dataset_yolo_v2/images/val/oblique3d_realbg_warmbox_s13_f00249.jpg,Synthetic oblique,1,1,0,0,0.90926,1,0,0,0.90986
+val,dataset_yolo_v2/images/val/oblique3d_realbg_warmbox_s16_f00299.jpg,Synthetic oblique,1,1,0,0,0.91202,1,0,0,0.91269
+val,dataset_yolo_v2/images/val/oblique3d_realbg_warmbox_s21_f00389.jpg,Synthetic oblique,1,1,0,0,0.92218,1,0,0,0.92264
+val,dataset_yolo_v2/images/val/oblique3d_realbg_white_s06_f00112.jpg,Synthetic oblique,1,1,0,0,0.90145,1,0,0,0.90209
+val,dataset_yolo_v2/images/val/oblique3d_realbg_white_s06_f00122.jpg,Synthetic oblique,1,1,0,0,0.86524,1,0,0,0.86566
+val,dataset_yolo_v2/images/val/oblique3d_realbg_white_s17_f00312.jpg,Synthetic oblique,1,1,0,0,0.93231,1,0,0,0.93282
+val,dataset_yolo_v2/images/val/oblique3d_sand_blue_s03_f00055.jpg,Synthetic oblique,1,1,0,0,0.95987,1,0,0,0.96024
+val,dataset_yolo_v2/images/val/oblique3d_sand_blue_s15_f00275.jpg,Synthetic oblique,1,1,0,0,0.91263,1,0,0,0.91337
+val,dataset_yolo_v2/images/val/oblique3d_sand_blue_s18_f00335.jpg,Synthetic oblique,1,1,0,0,0.88669,1,0,0,0.88736
+val,dataset_yolo_v2/images/val/oblique3d_sand_darkkraft_s10_f00191.jpg,Synthetic oblique,1,1,0,0,0.92097,1,0,0,0.92164
+val,dataset_yolo_v2/images/val/oblique3d_sand_darkkraft_s31_f00571.jpg,Synthetic oblique,1,1,0,0,0.9056,1,0,0,0.9063
+val,dataset_yolo_v2/images/val/oblique3d_sand_grey_s10_f00183.jpg,Synthetic oblique,1,1,0,0,0.91181,1,0,0,0.91244
+val,dataset_yolo_v2/images/val/oblique3d_sand_grey_s19_f00343.jpg,Synthetic oblique,1,1,0,0,0.92022,1,0,0,0.92069
+val,dataset_yolo_v2/images/val/oblique3d_sand_grey_s23_f00423.jpg,Synthetic oblique,1,1,0,0,0.91183,1,0,0,0.91229
+val,dataset_yolo_v2/images/val/oblique3d_sand_kraft2_s00_f00007.jpg,Synthetic oblique,1,1,0,0,0.92614,1,0,0,0.9266
+val,dataset_yolo_v2/images/val/oblique3d_sand_kraft2_s01_f00027.jpg,Synthetic oblique,1,1,0,0,0.89736,1,0,0,0.89811
+val,dataset_yolo_v2/images/val/oblique3d_sand_kraft2_s03_f00067.jpg,Synthetic oblique,1,1,0,0,0.93231,1,0,0,0.93282
+val,dataset_yolo_v2/images/val/oblique3d_sand_kraft2_s17_f00307.jpg,Synthetic oblique,1,1,0,0,0.90735,1,0,0,0.9078
+val,dataset_yolo_v2/images/val/oblique3d_sand_warmbox_s19_f00359.jpg,Synthetic oblique,1,1,0,0,0.89917,1,0,0,0.89984
+val,dataset_yolo_v2/images/val/oblique3d_tile_charcoal_s00_f00004.jpg,Synthetic oblique,1,1,0,0,0.92283,1,0,0,0.92344
+val,dataset_yolo_v2/images/val/oblique3d_tile_charcoal_s01_f00024.jpg,Synthetic oblique,1,1,0,0,0.89039,1,0,0,0.89112
+val,dataset_yolo_v2/images/val/oblique3d_tile_charcoal_s02_f00044.jpg,Synthetic oblique,1,1,0,0,0.82602,1,0,0,0.82663
+val,dataset_yolo_v2/images/val/oblique3d_tile_charcoal_s08_f00144.jpg,Synthetic oblique,1,1,0,0,0.84205,1,0,0,0.84372
+val,dataset_yolo_v2/images/val/oblique3d_tile_charcoal_s20_f00364.jpg,Synthetic oblique,1,1,0,0,0.90608,1,0,0,0.90677
+val,dataset_yolo_v2/images/val/oblique3d_tile_charcoal_s24_f00444.jpg,Synthetic oblique,1,1,0,0,0.88884,1,0,0,0.88945
+val,dataset_yolo_v2/images/val/oblique3d_tile_charcoal_s31_f00564.jpg,Synthetic oblique,1,1,0,0,0.81173,1,0,0,0.81486
+val,dataset_yolo_v2/images/val/oblique3d_tile_kraft3_s30_f00548.jpg,Synthetic oblique,1,1,0,0,0.93491,1,0,0,0.93554
+val,dataset_yolo_v2/images/val/oblique3d_tile_kraft_s21_f00380.jpg,Synthetic oblique,1,1,0,0,0.87413,1,0,0,0.87487
+val,dataset_yolo_v2/images/val/oblique3d_tile_terracotta_s00_f00016.jpg,Synthetic oblique,1,1,0,0,0.94404,1,0,0,0.94449
+val,dataset_yolo_v2/images/val/oblique3d_tile_terracotta_s04_f00076.jpg,Synthetic oblique,1,1,0,0,0.93444,1,0,0,0.93485
+val,dataset_yolo_v2/images/val/oblique3d_tile_terracotta_s27_f00496.jpg,Synthetic oblique,1,1,0,0,0.93606,1,0,0,0.93646
+val,dataset_yolo_v2/images/val/oblique3d_tile_white_s00_f00012.jpg,Synthetic oblique,1,1,0,0,0.90264,1,0,0,0.90335
+val,dataset_yolo_v2/images/val/oblique3d_tile_white_s20_f00372.jpg,Synthetic oblique,1,1,0,0,0.90051,1,0,0,0.90086
+val,dataset_yolo_v2/images/val/oi_test_pos_s04_f00050.jpg,Open Images,1,1,0,0,0.59612,1,0,0,0.60081
+val,dataset_yolo_v2/images/val/oi_test_pos_s04_f00051.jpg,Open Images,1,1,0,0,0.64047,1,0,0,0.6482
+val,dataset_yolo_v2/images/val/oi_test_pos_s04_f00052.jpg,Open Images,1,1,0,0,0.48543,1,0,0,0.48968
+val,dataset_yolo_v2/images/val/oi_test_pos_s04_f00054.jpg,Open Images,1,1,0,0,0.38047,1,0,0,0.38371
+val,dataset_yolo_v2/images/val/oi_test_pos_s04_f00055.jpg,Open Images,1,1,0,0,0.54954,1,0,0,0.55174
+val,dataset_yolo_v2/images/val/oi_test_pos_s04_f00056.jpg,Open Images,1,1,0,0,0.40633,1,0,0,0.41148
+val,dataset_yolo_v2/images/val/oi_test_pos_s04_f00059.jpg,Open Images,1,1,0,0,0.73927,1,0,0,0.7425
+val,dataset_yolo_v2/images/val/oi_test_pos_s12_f00149.jpg,Open Images,1,1,0,0,0.45517,1,0,0,0.46192
+val,dataset_yolo_v2/images/val/oi_test_pos_s12_f00151.jpg,Open Images,1,1,0,0,0.693,1,0,0,0.69798
+val,dataset_yolo_v2/images/val/oi_test_pos_s12_f00153.jpg,Open Images,1,1,0,0,0.81297,1,0,0,0.81589
+val,dataset_yolo_v2/images/val/oi_test_pos_s12_f00155.jpg,Open Images,1,1,0,0,0.85054,1,0,0,0.85318
+val,dataset_yolo_v2/images/val/oi_test_pos_s14_f00168.jpg,Open Images,2,2,0,0,0.87637,2,0,0,0.87732
+val,dataset_yolo_v2/images/val/oi_test_pos_s14_f00173.jpg,Open Images,1,1,0,0,0.90853,1,0,0,0.90915
+val,dataset_yolo_v2/images/val/oi_test_pos_s14_f00174.jpg,Open Images,1,1,0,0,0.87889,1,0,0,0.88085
+val,dataset_yolo_v2/images/val/oi_test_pos_s14_f00179.jpg,Open Images,1,1,0,0,0.61665,1,0,0,0.62405
+val,dataset_yolo_v2/images/val/oi_val_neg_s12_f00180.jpg,Open Images,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/oi_val_neg_s12_f00181.jpg,Open Images,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/oi_val_neg_s12_f00182.jpg,Open Images,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/oi_val_neg_s12_f00183.jpg,Open Images,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/oi_val_neg_s12_f00184.jpg,Open Images,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/oi_val_neg_s12_f00185.jpg,Open Images,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/oi_val_neg_s12_f00186.jpg,Open Images,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/oi_val_neg_s12_f00187.jpg,Open Images,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/oi_val_neg_s12_f00188.jpg,Open Images,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/oi_val_neg_s12_f00189.jpg,Open Images,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/oi_val_neg_s12_f00190.jpg,Open Images,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/oi_val_neg_s12_f00191.jpg,Open Images,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/oi_val_neg_s12_f00192.jpg,Open Images,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/oi_val_neg_s12_f00194.jpg,Open Images,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/oi_val_neg_s14_f00210.jpg,Open Images,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/oi_val_neg_s14_f00211.jpg,Open Images,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/oi_val_neg_s14_f00212.jpg,Open Images,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/oi_val_neg_s14_f00214.jpg,Open Images,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/oi_val_neg_s14_f00216.jpg,Open Images,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/oi_val_neg_s14_f00217.jpg,Open Images,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/oi_val_neg_s14_f00218.jpg,Open Images,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/oi_val_neg_s14_f00220.jpg,Open Images,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/oi_val_neg_s14_f00221.jpg,Open Images,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/oi_val_neg_s14_f00222.jpg,Open Images,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/oi_val_neg_s14_f00223.jpg,Open Images,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/oi_val_neg_s14_f00224.jpg,Open Images,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/oi_val_pos_s02_f00024.jpg,Open Images,2,2,0,0,0.66015,2,0,0,0.66406
+val,dataset_yolo_v2/images/val/oi_val_pos_s02_f00025.jpg,Open Images,1,1,0,0,0.91343,1,0,0,0.9151
+val,dataset_yolo_v2/images/val/oi_val_pos_s02_f00026.jpg,Open Images,1,1,0,0,0.88508,1,0,0,0.88652
+val,dataset_yolo_v2/images/val/oi_val_pos_s02_f00030.jpg,Open Images,1,1,0,0,0.83611,1,0,0,0.83872
+val,dataset_yolo_v2/images/val/oi_val_pos_s02_f00033.jpg,Open Images,1,1,0,0,0.61451,1,0,0,0.62187
+val,dataset_yolo_v2/images/val/oi_val_pos_s02_f00035.jpg,Open Images,1,1,0,0,0.52503,1,0,0,0.52929
+val,dataset_yolo_v2/images/val/syn_concrete_blue_s07_f00145.jpg,Synthetic,1,1,0,0,0.81301,1,0,0,0.81404
+val,dataset_yolo_v2/images/val/syn_concrete_blue_s08_f00173.jpg,Synthetic,1,1,0,0,0.82545,1,0,0,0.82636
+val,dataset_yolo_v2/images/val/syn_concrete_charcoal_s06_f00137.jpg,Synthetic,1,1,0,0,0.83266,1,0,0,0.83321
+val,dataset_yolo_v2/images/val/syn_concrete_darkkraft_s00_f00001.jpg,Synthetic,1,1,0,0,0.86994,1,0,0,0.87158
+val,dataset_yolo_v2/images/val/syn_concrete_darkkraft_s11_f00225.jpg,Synthetic,1,1,0,0,0.90439,1,0,0,0.90495
+val,dataset_yolo_v2/images/val/syn_concrete_kraft_s03_f00077.jpg,Synthetic,1,1,0,0,0.88067,1,0,0,0.8813
+val,dataset_yolo_v2/images/val/syn_concrete_terracotta_s09_f00181.jpg,Synthetic,1,1,0,0,0.8236,1,0,0,0.82497
+val,dataset_yolo_v2/images/val/syn_concrete_white_s01_f00037.jpg,Synthetic,1,1,0,0,0.75301,1,0,0,0.75638
+val,dataset_yolo_v2/images/val/syn_concrete_white_s07_f00149.jpg,Synthetic,1,1,0,0,0.57791,1,0,0,0.58128
+val,dataset_yolo_v2/images/val/syn_grass_blue_s06_f00138.jpg,Synthetic,1,1,0,0,0.90076,1,0,0,0.90138
+val,dataset_yolo_v2/images/val/syn_grass_darkkraft_s09_f00190.jpg,Synthetic,1,1,0,0,0.84247,1,0,0,0.84326
+val,dataset_yolo_v2/images/val/syn_grass_darkkraft_s10_f00218.jpg,Synthetic,1,1,0,0,0.85083,1,0,0,0.85168
+val,dataset_yolo_v2/images/val/syn_grass_grey_s00_f00010.jpg,Synthetic,1,1,0,0,0.86896,1,0,0,0.86975
+val,dataset_yolo_v2/images/val/syn_grass_grey_s06_f00122.jpg,Synthetic,1,1,0,0,0.58311,1,0,0,0.58351
+val,dataset_yolo_v2/images/val/syn_grass_grey_s08_f00178.jpg,Synthetic,1,1,0,0,0.85258,1,0,0,0.85362
+val,dataset_yolo_v2/images/val/syn_grass_kraft_s06_f00126.jpg,Synthetic,1,1,0,0,0.86472,1,0,0,0.86552
+val,dataset_yolo_v2/images/val/syn_grass_kraft_s09_f00182.jpg,Synthetic,1,1,0,0,0.75899,1,0,0,0.76004
+val,dataset_yolo_v2/images/val/syn_grass_terracotta_s11_f00230.jpg,Synthetic,1,1,0,0,0.79602,1,0,0,0.79683
+val,dataset_yolo_v2/images/val/syn_grass_white_s04_f00086.jpg,Synthetic,1,1,0,0,0.82277,1,0,0,0.8239
+val,dataset_yolo_v2/images/val/syn_neg_concrete_s00_f00001.jpg,Synthetic,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/syn_neg_concrete_s00_f00005.jpg,Synthetic,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/syn_neg_concrete_s00_f00009.jpg,Synthetic,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/syn_neg_concrete_s00_f00013.jpg,Synthetic,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/syn_neg_concrete_s05_f00081.jpg,Synthetic,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/syn_neg_concrete_s05_f00085.jpg,Synthetic,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/syn_neg_concrete_s05_f00089.jpg,Synthetic,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/syn_neg_concrete_s05_f00093.jpg,Synthetic,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/syn_neg_concrete_s08_f00129.jpg,Synthetic,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/syn_neg_concrete_s08_f00133.jpg,Synthetic,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/syn_neg_concrete_s08_f00137.jpg,Synthetic,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/syn_neg_concrete_s08_f00141.jpg,Synthetic,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/syn_neg_grass_s08_f00130.jpg,Synthetic,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/syn_neg_grass_s08_f00134.jpg,Synthetic,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/syn_neg_grass_s08_f00138.jpg,Synthetic,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/syn_neg_grass_s08_f00142.jpg,Synthetic,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/syn_neg_sand_s01_f00019.jpg,Synthetic,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/syn_neg_sand_s01_f00023.jpg,Synthetic,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/syn_neg_sand_s01_f00027.jpg,Synthetic,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/syn_neg_sand_s01_f00031.jpg,Synthetic,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/syn_neg_sand_s02_f00035.jpg,Synthetic,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/syn_neg_sand_s02_f00039.jpg,Synthetic,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/syn_neg_sand_s02_f00043.jpg,Synthetic,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/syn_neg_sand_s02_f00047.jpg,Synthetic,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/syn_neg_sand_s08_f00131.jpg,Synthetic,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/syn_neg_sand_s08_f00135.jpg,Synthetic,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/syn_neg_sand_s08_f00139.jpg,Synthetic,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/syn_neg_sand_s08_f00143.jpg,Synthetic,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/syn_neg_tile_s00_f00000.jpg,Synthetic,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/syn_neg_tile_s00_f00004.jpg,Synthetic,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/syn_neg_tile_s00_f00008.jpg,Synthetic,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/syn_neg_tile_s00_f00012.jpg,Synthetic,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/syn_neg_tile_s02_f00032.jpg,Synthetic,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/syn_neg_tile_s02_f00036.jpg,Synthetic,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/syn_neg_tile_s02_f00040.jpg,Synthetic,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/syn_neg_tile_s02_f00044.jpg,Synthetic,0,0,0,0,,0,0,0,
+val,dataset_yolo_v2/images/val/syn_sand_blue_s09_f00187.jpg,Synthetic,1,1,0,0,0.85953,1,0,0,0.8602
+val,dataset_yolo_v2/images/val/syn_sand_darkkraft_s00_f00015.jpg,Synthetic,1,1,0,0,0.87132,1,0,0,0.87207
+val,dataset_yolo_v2/images/val/syn_sand_kraft_s07_f00147.jpg,Synthetic,1,1,0,0,0.83057,1,0,0,0.83123
+val,dataset_yolo_v2/images/val/syn_sand_kraft_s10_f00203.jpg,Synthetic,1,1,0,0,0.8805,1,0,0,0.88163
+val,dataset_yolo_v2/images/val/syn_sand_terracotta_s06_f00139.jpg,Synthetic,1,1,0,0,0.89862,1,0,0,0.89922
+val,dataset_yolo_v2/images/val/syn_tile_blue_s09_f00180.jpg,Synthetic,1,1,0,0,0.87135,1,0,0,0.87199
+val,dataset_yolo_v2/images/val/syn_tile_charcoal_s07_f00144.jpg,Synthetic,1,1,0,0,0.85701,1,0,0,0.85806
+val,dataset_yolo_v2/images/val/syn_tile_kraft_s01_f00028.jpg,Synthetic,1,1,0,0,0.88003,1,0,0,0.88088
+val,dataset_yolo_v2/images/val/syn_tile_terracotta_s08_f00160.jpg,Synthetic,1,1,0,0,0.85634,1,0,0,0.85719

@@ -228,7 +228,7 @@ class WebGcsUnitAndIntegrationTest(unittest.TestCase):
                 self.assertIn("LOITER", html)
                 self.assertIn("Plain 2-Digit QR (e.g. 12)", html)
                 self.assertIn("Prefixed QR (COMP:12)", html)
-                self.assertIn("Fly Home &amp; Land (Guided)", html)
+                self.assertIn("Return to Start &amp; Land", html)
                 self.assertNotIn("https://", html)
                 self.assertNotIn("http://", html)
 
@@ -917,7 +917,7 @@ class WebGcsUnitAndIntegrationTest(unittest.TestCase):
                     "instAltVal",
                     "instDistHome",
                     "instTimerVal",
-                    "instTimerUavTick",
+                    "syncAddcTimerFromBackend",
                     "btnTimerStart",
                     "btnTimerPrep",
                     "btnTimerReset",
@@ -937,12 +937,16 @@ class WebGcsUnitAndIntegrationTest(unittest.TestCase):
                 self.assertNotIn("https://", html)
                 self.assertNotIn("http://", html)
 
-                # Before mission start: ADDC 5-min timer is idle with 300s mission / 180s UAV / 120s prep
+                # The Pi timer is idle until mission start. Prep stays separate.
+                self.assertNotIn("PAST 3:00 UAV", html)
                 _, pre_st = _http_json(f"{base_url}/api/status")
                 self.assertFalse(pre_st["flight_metrics"]["timer_active"])
                 self.assertFalse(pre_st["flight_metrics"]["timer_completed"])
                 self.assertEqual(pre_st["flight_metrics"]["max_search_time_s"], 300.0)
-                self.assertEqual(pre_st["flight_metrics"]["uav_phase_target_s"], 180.0)
+                self.assertEqual(pre_st["flight_metrics"]["uav_phase_target_s"], 300.0)
+                self.assertEqual(pre_st["flight_metrics"]["mission_limit_s"], 300.0)
+                self.assertEqual(pre_st["flight_metrics"]["time_remaining_s"], 300.0)
+                self.assertFalse(pre_st["flight_metrics"]["timer_expired"])
                 self.assertEqual(pre_st["flight_metrics"]["prep_window_s"], 120.0)
 
                 # Set a 30m radius circle fence (safe radius = 28m)

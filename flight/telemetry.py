@@ -278,6 +278,30 @@ class TelemetrySnapshot:
             return None
         return max(0.0, self.captured_mono - self.heartbeat.timestamp_mono)
 
+    def position_pair_fresh(self, timeout_s: float) -> bool:
+        """Both coordinates used to estimate the local origin must be current."""
+        pos = self.position
+        return bool(pos and all(
+            ts is not None and 0 <= self.captured_mono - ts <= timeout_s
+            for ts in (pos.global_timestamp_mono, pos.local_timestamp_mono)
+        ))
+
+    def control_altitude(self, timeout_s: float) -> tuple[float | None, float | None]:
+        """Return height and age from the same stream. Never substitute MSL altitude."""
+        pos = self.position
+        if pos is None:
+            return None, None
+        if pos.relative_alt_m is not None:
+            value, ts = pos.relative_alt_m, pos.global_timestamp_mono
+        elif pos.down_m is not None:
+            value, ts = -pos.down_m, pos.local_timestamp_mono
+        else:
+            return None, None
+        if ts is None or not math.isfinite(value):
+            return None, None
+        age = self.captured_mono - ts
+        return (value if 0 <= age <= timeout_s else None), age
+
     def stream_age_s(self, msg_type: str) -> float | None:
         """Seconds since ``msg_type`` was last received, or None if never seen."""
         ts = self.stream_last_rx_mono.get(msg_type)

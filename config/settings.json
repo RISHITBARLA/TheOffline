@@ -204,7 +204,7 @@
     "qr_scan_altitude_m": 2.0,
     "qr_max_scan_attempts": 3,
     "approach_timeout_s": 30.0,
-    "max_uav_phase_time_s": 180.0,
+    "max_uav_phase_time_s": 300.0,
     "return_home_before_land": true
   }
 }

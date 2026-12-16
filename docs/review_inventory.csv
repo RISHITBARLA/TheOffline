@@ -1,0 +1,105 @@
+tracked_file,lines,test_methods,review_note
+.gitattributes,3,,Normalizes shell and systemd files to LF. Both scripts passed Bash syntax checks.
+.gitignore,48,,"Excludes inference weights, maps, photos, run records and wheels. A source checkout cannot initialize the default detector on its own."
+README.md,204,,"Describes the workflow. Test count, detector, preview defaults, camera geometry, result photo and evaluation command need updating."
+config/boundary.json,14,,No boundary shape is defined. The default readiness command exits 2.
+config/camera_calib.json,7,,Both calibration arrays are null. The application uses nominal field of view.
+config/qr_rule.json,7,,Accepts two digits and group 1. The parser also requires ASCII and preserves leading zeroes.
+config/settings.json,210,,"Fast camera, 45 degree pitch, multiprocess YOLO, two QR votes and 180 second UAV phase. Physical measurements remain provisional."
+core/__init__.py,1,,Package marker for core.
+core/config_loader.py,976,,Readiness checks differ from runtime validation. A negative radius and an unavailable capture group passed the CLI.
+core/logging_setup.py,211,,Monotonic and GPS time plus numbered and rotating logs. Sequential numbering is tested.
+core/runtime_lock.py,85,,The PID marker is replaced unconditionally. It can signal activity to preview tools but cannot exclude a second mission process.
+data/box_photos/README.md,13,,Describes field positives and negatives. Both directories contain only placeholders in this workspace.
+data/box_photos/negatives/.gitkeep,1,,Preserves the directory in Git. Contains no runtime asset or run evidence.
+data/box_photos/positives/.gitkeep,1,,Preserves the directory in Git. Contains no runtime asset or run evidence.
+data/map_tiles/.gitkeep,1,,Preserves the directory in Git. Contains no runtime asset or run evidence.
+docs/BENCH_TEST_CHECKLIST.md,67,,Blank test matrix and sign-off fields. It supplies no measured bench results.
+docs/COMPETITION_DAY_SOP.md,75,,Procedure with unchecked items. Treat its configuration step separately from the web checklist.
+flight/__init__.py,1,,Package marker for flight.
+flight/failsafe.py,221,,The standalone heartbeat decision differs from the integrated mission path. Absent or stale battery data returns no battery error.
+flight/movement_controller.py,582,,Altitude clamping runs before acceleration limiting. Tested a nonzero final descent at the configured floor.
+flight/pixhawk_connection.py,676,,Serial endpoint and MAVLink message transport. LAND transmission alone does not confirm a mode change.
+flight/telemetry.py,893,,Local position retains previous global altitude. Repeated unavailable battery fields refresh the timestamp of cached data.
+logs/.gitkeep,1,,Preserves the directory in Git. Contains no runtime asset or run evidence.
+main.py,464,,"Loads settings, coordinates services and runs the mission. The two startup paths assign different origins to saved boundaries."
+mission/__init__.py,1,,Package marker for mission.
+mission/mission_manager.py,2949,,"Runs the control loop and coordinates workers. Reproduced inconsistent start checks, mode handoff, QR acceptance and result write failure."
+mission/mission_states.py,161,,Defines 14 states. RESULT_VALIDATION permits commands whose requested transition is absent from the table.
+mission/qr_payload_parser.py,113,,Checks the selected capture at extraction time. Loading the regex does not prove the selected group exists.
+mission/result_logger.py,207,,"Replaces each result file atomically. The counter, image and JSON are separate writes on the mission thread."
+mission/start_button.py,169,,Queues GPIO and simulated start events. The manager decides whether to accept them.
+mission/status_indicator.py,395,,Background LED and buzzer patterns with graceful fallback. Only simulated outputs were tested.
+mission/web_gcs.py,932,,"Serves local HTTP, map tiles, MJPEG, settings and command endpoints. Its 11-row checklist is computed for display."
+mission/web_gcs_ui.py,2693,,Inline cockpit script passed Node syntax checking. Start follows allowed_commands independently of the checklist.
+models/box_detector/.gitkeep,1,,Preserves the directory in Git. Contains no runtime asset or run evidence.
+models/box_detector/model_meta.json,18,,"Single box class, 256 by 320 input, 0.35 confidence and 0.45 suppression threshold. Local weights match the oblique export."
+navigation/__init__.py,1,,Package marker for navigation.
+navigation/boundary_manager.py,389,,Applies the margin and checks sampled segments. Without an explicit origin it uses the circle center or mean polygon coordinates.
+navigation/coverage_map.py,200,,Marks a rotated rectangle around the aircraft. The forward camera pitch and frame availability are absent.
+navigation/geo.py,121,,Converts GPS and local positions and estimates the flight controller origin. Its use depends on the startup path.
+navigation/grid_geofence.py,217,,"Rejects disconnected sets, holes and pinched boundaries. Valid grid topology does not prove route feasibility."
+navigation/search_planner.py,561,,A U-shaped grid yielded nine rejected connections between planned waypoints. The fallback anchor is insufficient for some shapes.
+requirements.txt,13,,Lists core Pi packages. NCNN and ZXing are optional in code and absent from this list. Local tests exercised fallbacks.
+results/.gitkeep,1,,Preserves the directory in Git. Contains no runtime asset or run evidence.
+scripts/offline_mode.sh,96,,Syntax checked only. The verification accepts any matching blocked line for a radio type and treats an empty listing as absent.
+scripts/wifi_hotspot_5g.sh,69,,Syntax checked only. The script supplies a shared default passphrase and prints the configured value.
+systemd/.gitkeep,1,,Preserves the directory in Git. Contains no runtime asset or run evidence.
+systemd/drone-mission.service,43,,"Uses a fixed Pi working directory, SIGINT and Restart=no. No service was started."
+tests/__init__.py,1,,Package marker for tests.
+tests/test_autonomous_flow_e2e.py,287,2,"Mock mission scenarios cover timeouts, alternate heading, battery, GPS and a fence edge. Hardware and vision inputs are simulated."
+tests/test_bench_tools.py,248,3,Parameter reads and change tracking on a fake link.
+tests/test_box_detection.py,464,14,"Classical and neural decoding, geometry, suppression, backend selection and dataset grouping."
+tests/test_box_verifier.py,206,4,"Candidate rejection, repeated hits, tentative speed and synthetic negative replay."
+tests/test_calibration.py,197,4,"Unpopulated calibration, distortion handling, JSON round trip and synthetic checkerboards."
+tests/test_camera.py,262,7,"Sensor choice, exposure, streaming, saving and command-line overrides with camera doubles."
+tests/test_config_and_logging.py,109,3,"Configuration defaults, selected invalid settings and sequential logs."
+tests/test_detector_process.py,74,3,Backend availability and a blank-frame count comparison. One test skips without weights.
+tests/test_failsafe.py,211,7,Standalone watchdog decisions and selected manager integration. Heartbeat recovery across a pilot mode change needs coverage.
+tests/test_fast_camera.py,270,4,"Exposure logic, YUV stride, crop geometry, sharpness ring and fallback profiles."
+tests/test_field_vision_tools.py,251,3,"Session output, CSV metrics, image processing and surface breakdown."
+tests/test_grid_geofence.py,306,4,"Topology, persistence and outside-start rejection. Add checks for every planned connecting segment."
+tests/test_live_preview.py,145,4,"Preview overlays, still decode and lock checks."
+tests/test_mission.py,616,10,"Mission flow, button, evidence, override, early QR, stale streams and scan recovery. Add conflicting altitude sources and write failures."
+tests/test_movement_controller.py,285,6,"Guards, clamping, lookahead, acceleration and rate limits. Exercise altitude limits and smoothing in the same tick."
+tests/test_navigation.py,330,13,"Projections, margins, coverage and revisits. Add pitched-camera coverage and concave connectors."
+tests/test_pixhawk_and_telemetry.py,538,6,"Heartbeat selection, telemetry decoding, reconnection and serial conflict handling. Add long sequences of unavailable readings."
+tests/test_qr_scanner.py,348,13,"Rule extraction, decoder priorities, votes, geometry and blur checks. Add repeated capture IDs in the mission worker."
+tests/test_recorder.py,216,3,"Metadata, queue limits, JPEG capture and replay using test frames."
+tests/test_safety_no_arming.py,206,3,Static forbidden-operation scan and simulator import checks. The scan also traverses the local GPU environment.
+tests/test_stage10_integration.py,235,4,"Default refusal, mocked startup and service/script assumptions. Add strict validation parity checks."
+tests/test_status_indicator.py,153,4,"State signals, simulated GPIO, disabled output and unavailable hardware."
+tests/test_web_gcs.py,1196,11,"Local HTTP, setup, preview, commands, maps and preflight. Add an assertion linking each mandatory check to start eligibility."
+tools/__init__.py,1,,Package marker for tools.
+tools/bench_failsafe_check.py,366,,"Observes telemetry, reports state changes and can transmit a companion heartbeat. Its tracker has mock coverage."
+tools/bench_pipeline.py,323,,Measures component timings. Repeated inference on the latest image does not measure unique processed frames per second.
+tools/bench_qr_crop_vs_still.py,270,,Compares crops and stills. Synthetic still capture times measure an in-memory assignment.
+tools/benchmark.py,220,,"Vision timing utility. Its live path uses DownwardCamera, while the mission configuration selects FastCamera."
+tools/cache_offline_tiles.py,210,,Downloads tiles during preparation. The local map index accounts for 196 fewer images than the cache.
+tools/calibrate_camera.py,365,,Checkerboard calibration and JSON export. Synthetic tests passed. No fitted field calibration is present.
+tools/camera_test.py,288,,Exercises DownwardCamera with overrides. Tests use camera doubles.
+tools/detector_eval.py,418,,Requires an image directory and a labels CSV. The README example supplies only a JSON path.
+tools/fetch_and_build_box_dataset.py,843,,Combines Open Images data and synthetic scenes. Only synthetic positives appear in the V2 test split.
+tools/field_capture.py,392,,"Writes frames, metadata and a CSV. Its offset calculation omits the configured camera mount pitch."
+tools/link_check.py,318,,Reports connection and telemetry diagnostics. No live link check was performed.
+tools/live_preview.py,558,,Checks the mission PID marker. Its geometry omits the configured mount pitch.
+tools/qr_test.py,255,,"Standalone rule, pixel-density and decode checks. No real printed competition QR was available."
+tools/read_pixhawk_params.py,405,,Reads and reports parameters. No saved parameter snapshot was found.
+tools/replay_negative_footage.py,173,,An empty folder returned success with zero replayed frames. A zero-frame run is inconclusive.
+tools/review_run.py,384,,Summarizes metadata and exports playback. The project has no recorded mission sequence to review.
+tools/sim_only/__init__.py,1,,Package marker for tools/sim_only.
+tools/sim_only/sitl_helper.py,271,,Simulator-only support. The localhost restriction has unit coverage. No live simulator session was used.
+tools/sitl_failsafe_scenarios.py,481,,Separate failure scenario runner using the expected telemetry constructor. No completed scenario log found.
+tools/sitl_full_mission_test.py,234,,Passes the store as the service configuration. A mock run failed before scenario one.
+tools/sitl_movement_test.py,247,,Simulator movement check. Uses the expected telemetry constructor. No live simulator session was used.
+tools/train_box_detector.py,265,,Classical model profile and optional YOLO training. No field photo inputs are present.
+tools/train_edge_box_detector.py,758,,"Alternative EdgeBoxNet training and export. It reports the best threshold on the test split, which can bias its score."
+tools/yolo_pipeline.py,820,,"Dataset split, training, export and negative evaluation. Session keys and exact image hashes did not overlap within either split set."
+vision/__init__.py,1,,Package marker for vision.
+vision/box_detection.py,1393,,Runtime detection and projection. Tested both local exports. Hailo is explicitly unimplemented.
+vision/box_verifier.py,299,,"Filters candidates using projected dimensions, the fence and repeated world positions. Validation depends on the configured geometry."
+vision/camera.py,485,,Legacy camera and common frame type. Stream tests used fake camera requests.
+vision/detector_process.py,219,,Shared-memory detector worker. It has no public is_alive method for the checklist. A timeout leaves no request identifier to match late results.
+vision/fast_camera.py,911,,A ring buffers frames. get_latest can return the same capture again and the main luminance plane may be reused.
+vision/qr_scanner.py,740,,"Tries ZXing, ZBar and OpenCV. The voter counts calls and receives no capture ID."
+vision/recorder.py,448,,Bounded background queue records frames and metadata. The final QR evidence has a separate synchronous write path.

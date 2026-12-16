@@ -134,7 +134,7 @@ def run_sitl_scenarios(port: str, scenario: str = "all") -> dict[str, Any]:
     conn.connect()
     conn.wait_for_heartbeat(timeout_s=15.0)
     store = TelemetryStore(target_system=1)
-    svc = TelemetryService(conn, store)
+    svc = TelemetryService(conn, mav_cfg, store=store)
     svc.start()
 
     try:
@@ -201,7 +201,8 @@ def run_sitl_scenarios(port: str, scenario: str = "all") -> dict[str, Any]:
                         time.sleep(0.1)
                     passed = mgr.state == MissionState.RETURN_OR_LAND
                     if sc == "happy_path":
-                        passed = passed and mgr.saved_result is not None and mgr.saved_result.two_digit_code == "42"
+                        saved = mgr.wait_for_evidence()
+                        passed = passed and saved is not None and saved.two_digit_code == "42"
                     outcomes.append({"scenario": sc, "passed": passed, "state": mgr.state.value})
     finally:
         svc.stop()

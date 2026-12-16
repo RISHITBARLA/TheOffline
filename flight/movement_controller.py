@@ -35,17 +35,6 @@ def _wrap_angle_pi(angle_rad: float) -> float:
     return (angle_rad + math.pi) % (2.0 * math.pi) - math.pi
 
 
-def _extract_altitude_m(snap: TelemetrySnapshot) -> float | None:
-    pos = snap.position
-    if pos is None:
-        return None
-    if pos.relative_alt_m is not None:
-        return pos.relative_alt_m
-    if pos.down_m is not None:
-        return -pos.down_m
-    return None
-
-
 def _extract_yaw_rad(snap: TelemetrySnapshot) -> float | None:
     if snap.attitude is not None:
         return snap.attitude.yaw_rad
@@ -189,6 +178,12 @@ class MovementController:
         self._last_send_mono = None
         LOGGER.info("MovementController session reset.")
 
+    def latch_emergency(self) -> None:
+        """Inhibit autonomous commands even if a later heartbeat reports GUIDED."""
+        self._emergency_latched = True
+        self._guided_session_active = False
+        self._last_vx = self._last_vy = self._last_vz = 0.0
+
     def _check_mode_and_telemetry_guard(self, snap: TelemetrySnapshot) -> str | None:
         """Return None if movement command is allowed, otherwise a rejection reason."""
         if self._emergency_latched:
@@ -204,11 +199,7 @@ class MovementController:
 
         if hb.mode != self._safety.guided_mode_name:
             if self._guided_session_active:
-                self._emergency_latched = True
-                self._guided_session_active = False
-                self._last_vx = 0.0
-                self._last_vy = 0.0
-                self._last_vz = 0.0
+                self.latch_emergency()
                 LOGGER.critical(
                     "EMERGENCY STOP: Pixhawk mode changed from %s to %s! Stopping all movement commands.",
                     self._safety.guided_mode_name,
@@ -228,17 +219,14 @@ class MovementController:
         vy_right: float,
         vz_down: float,
         yaw_rate: float,
-        snap: TelemetrySnapshot,
-    ) -> tuple[float, float, float, float, bool, bool]:
-        """Clamp speed magnitude, vertical speed, altitude limits, and yaw rate."""
+    ) -> tuple[float, float, float, float, bool]:
+        """Clamp speed magnitude, vertical speed and yaw rate."""
         if not all(math.isfinite(val) for val in (vx_fwd, vy_right, vz_down, yaw_rate)):
             LOGGER.warning("Non-finite velocity input detected; forcing zero velocity.")
-            return (0.0, 0.0, 0.0, 0.0, True, False)
+            return (0.0, 0.0, 0.0, 0.0, True)
 
         assert self._max_horiz_speed is not None
         assert self._max_vert_speed is not None
-        assert self._min_alt_m is not None
-        assert self._max_alt_m is not None
 
         speed_clamped = False
         horiz_norm = math.hypot(vx_fwd, vy_right)
@@ -256,8 +244,12 @@ class MovementController:
             yaw_rate = math.copysign(self._max_yaw_rate_rad_s, yaw_rate)
             speed_clamped = True
 
+        return (vx_fwd, vy_right, vz_down, yaw_rate, speed_clamped)
+
+    def _guard_altitude(self, vz_down: float, snap: TelemetrySnapshot) -> tuple[float, bool]:
+        assert self._min_alt_m is not None and self._max_alt_m is not None
         altitude_clamped = False
-        alt_m = _extract_altitude_m(snap)
+        alt_m, _ = snap.control_altitude(self._safety.telemetry_stale_timeout_s)
         if vz_down != 0.0:
             if alt_m is None:
                 vz_down = 0.0
@@ -270,7 +262,7 @@ class MovementController:
                 vz_down = 0.0
                 altitude_clamped = True
 
-        return (vx_fwd, vy_right, vz_down, yaw_rate, speed_clamped, altitude_clamped)
+        return vz_down, altitude_clamped
 
     def _apply_slew_limit(
         self,
@@ -384,16 +376,17 @@ class MovementController:
                     reason="Rate-limited to configured command_hz.",
                 )
 
-        vx, vy, vz, yr, speed_clamped, alt_clamped = self._clamp_velocities(
+        vx, vy, vz, yr, speed_clamped = self._clamp_velocities(
             vx_fwd_mps,
             vy_right_mps,
             vz_down_mps,
             yaw_rate_rad_s if use_yaw_rate else 0.0,
-            snap,
         )
 
         is_zero_cmd = abs(vx) < 1e-6 and abs(vy) < 1e-6 and abs(vz) < 1e-6
         vx, vy, vz = self._apply_slew_limit(vx, vy, vz, now_mono, bypass_slew=(immediate_stop or is_zero_cmd))
+        # A previous descent/climb can survive slew limiting even on a reversal.
+        vz, alt_clamped = self._guard_altitude(vz, snap)
 
         boundary_ok, boundary_reason = self._passes_boundary_check(vx, vy, snap)
         boundary_blocked = not boundary_ok
@@ -457,7 +450,7 @@ class MovementController:
         snap = self._telemetry.get_snapshot()
         pos = snap.position
         yaw_rad = _extract_yaw_rad(snap)
-        alt_m = _extract_altitude_m(snap)
+        alt_m, _ = snap.control_altitude(self._safety.telemetry_stale_timeout_s)
         if pos is None or pos.north_m is None or pos.east_m is None or yaw_rad is None or alt_m is None:
             return self.hold_position()
 
@@ -515,6 +508,9 @@ class MovementController:
             return False
         if snap.heartbeat_age_s > self._mav_cfg.heartbeat_timeout_s:
             LOGGER.error("Cannot send LAND: autopilot heartbeat stale (%.2fs).", snap.heartbeat_age_s)
+            return False
+        if self._emergency_latched or not snap.heartbeat.armed or snap.heartbeat.mode != self._safety.guided_mode_name:
+            LOGGER.warning("LAND inhibited outside an armed, active GUIDED session.")
             return False
         LOGGER.warning("Requesting Pixhawk LAND (MAV_CMD_NAV_LAND)...")
         self._conn.send_land_command()

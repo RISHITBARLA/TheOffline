@@ -443,6 +443,7 @@ class FastCamera:
         self._last_popped_seq: int = 0
         self._main_y_decimate: int = 4
         self._last_main_y: Any = None
+        self._last_main_y_ts: float | None = None
         self._measured_fps: float = 0.0
         self._fps_window_ts: deque[float] = deque(maxlen=45)
         self._profile_started_mono: float = 0.0
@@ -692,8 +693,10 @@ class FastCamera:
                             main_buf, mw, mh, prof.main_format, cv2_mod=self._cv2, np_mod=self._np
                         )
                     self._last_main_y = main_y
+                    self._last_main_y_ts = time.monotonic()
                 else:
                     main_y = self._last_main_y
+                main_y_ts = self._last_main_y_ts
             finally:
                 if hasattr(request, "release"):
                     request.release()
@@ -746,6 +749,7 @@ class FastCamera:
             metadata=metadata,
             sharpness=sharp,
             main_y=main_y,
+            main_y_timestamp_mono=main_y_ts,
             main_size=(mw, mh),
             lores_y=lores_y,
         )

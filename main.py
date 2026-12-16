@@ -15,6 +15,8 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import logging
+import math
+import re
 import signal
 import sys
 import threading
@@ -37,15 +39,16 @@ from flight.pixhawk_connection import PixhawkConnection, PixhawkConnectionError
 from flight.telemetry import TelemetryService, TelemetryStore
 from mission.mission_manager import MissionManager
 from mission.mission_states import MissionState
-from mission.qr_payload_parser import load_qr_rule
+from mission.qr_payload_parser import extract_two_digit_code, load_qr_rule
+from mission.qr_trial import trial_settings
 from mission.result_logger import ResultLogger
 from mission.start_button import StartButtonListener
 from mission.status_indicator import StatusIndicator
 from mission.web_gcs import WebGcsServer, inspect_offline_tiles
-from navigation.boundary_manager import BoundaryManager, load_boundary_definition
+from navigation.boundary_manager import BoundaryError, BoundaryManager, load_boundary_definition
 from navigation.geo import GeoOrigin, estimate_ekf_origin
 from navigation.search_planner import SearchPlanner
-from vision.box_detection import BoxConfirmationTracker, create_box_detector, load_camera_calibration
+from vision.box_detection import BoxConfirmationTracker, BoxDetectionError, create_box_detector, load_camera_calibration
 from vision.camera import CameraError, DownwardCamera
 from vision.fast_camera import create_camera
 from vision.qr_scanner import QRScanner
@@ -59,6 +62,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Offline autonomous search-and-detect drone (never arms or takes off)."
     )
+    parser.add_argument("--qr-trial", action="store_true",
+                        help="Select the 7 m circle trial with heading alignment and staged QR scans.")
     parser.add_argument(
         "--config",
         default="config/settings.json",
@@ -131,6 +136,7 @@ def _wait_for_gps_and_ekf_origin(
             and pos.lon_deg is not None
             and pos.north_m is not None
             and pos.east_m is not None
+            and snap.position_pair_fresh(settings.safety.telemetry_stale_timeout_s)
             and snap.attitude is not None
             and gps is not None
             and gps.fix_type >= settings.safety.min_gps_fix_type
@@ -344,7 +350,7 @@ def run_mission_app(
     finally:
         if web_gcs is not None:
             web_gcs.stop()
-        if movement is not None:
+        if movement is not None and (not settings.mission.qr_trial or movement.guided_session_active):
             try:
                 movement.hold_position()
             except Exception:
@@ -369,6 +375,10 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         settings = load_settings(args.config)
+        if args.qr_trial:
+            if args.gcs_setup or args.standby_geofence:
+                raise ConfigError("Save the trial circle separately before selecting --qr-trial.")
+            settings = trial_settings(settings)
         secondary = load_secondary_configs(settings)
     except ConfigError as exc:
         print(f"Configuration error: {exc}", file=sys.stderr)
@@ -386,6 +396,32 @@ def main(argv: list[str] | None = None) -> int:
 
     pending = find_pending_competition_configs(settings, secondary=secondary, check_secondary=True)
     calib_missing = secondary.get("camera_calib", {}).get("camera_matrix") is None
+    if args.qr_trial:
+        if secondary["boundary"].get("shape") != "circle":
+            pending.append("QR trial needs a saved circle with a surveyed center and radius.")
+        elif settings.navigation.boundary_margin_m is not None:
+            try:
+                definition = load_boundary_definition(settings.project.boundary_config)
+                if not math.isfinite(definition.circle_radius_m or 0):
+                    raise ConfigError("Trial circle radius must be finite.")
+                BoundaryManager(definition, margin_m=settings.navigation.boundary_margin_m, origin=None)
+            except (BoundaryError, ConfigError, ValueError) as exc:
+                pending.append(str(exc))
+        try:
+            rule = load_qr_rule(settings.project.qr_rule_config)
+            if rule.regex and re.compile(rule.regex).groups < rule.capture_group:
+                pending.append("QR capture group is missing from the extraction rule.")
+            elif rule.regex and rule.example_payload is not None:
+                extract_two_digit_code(rule.example_payload, rule)
+        except (ConfigError, ValueError) as exc:
+            pending.append(str(exc))
+        try:
+            calib = load_camera_calibration(settings.project.camera_calib_config)
+            if calib is None or (calib.image_width, calib.image_height) != (
+                    settings.camera.low_res_width, settings.camera.low_res_height):
+                pending.append("QR trial needs camera calibration for the detection stream resolution.")
+        except BoxDetectionError as exc:
+            pending.append(str(exc))
 
     if args.check_config:
         run_log = setup_logging(settings.logging, run_tag="startup")
@@ -398,7 +434,7 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"  - {item}")
             else:
                 print("All competition config values are populated and valid for READY.")
-            if calib_missing:
+            if calib_missing and not args.qr_trial:
                 print("  - [optional] config/camera_calib.json -> run tools/calibrate_camera.py")
             tile_info = inspect_offline_tiles(settings.project_root / "data" / "map_tiles")
             if tile_info["tiles_count"] > 0:

@@ -161,6 +161,10 @@ class DetectorProcess:
     def name(self) -> str:
         return self._backend_name
 
+    def is_alive(self) -> bool:
+        """Report worker liveness separately from inference freshness."""
+        return not self._closed and self._proc.is_alive()
+
     def detect(self, image: Any) -> list[BoxCandidate]:
         if self._closed:
             return []

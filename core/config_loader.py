@@ -8,6 +8,7 @@ the Raspberry Pi without any OS-specific path assumptions.
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -341,7 +342,8 @@ class MissionConfig:
     web_gcs_jpeg_quality: int = 55
     web_gcs_max_width: int = 400
     approach_timeout_s: float = 30.0
-    max_uav_phase_time_s: float = 180.0
+    max_uav_phase_time_s: float = 300.0
+    qr_trial: bool = False  # Runtime selection only. Never persist trial overrides.
 
 
 @dataclass(frozen=True)
@@ -801,7 +803,7 @@ def load_settings(
 
     def _mis_pos_float(key: str, default: float) -> float:
         val = mis_raw.get(key, default)
-        if isinstance(val, bool) or not isinstance(val, (int, float)) or float(val) <= 0.0:
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val <= 0:
             raise ConfigError(f"'mission.{key}' must be a positive number.")
         return float(val)
 
@@ -839,7 +841,7 @@ def load_settings(
         qr_max_scan_attempts=_require_positive_int(mis_raw, "qr_max_scan_attempts", "mission"),
         return_home_before_land=return_home,
         approach_timeout_s=_mis_pos_float("approach_timeout_s", 30.0),
-        max_uav_phase_time_s=_mis_pos_float("max_uav_phase_time_s", 180.0),
+        max_uav_phase_time_s=_mis_pos_float("max_uav_phase_time_s", 300.0),
     )
 
     return AppSettings(

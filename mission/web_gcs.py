@@ -27,6 +27,7 @@ import logging
 import math
 import re
 import shutil
+import sys
 import subprocess
 import threading
 import time
@@ -557,6 +558,8 @@ class WebGcsServer:
         self._pi_health_cache: dict[str, Any] | None = None
         self._pi_health_mono: float = 0.0
         self._prev_proc_stat: tuple[int, int] | None = None
+        # Resolve once at server creation, outside the telemetry request path.
+        self._vcgencmd = shutil.which("vcgencmd") if sys.platform == "linux" else None
 
     @property
     def server_address(self) -> tuple[str, int] | None:
@@ -619,7 +622,7 @@ class WebGcsServer:
                 temp_c = None
 
         raw_throttled: str | None = None
-        vcgencmd = shutil.which("vcgencmd")
+        vcgencmd = self._vcgencmd
         if vcgencmd is not None:
             try:
                 res = subprocess.run(

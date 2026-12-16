@@ -42,6 +42,34 @@ class CoverageGridSnapshot:
     cell_size_m: float = 1.0
 
 
+@dataclass(frozen=True)
+class CameraFootprint:
+    """Usable field of view on a flat plane for a level aircraft."""
+
+    near_m: float
+    far_m: float
+    width_intercept: float
+    width_slope: float
+
+    @classmethod
+    def project(cls, camera: CameraConfig, height_m: float, usable: float, pitch_deg: float) -> "CameraFootprint":
+        pitch = math.radians(pitch_deg)
+        half_angle = math.atan(usable * math.tan(math.radians(camera.vfov_deg / 2)))
+        if abs(pitch) + half_angle >= math.pi / 2:
+            raise ValueError("Camera footprint intersects the horizon.")
+        half_width = usable * math.tan(math.radians(camera.hfov_deg / 2))
+        return cls(height_m * math.tan(pitch - half_angle), height_m * math.tan(pitch + half_angle),
+                   half_width * height_m * math.cos(pitch), half_width * math.sin(pitch))
+
+    def contains(self, forward: float, right: float) -> bool:
+        return (self.near_m <= forward <= self.far_m
+                and abs(right) <= self.width_intercept + forward * self.width_slope)
+
+    @property
+    def radius_m(self) -> float:
+        return max(math.hypot(x, self.width_intercept + x * self.width_slope) for x in (self.near_m, self.far_m))
+
+
 class CoverageMap:
     """Tracks which safe cells inside the boundary have been observed by the camera."""
 
@@ -101,6 +129,7 @@ class CoverageMap:
         altitude_m: float,
         yaw_rad: float = 0.0,
         timestamp_mono: float | None = None,
+        camera_pitch_deg: float = 0.0,
     ) -> int:
         """Mark all safe cells inside the camera's ground footprint as visited.
 
@@ -109,10 +138,8 @@ class CoverageMap:
         if altitude_m <= 0 or not self._safe_cells:
             return 0
 
-        fwd_len, right_width = self.footprint_dimensions_m(altitude_m)
-        half_fwd = 0.5 * fwd_len
-        half_right = 0.5 * right_width
-        radius = math.hypot(half_fwd, half_right)
+        footprint = CameraFootprint.project(self._camera_cfg, altitude_m, self._usable_ratio, camera_pitch_deg)
+        radius = footprint.radius_m
 
         r_min = max(0, int(math.floor((north_m - radius - self._min_n) / self._cell_size_m)))
         r_max = min(self._rows - 1, int(math.floor((north_m + radius - self._min_n) / self._cell_size_m)))
@@ -136,7 +163,7 @@ class CoverageMap:
                     # Project NE offset into body Forward/Right frame
                     body_fwd = dn * cos_y + de * sin_y
                     body_right = -dn * sin_y + de * cos_y
-                    if abs(body_fwd) <= half_fwd and abs(body_right) <= half_right:
+                    if footprint.contains(body_fwd, body_right):
                         if self._visit_counts[key] == 0:
                             newly_visited += 1
                         self._visit_counts[key] += 1

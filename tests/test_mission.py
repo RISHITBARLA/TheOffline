@@ -333,6 +333,7 @@ class MissionManagerStateMachineTest(unittest.TestCase):
             self.assertEqual(mgr.state, MissionState.RESULT_VALIDATION)
 
             self.assertEqual(mgr.step(), MissionState.MISSION_COMPLETE)
+            mgr.wait_for_evidence()
             self.assertIsNotNone(mgr.saved_result)
             assert mgr.saved_result is not None
             self.assertEqual(mgr.saved_result.two_digit_code, "42")
@@ -496,6 +497,7 @@ class MissionManagerStateMachineTest(unittest.TestCase):
             self.assertEqual(mgr.step(), MissionState.QR_SCANNING)
             self.assertEqual(mgr.step(), MissionState.RESULT_VALIDATION)
             self.assertEqual(mgr.step(), MissionState.MISSION_COMPLETE)
+            mgr.wait_for_evidence()
             self.assertEqual(mgr.saved_result.two_digit_code, "42")
 
     def test_stale_telemetry_blocks_start_mission(self) -> None:
@@ -607,6 +609,7 @@ class MissionManagerStateMachineTest(unittest.TestCase):
                 time.sleep(0.02)
             self.assertEqual(mgr.state, MissionState.RESULT_VALIDATION)
             self.assertEqual(mgr.step(), MissionState.MISSION_COMPLETE)
+            mgr.wait_for_evidence()
             assert mgr.saved_result is not None
             self.assertEqual(mgr.saved_result.two_digit_code, "42")
             self.assertGreaterEqual(len(mgr.get_gcs_snapshot()["qr"]["attempt_log"]), 6)

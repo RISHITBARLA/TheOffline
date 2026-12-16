@@ -405,6 +405,7 @@ class SearchPlanner:
         altitude_m: float,
         yaw_rad: float = 0.0,
         timestamp_mono: float | None = None,
+        camera_pitch_deg: float = 0.0,
     ) -> None:
         """Record current drone observation in the coverage map and advance reached waypoints."""
         if altitude_m > 0:
@@ -414,6 +415,7 @@ class SearchPlanner:
                 altitude_m=altitude_m,
                 yaw_rad=yaw_rad,
                 timestamp_mono=timestamp_mono,
+                camera_pitch_deg=camera_pitch_deg,
             )
 
         accept_r = self._nav_cfg.waypoint_acceptance_radius_m

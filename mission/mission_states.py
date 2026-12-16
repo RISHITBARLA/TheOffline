@@ -87,6 +87,7 @@ ALLOWED_TRANSITIONS: dict[MissionState, frozenset[MissionState]] = {
     MissionState.RESULT_VALIDATION: frozenset(
         {
             MissionState.MISSION_COMPLETE,
+            MissionState.RETURN_OR_LAND,
             MissionState.SEARCHING,
             MissionState.FAILSAFE,
             MissionState.EMERGENCY,
@@ -137,6 +138,8 @@ class VisionDetectionEvent:
     frame_width: int
     frame_height: int
     tentative: bool = False
+    # Absolute local position projected using the pose sampled before inference.
+    box_ne: tuple[float, float] | None = None
 
 
 @dataclass(frozen=True)

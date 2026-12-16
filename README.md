@@ -1,5 +1,7 @@
 # Autonomous Search-and-Detect Drone (Offline)
 
+See the [7 m circle and QR trial](docs/QR_TRIAL.md) for the opt-in profile, offline comparisons, handoff checks and remaining flight validation.
+
 Companion computer software for a **Raspberry Pi 4 (`drone`)** wired to a **Pixhawk 2.4.8** (`TELEM2` -> `/dev/serial0`) running **ArduCopter** on an **S500 quadcopter**. Everything runs **100% offline** (no internet, no cloud APIs, no runtime downloads).
 
 > [!CAUTION]
