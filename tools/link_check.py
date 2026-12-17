@@ -68,7 +68,7 @@ def format_snapshot(snap: TelemetrySnapshot) -> str:
     if gps:
         gps_str = (
             f"{gps.fix_type_name} | sats={_fmt_opt(gps.satellites_visible, 'd')} "
-            f"| hdop={_fmt_opt(gps.hdop, '.2f')}"
+            f"| hdop={_fmt_opt(gps.hdop, '.2f')} | src={gps.source}"
         )
     else:
         gps_str = "waiting..."

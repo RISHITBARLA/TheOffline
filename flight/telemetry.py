@@ -113,9 +113,12 @@ class HeartbeatState:
     component_id: int | None = None
 
 
+GPS_SOURCE_FRESH_S = 5.0
+
+
 @dataclass(frozen=True)
 class GpsState:
-    """Latest raw GPS fix quality from GPS_RAW_INT."""
+    """Latest raw GPS fix quality from GPS_RAW_INT / GPS2_RAW."""
 
     fix_type: int
     fix_type_name: str
@@ -126,6 +129,7 @@ class GpsState:
     lon_deg: float | None
     alt_amsl_m: float | None
     timestamp_mono: float
+    source: str = "GPS1"
 
 
 @dataclass(frozen=True)
@@ -337,6 +341,8 @@ class TelemetryStore:
         self._target_system = target_system
         self._heartbeat: HeartbeatState | None = None
         self._gps: GpsState | None = None
+        self._gps1: GpsState | None = None
+        self._gps2: GpsState | None = None
         self._position: PositionState | None = None
         self._attitude: AttitudeState | None = None
         self._battery: BatteryState | None = None
@@ -373,6 +379,8 @@ class TelemetryStore:
 
         if msg_type == "GPS_RAW_INT":
             self._handle_gps_raw_int(msg, now_mono)
+        elif msg_type == "GPS2_RAW":
+            self._handle_gps2_raw(msg, now_mono)
         elif msg_type == "GLOBAL_POSITION_INT":
             self._handle_global_position_int(msg, now_mono)
         elif msg_type == "LOCAL_POSITION_NED":
@@ -427,13 +435,13 @@ class TelemetryStore:
             self._counts["HEARTBEAT"] += 1
             self._last_rx_mono["HEARTBEAT"] = now_mono
 
-    def _handle_gps_raw_int(self, msg: Any, now_mono: float) -> None:
+    def _parse_gps_raw(self, msg: Any, now_mono: float, source: str) -> GpsState:
         fix_type = int(msg.fix_type)
         sats_raw = int(msg.satellites_visible)
         eph_raw = int(msg.eph)
         epv_raw = int(msg.epv)
         has_fix = fix_type >= 2
-        gps = GpsState(
+        return GpsState(
             fix_type=fix_type,
             fix_type_name=GPS_FIX_TYPE_NAMES.get(fix_type, f"FIX_{fix_type}"),
             satellites_visible=None if sats_raw == 255 else sats_raw,
@@ -443,9 +451,41 @@ class TelemetryStore:
             lon_deg=msg.lon / 1e7 if has_fix else None,
             alt_amsl_m=msg.alt / 1000.0 if has_fix else None,
             timestamp_mono=now_mono,
+            source=source,
         )
+
+    def _select_best_gps_locked(self, now_mono: float) -> GpsState | None:
+        g1 = self._gps1
+        g2 = self._gps2
+        if g1 is None:
+            return g2
+        if g2 is None:
+            return g1
+
+        f1 = (now_mono - g1.timestamp_mono) <= GPS_SOURCE_FRESH_S
+        f2 = (now_mono - g2.timestamp_mono) <= GPS_SOURCE_FRESH_S
+        if f1 != f2:
+            return g1 if f1 else g2
+        if not f1 and not f2:
+            return g1 if g1.timestamp_mono >= g2.timestamp_mono else g2
+
+        if g1.fix_type != g2.fix_type:
+            return g1 if g1.fix_type > g2.fix_type else g2
+        if g1.fix_type < 2 and (g2.satellites_visible or -1) > (g1.satellites_visible or -1):
+            return g2
+        return g1
+
+    def _handle_gps_raw_int(self, msg: Any, now_mono: float) -> None:
+        gps1 = self._parse_gps_raw(msg, now_mono, "GPS1")
         with self._lock:
-            self._gps = gps
+            self._gps1 = gps1
+            self._gps = self._select_best_gps_locked(now_mono)
+
+    def _handle_gps2_raw(self, msg: Any, now_mono: float) -> None:
+        gps2 = self._parse_gps_raw(msg, now_mono, "GPS2")
+        with self._lock:
+            self._gps2 = gps2
+            self._gps = self._select_best_gps_locked(now_mono)
 
     def _handle_global_position_int(self, msg: Any, now_mono: float) -> None:
         boot_ms = int(msg.time_boot_ms)
@@ -660,10 +700,12 @@ class TelemetryStore:
         """Return an immutable snapshot of all current telemetry values."""
         now_mono = time.monotonic()
         with self._lock:
+            gps = self._select_best_gps_locked(now_mono)
+            self._gps = gps
             return TelemetrySnapshot(
                 captured_mono=now_mono,
                 heartbeat=self._heartbeat,
-                gps=self._gps,
+                gps=gps,
                 position=self._position,
                 attitude=self._attitude,
                 battery=self._battery,
@@ -688,7 +730,9 @@ class TelemetryStore:
 
     def get_gps(self) -> GpsState | None:
         """Return latest GPS fix, satellites, and HDOP snapshot."""
+        now_mono = time.monotonic()
         with self._lock:
+            self._gps = self._select_best_gps_locked(now_mono)
             return self._gps
 
     def get_position(self) -> PositionState | None:

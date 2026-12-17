@@ -23,7 +23,7 @@ from flight.pixhawk_connection import (
     PixhawkConnectionError,
     check_serial_port_holders,
 )
-from flight.telemetry import TelemetryService, TelemetryStore
+from flight.telemetry import GPS_SOURCE_FRESH_S, TelemetryService, TelemetryStore
 
 
 class FakeMavMsg:
@@ -532,6 +532,179 @@ class PixhawkAndTelemetryTest(unittest.TestCase):
             self.assertEqual(len(holders), 1)
             self.assertIn("pid=99999", holders[0])
             self.assertIn("main.py", holders[0])
+
+    def test_gps2_raw_fallback_and_staleness_behavior(self) -> None:
+        clock = DroneClock()
+
+        # 1. GPS_RAW_INT arrives with NO_GPS, then GPS2_RAW arrives with 3D_FIX -> selects GPS2
+        store_a = TelemetryStore(clock=clock, target_system=1)
+        t0 = 1000.0
+        with mock.patch("flight.telemetry.time.monotonic", return_value=t0):
+            store_a.handle_message(
+                FakeMavMsg(
+                    "GPS_RAW_INT",
+                    fix_type=0,
+                    lat=0,
+                    lon=0,
+                    alt=0,
+                    eph=65535,
+                    epv=65535,
+                    satellites_visible=0,
+                )
+            )
+            store_a.handle_message(
+                FakeMavMsg(
+                    "GPS2_RAW",
+                    fix_type=3,
+                    lat=172832384,
+                    lon=785537654,
+                    alt=530800,
+                    eph=110,
+                    epv=170,
+                    satellites_visible=12,
+                )
+            )
+            gps = store_a.get_gps()
+            snap = store_a.get_snapshot()
+        assert gps is not None and snap.gps is not None
+        self.assertEqual(gps.source, "GPS2")
+        self.assertEqual(gps.fix_type, 3)
+        self.assertEqual(gps.satellites_visible, 12)
+        self.assertAlmostEqual(gps.hdop or 0.0, 1.1)
+        self.assertEqual(snap.gps.source, "GPS2")
+        self.assertEqual(snap.gps.fix_type, 3)
+
+        # Reverse arrival order: GPS2_RAW (3D_FIX) first, then GPS_RAW_INT (NO_GPS) -> still keeps GPS2
+        store_b = TelemetryStore(clock=clock, target_system=1)
+        with mock.patch("flight.telemetry.time.monotonic", return_value=t0):
+            store_b.handle_message(
+                FakeMavMsg(
+                    "GPS2_RAW",
+                    fix_type=3,
+                    lat=172832384,
+                    lon=785537654,
+                    alt=530800,
+                    eph=110,
+                    epv=170,
+                    satellites_visible=12,
+                )
+            )
+            store_b.handle_message(
+                FakeMavMsg(
+                    "GPS_RAW_INT",
+                    fix_type=0,
+                    lat=0,
+                    lon=0,
+                    alt=0,
+                    eph=65535,
+                    epv=65535,
+                    satellites_visible=0,
+                )
+            )
+            gps_b = store_b.get_gps()
+            snap_b = store_b.get_snapshot()
+        assert gps_b is not None and snap_b.gps is not None
+        self.assertEqual(gps_b.source, "GPS2")
+        self.assertEqual(gps_b.fix_type, 3)
+        self.assertEqual(snap_b.gps.source, "GPS2")
+
+        # 2. Both GPS1 and GPS2 have 3D_FIX -> prefers primary GPS1
+        with mock.patch("flight.telemetry.time.monotonic", return_value=t0 + 0.5):
+            store_b.handle_message(
+                FakeMavMsg(
+                    "GPS_RAW_INT",
+                    fix_type=3,
+                    lat=172832400,
+                    lon=785537700,
+                    alt=530900,
+                    eph=95,
+                    epv=150,
+                    satellites_visible=10,
+                )
+            )
+            gps_both = store_b.get_gps()
+        assert gps_both is not None
+        self.assertEqual(gps_both.source, "GPS1")
+        self.assertEqual(gps_both.satellites_visible, 10)
+
+        # 3a. GPS2 degrades to NO_FIX while GPS1 reports NO_GPS -> degrades immediately
+        store_c = TelemetryStore(clock=clock, target_system=1)
+        with mock.patch("flight.telemetry.time.monotonic", return_value=t0):
+            store_c.handle_message(
+                FakeMavMsg(
+                    "GPS2_RAW",
+                    fix_type=3,
+                    lat=172832384,
+                    lon=785537654,
+                    alt=530800,
+                    eph=110,
+                    epv=170,
+                    satellites_visible=12,
+                )
+            )
+            store_c.handle_message(
+                FakeMavMsg(
+                    "GPS_RAW_INT",
+                    fix_type=0,
+                    lat=0,
+                    lon=0,
+                    alt=0,
+                    eph=65535,
+                    epv=65535,
+                    satellites_visible=0,
+                )
+            )
+        with mock.patch("flight.telemetry.time.monotonic", return_value=t0 + 1.0):
+            store_c.handle_message(
+                FakeMavMsg(
+                    "GPS2_RAW",
+                    fix_type=1,
+                    lat=0,
+                    lon=0,
+                    alt=0,
+                    eph=65535,
+                    epv=65535,
+                    satellites_visible=3,
+                )
+            )
+            gps_deg = store_c.get_gps()
+        assert gps_deg is not None
+        self.assertEqual(gps_deg.fix_type, 1)
+        self.assertEqual(gps_deg.fix_type_name, "NO_FIX")
+
+        # 3b. GPS2 stops arriving (> GPS_SOURCE_FRESH_S) while fresh GPS1 keeps reporting NO_GPS -> drops stale GPS2
+        with mock.patch("flight.telemetry.time.monotonic", return_value=t0 + 2.0):
+            store_c.handle_message(
+                FakeMavMsg(
+                    "GPS2_RAW",
+                    fix_type=3,
+                    lat=172832384,
+                    lon=785537654,
+                    alt=530800,
+                    eph=110,
+                    epv=170,
+                    satellites_visible=12,
+                )
+            )
+        t_expired = t0 + 2.0 + GPS_SOURCE_FRESH_S + 0.5
+        with mock.patch("flight.telemetry.time.monotonic", return_value=t_expired):
+            store_c.handle_message(
+                FakeMavMsg(
+                    "GPS_RAW_INT",
+                    fix_type=0,
+                    lat=0,
+                    lon=0,
+                    alt=0,
+                    eph=65535,
+                    epv=65535,
+                    satellites_visible=0,
+                )
+            )
+            gps_exp = store_c.get_gps()
+        assert gps_exp is not None
+        self.assertEqual(gps_exp.source, "GPS1")
+        self.assertEqual(gps_exp.fix_type, 0)
+        self.assertEqual(gps_exp.fix_type_name, "NO_GPS")
 
 
 if __name__ == "__main__":

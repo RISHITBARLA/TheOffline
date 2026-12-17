@@ -72,6 +72,7 @@ MESSAGE_NAME_TO_ID: dict[str, int] = {
     "SYS_STATUS": 1,
     "SYSTEM_TIME": 2,
     "GPS_RAW_INT": 24,
+    "GPS2_RAW": 124,
     "ATTITUDE": 30,
     "LOCAL_POSITION_NED": 32,
     "GLOBAL_POSITION_INT": 33,
