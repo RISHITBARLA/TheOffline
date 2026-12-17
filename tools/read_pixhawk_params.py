@@ -39,7 +39,12 @@ BENCH_FAILSAFE_PARAMS: tuple[str, ...] = (
     "BATT_FS_CRT_ACT",
     "FENCE_ENABLE",
     "FENCE_TYPE",
+    "FENCE_RADIUS",
+    "FENCE_ALT_MAX",
     "FENCE_ACTION",
+    "FENCE_MARGIN",
+    "FENCE_OPTIONS",
+    "FENCE_ALT_MAX_TP",
     "GUID_TIMEOUT",
     "SYSID_MYGCS",
 )
@@ -82,8 +87,13 @@ PARAM_DESCRIPTIONS: dict[str, str] = {
     "BATT_FS_LOW_ACT": "Low battery failsafe action (0=None, 1=Land, 2=RTL)",
     "BATT_FS_CRT_ACT": "Critical battery failsafe action (0=None, 1=Land, 2=RTL)",
     "FENCE_ENABLE": "ArduPilot onboard geofence enabled (0=Disabled, 1=Enabled)",
-    "FENCE_TYPE": "Onboard fence bitmask (1=MaxAlt, 2=Circle, 4=Polygon)",
-    "FENCE_ACTION": "Onboard fence breach action (1=RTL/Land, 4=Brake/Land)",
+    "FENCE_TYPE": "Onboard fence bitmask (1=MaxAlt, 2=Circle, 3=MaxAlt+Circle, 4=Polygon)",
+    "FENCE_RADIUS": "Onboard circular geofence radius in metres (>= 50 m recommended; must exceed Pi boundary & FENCE_MARGIN)",
+    "FENCE_ALT_MAX": "Onboard max altitude fence in metres (should sit above Pi safety.max_altitude_m, e.g. 15 m vs 10 m)",
+    "FENCE_ACTION": "Onboard fence breach action (0=ReportOnly, 1=RTL/Land, 4=Brake then Land)",
+    "FENCE_MARGIN": "Onboard fence margin in metres (must be < FENCE_RADIUS)",
+    "FENCE_OPTIONS": "Onboard fence options bitmask (leave bit 0 OFF so breach action can switch mode)",
+    "FENCE_ALT_MAX_TP": "Onboard max-alt reference (1 = above home)",
     "GUID_TIMEOUT": "Guided-mode velocity target timeout (seconds)",
     "SYSID_MYGCS": "Expected GCS MAVLink system ID (Pi uses settings.mavlink.source_system)",
     "SERIAL0_PROTOCOL": "USB/SERIAL0 protocol (2 = MAVLink 2)",
@@ -236,7 +246,11 @@ def read_parameters(
     return records
 
 
-def assess_bench_params(records: dict[str, RecordedParam], expected_gcs_sysid: int) -> list[str]:
+def assess_bench_params(
+    records: dict[str, RecordedParam],
+    expected_gcs_sysid: int,
+    pi_max_altitude_m: float | None = None,
+) -> list[str]:
     """Return read-only advisory notes about recorded failsafe parameter values."""
     notes: list[str] = []
     for name, rec in records.items():
@@ -252,6 +266,58 @@ def assess_bench_params(records: dict[str, RecordedParam], expected_gcs_sysid: i
         rec = records.get(key)
         if rec is not None and rec.found and rec.value is not None and rec.value == 0:
             notes.append(f"WARNING: {key}=0 ({label} is currently DISABLED on Pixhawk).")
+
+    fence_en = records.get("FENCE_ENABLE")
+    if fence_en is not None and fence_en.found and fence_en.value is not None and int(round(fence_en.value)) == 1:
+        f_type = records.get("FENCE_TYPE")
+        if f_type is not None and f_type.found and f_type.value is not None:
+            ftype_i = int(round(f_type.value))
+            if (ftype_i & 3) != 3:
+                notes.append(
+                    f"WARNING: FENCE_TYPE={ftype_i} does not enable both MaxAlt (1) and Circle (2) (recommended: 3)."
+                )
+
+        f_act = records.get("FENCE_ACTION")
+        if f_act is not None and f_act.found and f_act.value is not None and int(round(f_act.value)) == 0:
+            notes.append("WARNING: FENCE_ACTION=0 (Report Only); set 4 (Brake then Land) or 1 (RTL/Land).")
+
+        f_rad = records.get("FENCE_RADIUS")
+        f_mar = records.get("FENCE_MARGIN")
+        if f_rad is not None and f_rad.found and f_rad.value is not None:
+            if f_rad.value <= 30.0:
+                notes.append(
+                    f"WARNING: FENCE_RADIUS={f_rad.formatted_value()}m is <= 30m (recommend >= 50m so Pi geofence stops first)."
+                )
+            elif f_rad.value < 50.0:
+                notes.append(
+                    f"NOTE: FENCE_RADIUS={f_rad.formatted_value()}m is < 50m (50m+ recommended for ArduCopter circle fence)."
+                )
+            if f_mar is not None and f_mar.found and f_mar.value is not None and f_mar.value >= f_rad.value:
+                notes.append(
+                    f"WARNING: FENCE_MARGIN={f_mar.formatted_value()}m must be smaller than FENCE_RADIUS={f_rad.formatted_value()}m."
+                )
+
+        f_alt = records.get("FENCE_ALT_MAX")
+        if f_alt is not None and f_alt.found and f_alt.value is not None and pi_max_altitude_m is not None:
+            if f_alt.value <= pi_max_altitude_m:
+                notes.append(
+                    f"WARNING: FENCE_ALT_MAX={f_alt.formatted_value()}m <= Pi safety.max_altitude_m={pi_max_altitude_m:.1f}m "
+                    "(Pixhawk hard fence would trigger before Pi altitude clamp; keep FENCE_ALT_MAX >= Pi max + 5m)."
+                )
+
+        f_opt = records.get("FENCE_OPTIONS")
+        if f_opt is not None and f_opt.found and f_opt.value is not None:
+            if int(round(f_opt.value)) & 1:
+                notes.append(
+                    f"WARNING: FENCE_OPTIONS={f_opt.formatted_value()} has bit 0 set (disables mode change on breach; leave bit 0 OFF)."
+                )
+
+        f_alt_tp = records.get("FENCE_ALT_MAX_TP")
+        if f_alt_tp is not None and f_alt_tp.found and f_alt_tp.value is not None:
+            if int(round(f_alt_tp.value)) != 1:
+                notes.append(
+                    f"NOTE: FENCE_ALT_MAX_TP={f_alt_tp.formatted_value()} (default 1 = above home)."
+                )
 
     sysid_rec = records.get("SYSID_MYGCS")
     if sysid_rec and sysid_rec.found and sysid_rec.value is not None:
@@ -378,6 +444,7 @@ def main(argv: list[str] | None = None) -> int:
         notes = assess_bench_params(
             {k: records[k] for k in BENCH_FAILSAFE_PARAMS if k in records},
             expected_gcs_sysid=mav_cfg.source_system,
+            pi_max_altitude_m=settings.safety.max_altitude_m,
         )
         if args.telem_streams:
             prefix, mav_notes = identify_telem2_mav_prefix(records)

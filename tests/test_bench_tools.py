@@ -18,6 +18,7 @@ from tools.bench_failsafe_check import BenchStateTracker
 from tools.read_pixhawk_params import (
     BENCH_FAILSAFE_PARAMS,
     TELEM2_SERIAL_AND_MAV_PARAMS,
+    RecordedParam,
     assess_bench_params,
     identify_telem2_mav_prefix,
     read_parameters,
@@ -83,8 +84,13 @@ class ReadPixhawkParamsTest(unittest.TestCase):
             "BATT_FS_LOW_ACT": 2.0,
             "BATT_FS_CRT_ACT": 1.0,
             "FENCE_ENABLE": 1.0,
-            "FENCE_TYPE": 7.0,
-            "FENCE_ACTION": 1.0,
+            "FENCE_TYPE": 3.0,
+            "FENCE_RADIUS": 50.0,
+            "FENCE_ALT_MAX": 15.0,
+            "FENCE_ACTION": 4.0,
+            "FENCE_MARGIN": 2.0,
+            "FENCE_OPTIONS": 0.0,
+            "FENCE_ALT_MAX_TP": 1.0,
             "SYSID_MYGCS": 255.0,
             # Intentionally omit GUID_TIMEOUT to test graceful MISSING reporting
         }
@@ -108,9 +114,10 @@ class ReadPixhawkParamsTest(unittest.TestCase):
             self.assertFalse(records["GUID_TIMEOUT"].found)
             self.assertEqual(records["GUID_TIMEOUT"].formatted_value(), "MISSING")
 
-            notes = assess_bench_params(records, expected_gcs_sysid=255)
+            notes = assess_bench_params(records, expected_gcs_sysid=255, pi_max_altitude_m=10.0)
             self.assertTrue(any("FS_GCS_ENABLE=0" in n for n in notes))
             self.assertTrue(any("GUID_TIMEOUT" in n for n in notes))
+            self.assertFalse(any("FENCE_" in n for n in notes))
 
             with tempfile.TemporaryDirectory() as tmp:
                 md_path, json_path = write_param_files(
@@ -161,6 +168,26 @@ class ReadPixhawkParamsTest(unittest.TestCase):
             self.assertEqual(recs["SERIAL2_BAUD"].formatted_value(), "57")
         finally:
             conn.close()
+
+    def test_fence_param_advisory_warnings(self) -> None:
+        bad_records = {
+            "FENCE_ENABLE": RecordedParam("FENCE_ENABLE", True, 1.0, 9, ""),
+            "FENCE_TYPE": RecordedParam("FENCE_TYPE", True, 1.0, 9, ""),
+            "FENCE_RADIUS": RecordedParam("FENCE_RADIUS", True, 25.0, 9, ""),
+            "FENCE_ALT_MAX": RecordedParam("FENCE_ALT_MAX", True, 10.0, 9, ""),
+            "FENCE_ACTION": RecordedParam("FENCE_ACTION", True, 0.0, 9, ""),
+            "FENCE_MARGIN": RecordedParam("FENCE_MARGIN", True, 25.0, 9, ""),
+            "FENCE_OPTIONS": RecordedParam("FENCE_OPTIONS", True, 1.0, 9, ""),
+            "FENCE_ALT_MAX_TP": RecordedParam("FENCE_ALT_MAX_TP", True, 0.0, 9, ""),
+        }
+        notes = assess_bench_params(bad_records, expected_gcs_sysid=255, pi_max_altitude_m=10.0)
+        self.assertTrue(any("FENCE_TYPE=1" in n for n in notes))
+        self.assertTrue(any("FENCE_ACTION=0" in n for n in notes))
+        self.assertTrue(any("FENCE_RADIUS=25m" in n for n in notes))
+        self.assertTrue(any("FENCE_MARGIN=25m" in n for n in notes))
+        self.assertTrue(any("FENCE_ALT_MAX=10m" in n for n in notes))
+        self.assertTrue(any("FENCE_OPTIONS=1" in n for n in notes))
+        self.assertTrue(any("FENCE_ALT_MAX_TP=0" in n for n in notes))
 
 
 class BenchFailsafeTrackerTest(unittest.TestCase):

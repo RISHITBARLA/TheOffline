@@ -30,7 +30,7 @@ class ConfigAndLoggingTest(unittest.TestCase):
         self.assertEqual(settings.safety.max_horizontal_speed_mps, 3.0)
         self.assertEqual(settings.safety.max_vertical_speed_mps, 1.5)
         self.assertEqual(settings.safety.min_altitude_m, 1.5)
-        self.assertEqual(settings.safety.max_altitude_m, 20.0)
+        self.assertEqual(settings.safety.max_altitude_m, 10.0)
         self.assertEqual(settings.navigation.boundary_margin_m, 2.0)
         self.assertEqual(settings.navigation.search_altitude_m, 5.5)
         self.assertEqual(settings.navigation.search_speed_mps, 2.0)

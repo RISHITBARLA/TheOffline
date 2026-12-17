@@ -19,7 +19,7 @@ cd ~/autonomous_drone
 source .venv/bin/activate
 python -m tools.read_pixhawk_params
 ```
-This reads all 11 parameters via `PARAM_REQUEST_READ` and writes `logs/pixhawk_failsafe_params.md` + `.json` **without changing anything**. Copy the values into the table below:
+This reads all 16 parameters via `PARAM_REQUEST_READ` and writes `logs/pixhawk_failsafe_params.md` + `.json` **without changing anything**. Copy the values into the table below:
 
 | Parameter | Recorded Value | What It Controls on ArduCopter 4.7.2 | Recommended / Safe Bench Check | Pass / Fail |
 |---|---:|---|---|---|
@@ -29,9 +29,14 @@ This reads all 11 parameters via `PARAM_REQUEST_READ` and writes `logs/pixhawk_f
 | `FS_EKF_ACTION` | `________` | Action if EKF/GPS+compass estimates diverge | `1`=Land (or `2`=AltHold, `3`=Land in Stabilize) | `[ ]` |
 | `BATT_FS_LOW_ACT` | `________` | Low-battery failsafe action | `1`=Land or `2`=RTL (matches 3S cutoff) | `[ ]` |
 | `BATT_FS_CRT_ACT` | `________` | Critical-battery failsafe action | `1`=Land (must not be `0`) | `[ ]` |
-| `FENCE_ENABLE` | `________` | Onboard Pixhawk geofence backup | Check whether enabled (`1`) or disabled (`0`) | `[ ]` |
-| `FENCE_TYPE` | `________` | Active fence geometry bitmask (Alt / Circle / Poly) | Record active bitmask | `[ ]` |
-| `FENCE_ACTION` | `________` | Onboard fence breach action (`1`=RTL/Land, etc.) | Non-zero if fence enabled | `[ ]` |
+| `FENCE_ENABLE` | `________` | Onboard Pixhawk geofence backup | `1` (Enabled) | `[ ]` |
+| `FENCE_TYPE` | `________` | Active fence geometry bitmask (Alt / Circle / Poly) | `3` (MaxAlt `1` + Circle `2`) | `[ ]` |
+| `FENCE_RADIUS` | `________` | Onboard circular geofence radius (m) | `>= 50 m` (outside Pi fence so Pi stops first) | `[ ]` |
+| `FENCE_ALT_MAX` | `________` | Onboard max altitude fence (m) | `15 m` (`5 m` above Pi `safety.max_altitude_m = 10 m`) | `[ ]` |
+| `FENCE_ACTION` | `________` | Onboard fence breach action (`1`=RTL/Land, `4`=Brake then Land) | `4` (Brake, then Land — leaves `GUIDED` so Pi stops cleanly) | `[ ]` |
+| `FENCE_MARGIN` | `________` | Onboard fence margin (m) | Default (must be `< FENCE_RADIUS`) | `[ ]` |
+| `FENCE_OPTIONS` | `________` | Onboard fence options bitmask | Bit 0 OFF (allows mode change on breach) | `[ ]` |
+| `FENCE_ALT_MAX_TP` | `________` | Onboard max-alt reference frame | Default `1` (above home) | `[ ]` |
 | `GUID_TIMEOUT` | `________` | Guided velocity command timeout before stop | Record value (typically `3` s in 4.7.2) | `[ ]` |
 | `SYSID_MYGCS` | `________` | GCS MAVLink system ID Pixhawk tracks for `FS_GCS` | Should match `settings.mavlink.source_system` (`255`) | `[ ]` |
 

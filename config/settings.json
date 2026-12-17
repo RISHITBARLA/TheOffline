@@ -48,7 +48,7 @@
     "max_horizontal_speed_mps": 3.0,
     "max_vertical_speed_mps": 1.5,
     "min_altitude_m": 1.5,
-    "max_altitude_m": 20.0,
+    "max_altitude_m": 10.0,
     "battery_cells": 3,
     "battery_capacity_mah": 5200,
     "battery_reserve_cell_v": 3.5,
