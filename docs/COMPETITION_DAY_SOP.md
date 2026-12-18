@@ -64,7 +64,7 @@
 ## 5. Pilot Briefing & Launch Sequence
 
 - [ ] **Brief the RC Safety Pilot before arming:**
-  1. Software **NEVER arms** and **NEVER switches into `GUIDED`**.
+  1. Use the default RC launch for this procedure. Keep the optional `--web-launch` test controls disabled.
   2. Pilot switches TX flight mode switch positions: confirm `STABILIZE`/`LOITER`, `GUIDED`, and `RTL`/`LAND` visually or via status check.
   3. **Start companion software (`python main.py` or `systemctl start drone-mission.service`)** while drone sits level & disarmed on the pad.
   4. Wait for status LED **`READY` slow blink** (`0.8s` ON / `0.8s` OFF). If LED/buzzer enters rapid `FAILSAFE` beep, **DO NOT ARM** — fix config/GPS/EKF first!

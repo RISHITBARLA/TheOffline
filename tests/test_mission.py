@@ -342,6 +342,20 @@ class MissionManagerStateMachineTest(unittest.TestCase):
             self.assertEqual(mgr.step(), MissionState.RETURN_OR_LAND)
             self.assertIn(MAV_CMD_NAV_LAND, [cmd for cmd, _ in self.master.all_commands_long])
 
+    def test_gps_fix_without_ekf_position_blocks_start(self) -> None:
+        self._push_telem(mode="GUIDED", armed=True, alt_m=5, sats=9, hdop=0.88)
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr, btn = self._build_manager(tmp)
+            for _ in range(4):
+                mgr.step()
+            self.store._ekf = dataclasses.replace(self.store._ekf, flags=1, pos_horiz_abs_ok=False)
+            snap = mgr.get_gcs_snapshot()
+            self.assertTrue(snap["readiness"]["gps_ok"])
+            self.assertFalse(snap["allowed_commands"]["start_mission"])
+            self.assertIn("no absolute horizontal position", snap["telemetry"]["ekf_detail"])
+            btn.trigger_simulated_hold()
+            self.assertEqual(mgr.step(), MissionState.AWAIT_START)
+
     def test_pilot_mode_override_triggers_permanent_emergency(self) -> None:
         self._push_telem(mode="GUIDED", armed=True, alt_m=5.0)
         with tempfile.TemporaryDirectory() as tmp:

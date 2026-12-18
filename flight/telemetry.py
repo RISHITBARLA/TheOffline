@@ -34,6 +34,10 @@ LOGGER = logging.getLogger(__name__)
 
 # Bitmask on HEARTBEAT.base_mode indicating whether motors are armed (read-only check).
 MAV_MODE_FLAG_SAFETY_ARMED = 0x80
+MAV_LANDED_STATE_ON_GROUND = 1
+MAV_LANDED_STATE_IN_AIR = 2
+MAV_SYS_STATUS_PREARM_CHECK = 1 << 28
+MAV_SYS_STATUS_SENSOR_RC_RECEIVER = 1 << 16
 
 COPTER_MODE_NAMES: dict[int, str] = {
     0: "STABILIZE",
@@ -274,6 +278,11 @@ class TelemetrySnapshot:
     rc: RcChannelsState | None = None
     vfr_hud: VfrHudState | None = None
     stream_last_rx_mono: dict[str, float] = field(default_factory=dict)
+    landed_state: int | None = None
+    prearm_healthy: bool | None = None
+    rc_healthy: bool | None = None
+    prearm_warning: str | None = None
+    command_acks: dict[int, tuple[float, int]] = field(default_factory=dict)
 
     @property
     def heartbeat_age_s(self) -> float | None:
@@ -353,6 +362,11 @@ class TelemetryStore:
         self._statustexts: deque[str] = deque(maxlen=20)
         self._counts: Counter[str] = Counter()
         self._last_rx_mono: dict[str, float] = {}
+        self._landed_state: int | None = None
+        self._prearm_healthy: bool | None = None
+        self._rc_healthy: bool | None = None
+        self._prearm_warning: tuple[float, str] | None = None
+        self._command_acks: dict[int, tuple[float, int]] = {}
 
     def set_target_system(self, target_system: int) -> None:
         """Restrict HEARTBEAT updates to a specific autopilot system ID."""
@@ -374,8 +388,20 @@ class TelemetryStore:
             return
 
         with self._lock:
+            if self._target_system is not None and msg.get_srcSystem() != self._target_system:
+                return
+            if msg_type in {"EXTENDED_SYS_STATE", "COMMAND_ACK", "SYS_STATUS", "RC_CHANNELS"}:
+                hb = self._heartbeat
+                if hb is None and msg_type in {"EXTENDED_SYS_STATE", "COMMAND_ACK"}:
+                    return
+                if hb and (msg.get_srcSystem(), msg.get_srcComponent()) != (hb.system_id, hb.component_id):
+                    return
             self._counts[msg_type] += 1
             self._last_rx_mono[msg_type] = now_mono
+            if msg_type == "EXTENDED_SYS_STATE":
+                self._landed_state = int(msg.landed_state)
+            elif msg_type == "COMMAND_ACK":
+                self._command_acks[int(msg.command)] = (now_mono, int(msg.result))
 
         if msg_type == "GPS_RAW_INT":
             self._handle_gps_raw_int(msg, now_mono)
@@ -569,7 +595,11 @@ class TelemetryStore:
         volt_v = None if (volt_mv == 65535 or volt_mv <= 0) else volt_mv / 1000.0
         curr_a = None if curr_ca < 0 else curr_ca / 100.0
         rem = None if rem_pct < 0 else rem_pct
+        present = int(getattr(msg, "onboard_control_sensors_present", 0))
+        health = int(getattr(msg, "onboard_control_sensors_health", 0))
         with self._lock:
+            self._prearm_healthy = bool(health & MAV_SYS_STATUS_PREARM_CHECK) if present & MAV_SYS_STATUS_PREARM_CHECK else None
+            self._rc_healthy = bool(health & MAV_SYS_STATUS_SENSOR_RC_RECEIVER) if present & MAV_SYS_STATUS_SENSOR_RC_RECEIVER else None
             prev = self._battery
             if volt_v is None and prev is not None and (now_mono - prev.timestamp_mono) < 5.0:
                 volt_v = prev.voltage_v
@@ -691,6 +721,9 @@ class TelemetryStore:
             return
         with self._lock:
             self._statustexts.append(text)
+            if any(t in text.lower() for t in ("prearm:", "arm:", "arming checks", "check safety switch",
+                                                "radio failsafe", "rc failsafe")):
+                self._prearm_warning = (time.monotonic(), text)
         if severity <= 4:
             LOGGER.warning("Pixhawk STATUSTEXT (sev=%d): %s", severity, text)
         else:
@@ -716,6 +749,12 @@ class TelemetryStore:
                 rc=self._rc,
                 vfr_hud=self._vfr_hud,
                 stream_last_rx_mono=dict(self._last_rx_mono),
+                landed_state=self._landed_state,
+                prearm_healthy=self._prearm_healthy,
+                rc_healthy=self._rc_healthy,
+                prearm_warning=(self._prearm_warning[1] if self._prearm_warning
+                                and now_mono - self._prearm_warning[0] <= 10.0 else None),
+                command_acks=dict(self._command_acks),
             )
 
     def get_mode(self) -> str | None:

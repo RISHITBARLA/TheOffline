@@ -12,7 +12,9 @@ artifacts on sharp or concave corners.
 
 from __future__ import annotations
 
+import heapq
 import math
+from functools import cached_property
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Sequence
@@ -352,16 +354,85 @@ class BoundaryManager:
         p2: LocalPointNE,
         sample_step_m: float = 0.5,
     ) -> bool:
-        """Return True if both endpoints and sampled points along p1->p2 stay inside safe area."""
-        dist = math.hypot(p2.north_m - p1.north_m, p2.east_m - p1.east_m)
-        steps = max(2, int(math.ceil(dist / max(0.1, sample_step_m))))
-        for idx in range(steps + 1):
-            t = idx / float(steps)
-            n = p1.north_m + t * (p2.north_m - p1.north_m)
-            e = p1.east_m + t * (p2.east_m - p1.east_m)
-            if not self.is_inside_safe(n, e):
+        """Check the continuous leg, including notches narrower than a sampling step."""
+        if not all(self.is_inside_safe(p.north_m, p.east_m) for p in (p1, p2)):
+            return False
+        if self._shape == "circle":
+            return True
+        n, e = p1.north_m, p1.east_m
+        dn, de = p2.north_m - n, p2.east_m - e
+        cuts = [0.0, 1.0]
+        for i, a in enumerate(self._vertices_ne):
+            b = self._vertices_ne[i - 1]
+            # For disjoint segments the closest pair includes an endpoint.
+            # p1 and p2 were already checked against every edge above.
+            if point_to_segment_distance_m(a.north_m, a.east_m, n, e, p2.north_m, p2.east_m) < self._margin_m - 1e-6:
                 return False
+            x, y = b.north_m - a.north_m, b.east_m - a.east_m
+            det = dn * y - de * x
+            if abs(det) < 1e-12:
+                continue
+            u, v = a.north_m - n, a.east_m - e
+            t, s = (u * y - v * x) / det, (u * de - v * dn) / det
+            if 0 <= t <= 1 and 0 <= s <= 1:
+                if self._margin_m > 0:
+                    return False
+                cuts.append(t)
+        if not self._margin_m:
+            cuts.sort()
+            for lo, hi in zip(cuts, cuts[1:]):
+                t = (lo + hi) / 2
+                if not self.is_inside_outer(n + t * dn, e + t * de):
+                    return False
         return True
+
+    @cached_property
+    def _turn_points(self) -> tuple[LocalPointNE, ...]:
+        """Candidate detours around the inset arcs of concave corners."""
+        vs = self._vertices_ne
+        area = sum(vs[i-1].north_m * p.east_m - vs[i-1].east_m * p.north_m for i, p in enumerate(vs))
+        points = [self.safe_anchor]
+        radius = self.margin_m * 1.05 + 0.15
+        for i, p in enumerate(vs):
+            a, b = vs[i-1], vs[(i+1) % len(vs)]
+            turn = ((p.north_m - a.north_m) * (b.east_m - p.east_m)
+                    - (p.east_m - a.east_m) * (b.north_m - p.north_m))
+            if turn * area >= 0:
+                continue
+            for j in range(16):
+                angle = math.tau * j / 16
+                n, e = p.north_m + radius * math.cos(angle), p.east_m + radius * math.sin(angle)
+                if self.is_inside_safe(n, e):
+                    points.append(LocalPointNE(n, e))
+        return tuple(points)
+
+    def safe_route(self, start: LocalPointNE, goal: LocalPointNE) -> list[LocalPointNE] | None:
+        """Shortest visible detour through turn points, excluding start. Fail closed."""
+        if self.is_segment_safe(start, goal):
+            return [goal]
+        if (self.shape == "circle" or not self.is_inside_safe(start.north_m, start.east_m)
+                or not self.is_inside_safe(goal.north_m, goal.east_m)):
+            return None
+        nodes = (start, goal, *self._turn_points)
+        costs = {0: 0.0}
+        parent: dict[int, int] = {}
+        queue = [(0.0, 0)]
+        while queue:
+            cost, i = heapq.heappop(queue)
+            if i == 1:
+                route = []
+                while i:
+                    route.append(nodes[i])
+                    i = parent[i]
+                return route[::-1]
+            if cost > costs[i]:
+                continue
+            for j, p in enumerate(nodes):
+                new = cost + math.hypot(nodes[i].north_m - p.north_m, nodes[i].east_m - p.east_m)
+                if new < costs.get(j, math.inf) and self.is_segment_safe(nodes[i], p):
+                    costs[j], parent[j] = new, i
+                    heapq.heappush(queue, (new, j))
+        return None
 
     def will_motion_stay_safe(
         self,

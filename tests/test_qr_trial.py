@@ -7,6 +7,7 @@ import unittest
 from unittest import mock
 
 import main
+from core.config_loader import load_settings
 from flight.movement_controller import MovementController
 from flight.pixhawk_connection import MAV_CMD_NAV_LAND
 from mission import qr_trial
@@ -14,6 +15,7 @@ from mission.mission_states import MissionState as State, QrScanCompletedEvent, 
 from navigation.boundary_manager import BoundaryDefinition, BoundaryManager
 from navigation.coverage_map import CameraFootprint
 from navigation.geo import local_ne_to_gps
+from navigation.grid_geofence import grid_cells_to_boundary_definition
 from navigation.search_planner import SearchPlanner
 from tests import test_autonomous_flow_e2e as fixture
 from vision.box_detection import BoxCandidate, CameraCalibration, ConfirmedBoxResult, GroundOffsetEstimate
@@ -63,6 +65,111 @@ class TrialTest(unittest.TestCase):
             box_ne=(x, y),
         ))
         return self.m.step()
+
+    def prepare_grid(self):
+        f = self.f
+        s = f.settings = self.base
+        cells = [[r, c] for r in range(-2, 2) for c in range(-6, 6)]
+        grid = grid_cells_to_boundary_definition(cells, 5.0, f.origin)
+        f.boundary = BoundaryManager(grid, margin_m=2.0, origin=f.origin)
+        f.planner = SearchPlanner(f.boundary, s.camera, s.navigation, s.safety)
+        f.movement = MovementController(f.conn, f.store, s.safety, s.control, s.mavlink, f.boundary)
+        self.m, self.btn = f._make_mgr(self.tmp, camera_calibration=CALIB)
+        for _ in range(6):
+            self.push()
+            self.m.step()
+        self.assertEqual(self.m.state, State.AWAIT_START)
+        self.assertFalse(f.master.velocity_targets)
+
+    def test_web_start_rechecked_and_no_delayed_start(self):
+        self.prepare_grid()
+        self.assertTrue(self.m.enqueue_remote_command("start_mission")[0])
+        self.assertTrue(self.m.get_gcs_snapshot()["start_pending"])
+        self.assertFalse(self.m.enqueue_remote_command("start_mission")[0])
+        self.push(mode="LOITER")
+        self.assertEqual(self.m.step(), State.AWAIT_START)
+        self.assertIn("GUIDED", self.m.get_gcs_snapshot()["start_result"])
+        self.assertFalse(self.m.enqueue_remote_command("start_mission")[0])
+        self.push()
+        self.assertEqual(self.m.step(), State.AWAIT_START)
+        self.assertFalse(self.f.master.velocity_targets)
+        self.assertTrue(self.m.enqueue_remote_command("start_mission")[0])
+        self.t += 3
+        self.push()
+        self.assertEqual(self.m.step(), State.AWAIT_START)
+        self.assertIn("expired", self.m.get_gcs_snapshot()["start_result"])
+        self.assertIsNone(self.m._search_start_mono)
+
+    def test_grid_rtl_overrides_pending_start(self):
+        self.prepare_grid()
+        self.assertTrue(self.m.enqueue_remote_command("start_mission")[0])
+        self.assertTrue(self.m.enqueue_remote_command("rtl")[0])
+        self.assertEqual(self.m.step(), State.EMERGENCY)
+        self.assertFalse(self.m.get_gcs_snapshot()["start_pending"])
+        self.assertFalse(self.f.master.velocity_targets)
+        self.assertIsNone(self.m._search_start_mono)
+
+    def test_grid_waypoint_then_turn_and_descend(self):
+        self.prepare_grid()
+        self.assertTrue(self.m.enqueue_remote_command("start_mission")[0])
+        self.assertEqual(self.m.step(), State.SEARCHING)
+        self.assertIn("accepted", self.m.get_gcs_snapshot()["start_result"])
+        self.assertEqual(self.observe(age=0.3), State.SEARCHING)  # captured before Start
+        self.assertEqual(self.observe(visible=False), State.SEARCHING)
+        wp = self.m._last_plan_status.next_waypoint
+        vx, vy, vz, _ = self.f.master.velocity_targets[-1][2:]
+        self.assertGreater(vx * wp.north_m + vy * wp.east_m, 0)
+        self.assertAlmostEqual(vx * wp.east_m - vy * wp.north_m, 0)
+        self.assertIn("Commanded", self.m.status_reason)
+        self.assertIsNone(self.m.get_gcs_snapshot()["map"]["target_box_ne"])
+        self.assertEqual(self.observe(x=6.75, y=0.7), State.BOX_DETECTED)
+        self.assertTrue(self.m.get_gcs_snapshot()["vision"]["target_visible"])
+        self.assertEqual(self.m._qr_step_altitudes, [5.5, 5, 4, 3.5, 3])
+        self.assertEqual(self.observe(x=6.75, y=0.7), State.TARGET_ALIGNMENT)
+        self.observe(x=6.75, y=0.7)
+        vx, vy, vz, yaw = self.f.master.velocity_targets[-1][2:]
+        self.assertGreater(yaw, 0)
+        self.assertEqual((vx, vy, vz), (0, 0, 0))
+        for _ in range(4):
+            self.observe(x=6.75)
+        vx, vy, vz, yaw = self.f.master.velocity_targets[-1][2:]
+        self.assertGreater(vx, 0)
+        self.assertGreater(vz, 0)
+        self.assertEqual(vy, 0)
+        self.observe(visible=False)
+        self.assertEqual(self.f.master.velocity_targets[-1][2:], (0, 0, 0, 0))
+        self.assertFalse(self.m.get_gcs_snapshot()["vision"]["target_visible"])
+        self.m.enqueue_remote_command("rtl")
+        self.assertEqual(self.m.step(), State.EMERGENCY)
+        self.assertIsNone(self.m.get_gcs_snapshot()["map"]["target_box_ne"])
+
+    def test_grid_strip_turns_with_configured_acceleration_and_fence(self):
+        self.base = replace(self.base, control=load_settings().control)
+        self.prepare_grid()
+        self.btn.trigger_simulated_hold()
+        self.assertEqual(self.m.step(), State.SEARCHING)
+        n = e = yaw = 0.0
+        height = 7.0
+        # Ideal velocity tracking, with control running faster than inference.
+        for i in range(500):
+            self.t += .101
+            self.f._push_telem(mode="GUIDED", armed=True, alt_m=height, north_m=n, east_m=e)
+            self.f.store._attitude = replace(self.f.store._attitude, yaw_rad=yaw)
+            if i % 2 == 0:
+                self.m._vision_queue.put(VisionDetectionEvent(
+                    self.t, ConfirmedBoxResult(False, 0, 5, False, None), None, 640, 480))
+            self.assertEqual(self.m.step(), State.SEARCHING)
+            self.assertNotIn("Blocked", self.m.status_reason)
+            self.assertTrue(self.f.boundary.is_inside_safe(n, e))
+            vx, vy, vz, yr = self.f.master.velocity_targets[-1][2:]
+            n += .101 * (vx * math.cos(yaw) - vy * math.sin(yaw))
+            e += .101 * (vx * math.sin(yaw) + vy * math.cos(yaw))
+            yaw += .101 * yr
+            height -= .101 * vz
+            if self.f.planner.current_waypoint_index >= 3:
+                break
+        self.assertGreaterEqual(self.f.planner.current_waypoint_index, 3)
+        self.assertGreater(self.f.planner.coverage_map.get_stats().visited_cells, 0)
 
     def test_profile_and_readiness(self):
         s = self.f.settings
@@ -367,6 +474,85 @@ class TrialTest(unittest.TestCase):
         self.assertTrue(self.m.enqueue_remote_command("return_guided")[0])
         self.push(north=6)
         self.assertEqual(self.m.step(), State.RETURN_OR_LAND)
+
+    def test_normal_circle_tracks_an_edge_box_to_two_metres(self):
+        f = self.f
+        s = f.settings = replace(self.base, mission=replace(self.base.mission, qr_scan_altitude_m=2.0))
+        f.planner = SearchPlanner(f.boundary, s.camera, s.navigation, s.safety)
+        f.movement = MovementController(f.conn, f.store, s.safety, s.control, s.mavlink, f.boundary)
+        self.m, self.btn = f._make_mgr(self.tmp, camera_calibration=CALIB)
+        self.start()
+        self.assertEqual(self.observe(x=30.1, north=24, height=5.5), State.SEARCHING)
+        self.assertIsNone(self.m._target_box_ne)
+        h, n, x = 5.5, 24.0, 29.98
+        self.assertEqual(self.observe(x=x, height=h, north=n), State.BOX_DETECTED)
+        self.assertEqual(self.m._qr_step_altitudes, [5.5, 5, 4, 3.5, 3, 2.5, 2])
+        scans = []
+        for _ in range(300):
+            if self.m.state == State.QR_SCANNING:
+                scans.append(h)
+                self.push(h, n)
+                self.m._qr_scan_in_progress = True
+                result = DECODE if h <= 2.1 else None
+                self.m._qr_queue.put(QrScanCompletedEvent(self.t, result, "image", 2 if result else 0, 2))
+                if self.m.step() == State.RESULT_VALIDATION:
+                    break
+            else:
+                self.observe(x=x, height=h, north=n)
+            vx, vy, down, _ = f.master.velocity_targets[-1][2:]
+            self.assertTrue(f.boundary.will_motion_stay_safe(n, 0, vx, vy, s.control.boundary_lookahead_s))
+            n += .21 * vx
+            h -= .21 * down
+            self.assertGreaterEqual(h, 2)
+            self.assertTrue(CameraFootprint.project(s.camera, h - .25, 1, 45).contains(x-n, 0))
+        self.assertEqual(self.m.state, State.RESULT_VALIDATION, self.m.status_reason)
+        self.assertEqual(len(scans), 7)
+        self.assertEqual(self.m.step(), State.MISSION_COMPLETE)
+        self.m.wait_for_evidence()
+        self.assertEqual(self.m.get_gcs_snapshot()["qr"]["two_digit_code"], "42")
+
+    def test_missing_captures_require_bounded_reacquisition_at_same_height(self):
+        self.prepare_grid()
+        self.btn.trigger_simulated_hold()
+        self.assertEqual(self.m.step(), State.SEARCHING)
+        self.assertEqual(self.observe(x=5.25, height=5.5), State.BOX_DETECTED)
+        for attempt in range(self.base.mission.qr_max_scan_attempts):
+            for _ in range(12):
+                if self.observe(x=5.25, height=5.5) == State.QR_SCANNING:
+                    break
+            self.assertEqual(self.m.state, State.QR_SCANNING)
+            self.m._qr_scan_in_progress = True
+            self.m._qr_queue.put(QrScanCompletedEvent(self.t, None, None, 0, 0))
+            self.m.step()
+            self.assertEqual(self.m._qr_step_index, 0)
+            if attempt + 1 < self.base.mission.qr_max_scan_attempts:
+                self.assertEqual(self.m.state, State.TARGET_ALIGNMENT)
+                self.assertFalse(self.m._trial_visible)
+        self.assertEqual(self.m.state, State.RETURN_OR_LAND)
+
+    def test_low_contrast_main_y_burst_uses_separate_frames(self):
+        from vision.qr_scanner import QRScanner, cv2, np
+        if not hasattr(cv2, "QRCodeEncoder_create"):
+            self.skipTest("Requires OpenCV QR encoder")
+        camera = self.m._camera = mock.MagicMock(spec=FastCamera)
+        self.m._qr_scanner = QRScanner(self.f.settings.vision)
+        self.m._state = State.QR_SCANNING
+        # A faint printed code in a simulated high-resolution luminance plane.
+        symbol = cv2.QRCodeEncoder_create().encode("42")[2:-2, 2:-2]
+        label = np.repeat(np.repeat(symbol, 5, axis=0), 5, axis=1)
+        plane = np.full((1520, 2028), 114, dtype=np.uint8)
+        plane[708:813, 962:1067] = cv2.GaussianBlur((label/18 + 100).astype(np.uint8), (5, 5), .8)
+        def capture(**_kw):
+            self.t += .05
+            return CapturedFrame(None, self.t, 640, 480, "fast", main_y=plane,
+                                 main_y_timestamp_mono=self.t, main_size=(2028, 1520))
+        camera.get_latest_frame.side_effect = capture
+        self.m._qr_scan_worker((300, 220, 40, 40), 4, False)
+        result = self.m._qr_queue.get_nowait()
+        self.assertEqual(result.votes, 2, self.m._qr_attempt_log)
+        self.assertEqual(result.decode_result.payload, "42")
+        self.assertTrue(any(r["outcome"] == "blurred" for r in self.m._qr_attempt_log))
+        camera.capture_full_res_still.assert_not_called()
 
     def test_no_lower_retry_or_orbit_after_last_scan(self):
         self.start()

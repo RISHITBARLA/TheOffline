@@ -12,8 +12,8 @@ Companion computer software for a **Raspberry Pi 4 (`drone`)** wired to a **Pixh
 ## Non-Negotiable Safety Rules
 
 1. **No motor/ESC/PWM control from the Pi** — The Pixhawk handles all flight stabilization.
-2. **Never arm or take off from software** — Only the RC pilot arms and climbs. [tests/test_safety_no_arming.py](tests/test_safety_no_arming.py) fails if any arming, takeoff, motor-output, or `rc_channels_override` code exists in runtime folders (`tools/sim_only/` is strictly SITL-gated and explicitly allow-listed by exact path).
-3. **`GUIDED`-mode velocity-only control** — Uses `SET_POSITION_TARGET_LOCAL_NED` (velocity-only type mask, `MAV_FRAME_BODY_OFFSET_NED`) at 5–10 Hz. No preloaded GPS waypoints or position targets.
+2. **Pilot-controlled launch** — RC launch is the default. The optional [Web GCS launch panel](#supervised-5-m-launch) requires a session code and a separate confirmation for each action. No mission state automatically arms or requests takeoff. [The safety scanner](tests/test_safety_no_arming.py) restricts launch packets to the operator command path and rejects direct motor, servo and RC override commands.
+3. **`GUIDED` search control** — The search uses `SET_POSITION_TARGET_LOCAL_NED` (velocity-only type mask, `MAV_FRAME_BODY_OFFSET_NED`) at 5–10 Hz. Pixhawk handles the separate 5 m takeoff request.
 4. **Immediate permanent `EMERGENCY` on pilot override** — Leaving `GUIDED` halts commands immediately and latches `EMERGENCY`; software never switches mode back by itself.
 5. **Clamped & boundary-checked motion** — Horizontal speed, vertical speed, altitude floor/ceiling, and inward boundary lookahead are checked before every velocity command; boundary violations command zero velocity.
 6. **Non-blocking architecture** — Camera capture, OpenCV box detection, QR burst scanning, SD-card recording, and LED/buzzer feedback run in daemon threads with bounded queues so nothing blocks the 10 Hz flight-control loop.
@@ -38,7 +38,7 @@ Companion computer software for a **Raspberry Pi 4 (`drone`)** wired to a **Pixh
 
 | File / Folder | Plain-Language Purpose |
 |---|---|
-| `main.py` | Full autonomous mission runner (`--check-config`, `--validate-ready`, `--gcs-setup`, `--standby-geofence`, `--gcs-port`, `--no-web-gcs`, `--simulate-gpio`), strict `TODO` readiness gate, EKF origin alignment, Web GCS startup, and graceful `SIGINT`/`SIGTERM` shutdown. Never arms or takes off. |
+| `main.py` | Mission runner with readiness checks, EKF origin alignment, Web GCS startup, optional `--web-launch`, and graceful shutdown. Run `python main.py --help` for options. |
 | `config/settings.json` | Central config for MAVLink, telemetry rates, safety (`battery_cells`, speed/altitude limits), camera, vision, navigation, and mission GPIO/recorder settings (`null` marks pending competition limits). |
 | `config/boundary.json` | Permitted search area (`polygon` corners or `circle` center + radius) — `null` until competition GPS boundary is supplied. |
 | `config/qr_rule.json` | Config-driven regex and capture group extracting the exact 2-digit number from decoded QR strings. |
@@ -53,10 +53,10 @@ Companion computer software for a **Raspberry Pi 4 (`drone`)** wired to a **Pixh
 | `navigation/geo.py` | WGS84 GPS <-> local North/East metre math and `estimate_ekf_origin(...)` aligning GPS boundaries to ArduPilot EKF origin. |
 | `navigation/boundary_manager.py` | Polygon/circle boundary loader, inward safety margin (`Shapely` / ray-casting), and point/segment/velocity lookahead checks. |
 | `navigation/coverage_map.py` | Rotated downward-camera ground-footprint tracker & coverage grid snapshot. |
-| `navigation/search_planner.py` | Lawnmower strip generator inside the safe polygon/circle, unvisited-pocket revisit planner, and time/battery budget tracker. |
+| `navigation/search_planner.py` | Camera-directed rings and parallel strips, safe routes around concave corners, missed-cell revisits and budget tracking. |
 | `vision/camera.py` | `Picamera2` IMX477 wrapper (`640x480` fast stream + non-blocking queue, `4056x3040` still capture, manual exposure support). |
 | `vision/box_detection.py` | Classical OpenCV box + white A3 sheet detector, `CameraCalibration` undistort/projection, 3-of-5 confirmation tracker, and NCNN detector hook. |
-| `vision/qr_scanner.py` | Offline QR decoder (`pyzbar` + OpenCV fallback; `gray`, `CLAHE`, `upscale`, `Otsu`), ROI cropping, burst consensus voting, and pixels-per-module calculator. |
+| `vision/qr_scanner.py` | Offline QR decoder with optional ZXing, ZBar and OpenCV, perspective and contrast recovery, burst voting and resolution estimates. |
 | `vision/recorder.py` | Non-blocking background SD-card recorder saving annotated `640x480` JPEG sequences (`logs/runs/run_XXXX/`) + `metadata.jsonl` with mini coverage map. |
 | `mission/mission_states.py` | 14 mission states (`BOOT` -> `SELF_CHECK` -> `READY` -> `ARMED` -> `AWAIT_START` -> `SEARCHING` -> `BOX_DETECTED` -> `TARGET_ALIGNMENT` -> `QR_SCANNING` -> `RESULT_VALIDATION` -> `MISSION_COMPLETE` -> `RETURN_OR_LAND` / `FAILSAFE` / `EMERGENCY`). |
 | `mission/qr_payload_parser.py` | Strictly enforces `config/qr_rule.json` regex to extract the two-digit number. |
@@ -64,6 +64,7 @@ Companion computer software for a **Raspberry Pi 4 (`drone`)** wired to a **Pixh
 | `mission/status_indicator.py` | Non-blocking `GPIO27` LED + `GPIO22` buzzer state indicator + 3-beep QR decode burst (fails safe if GPIO unavailable). |
 | `mission/result_logger.py` | Atomic writer (`flush` + `os.fsync` + `os.replace`) persisting `results/result_XXXX.json` + `result_XXXX.jpg`. |
 | `mission/mission_manager.py` | 10 Hz non-blocking state machine integrating telemetry, vision, failsafe watchdogs, recorder, GPIO buttons/indicators, and Web GCS command/geofence queues. |
+| `mission/web_launch.py` | Checks the operator's session code, queues one ground command at a time and monitors Pixhawk feedback. |
 | `mission/web_gcs.py` | Stage 11 offline low-latency HTTP + 1-slot MJPEG Ground Control Station (`http://10.42.0.1:8080`): live camera/detections, 2D plan/coverage map, disarmed geofence editor (circle, polygon, clickable grid), and `start_mission`/`hold`/`return_guided`/`rtl`/`land_now` buttons. |
 | `scripts/offline_mode.sh` | Disables (`--block`) or re-enables (`--unblock`) Pi Wi-Fi and Bluetooth via `rfkill` when radios must stay off. |
 | `scripts/wifi_hotspot_5g.sh` | Configures Raspberry Pi `wlan0` as a dedicated 5 GHz Wi-Fi Access Point (`DroneGCS-5G`, static IP `10.42.0.1/24`), avoiding 2.4 GHz RC interference and phone-hotspot lag. |
@@ -106,6 +107,33 @@ When local Wi-Fi is allowed (and you are using a 2.4 GHz RC transmitter such as 
 - The UI provides a 1-slot low-latency downward camera feed (`<= 400 px`, 5 fps), live Box/QR overlays, 2D lawnmower plan & coverage map, **disarmed-only Flight Limits & QR Rule editor**, **disarmed Geofence editor** (circle with radius/diameter, polygon corners, clickable metre grid), and safety-gated buttons (`Start Mission`, `Hold`, `Resume`, `Return Home (Guided)`, `RTL (Pixhawk)`, `Land Here`).
 - Restore normal router Wi-Fi later with `sudo bash scripts/wifi_hotspot_5g.sh down`.
 
+#### Supervised 5 m launch
+
+Run the hardware-free checks first with `python -m unittest tests.test_web_gcs tests.test_stage10_integration tests.test_safety_no_arming`. Remove propellers for hardware bench checks. Keep the RC transmitter in the pilot's hands throughout flight and resolve every [Pixhawk pre-arm warning](https://ardupilot.org/copter/docs/common-prearm-safety-checks.html). Powering the transmitter alone cannot confirm a working RC link.
+
+1. On the Pi, run `python main.py --gcs-setup --web-launch`. Use a trusted, isolated network. The dashboard uses plain HTTP and the session code protects only the four launch controls. The normal service, `--qr-trial` and default startup keep web launch disabled.
+2. Open `http://10.42.0.1:8080`. Configure the real field geofence and flight limits while disarmed. The 5 m target must be within the limits. Wait for `READY`, then enter the 12-character code printed in the Pi terminal under **Ground launch**. The code changes each run.
+3. Confirm **Set GUIDED**, then verify the mode badge. Confirm **Arm** only when the aircraft is clear. Verify **ARMED**. For a ground-only check use **Disarm** and verify **DISARMED**.
+4. For a supervised flight, confirm **Take off 5 m**. Monitor relative altitude and mode. **Start Mission** and the GPIO button are separate search controls. Leave both alone for a hover test. Use **Land Here** for touchdown and check that the aircraft disarms.
+
+The panel needs fresh `EXTENDED_SYS_STATE` showing ground contact, consistent height and vertical speed, and a fresh heartbeat. Arm and takeoff also require a healthy RC link with low CH3 (975–1150 µs), GPS, EKF, battery, camera and a position inside the safe fence. The Pi sends [normal arm/disarm requests](https://ardupilot.org/dev/docs/mavlink-arming-and-disarming.html) and leaves the flight controller's checks in place. If a request times out, verify the aircraft and read **Events & Diagnostics** before doing anything else. The Pi never retries launch commands automatically.
+
+#### Reading mission status
+
+- The pink track is the plan. A preview detection alone cannot start a mission. The Pi checks Start eligibility on receipt and again in the flight loop. Look for `AWAIT_START -> SEARCHING` in **Events & Diagnostics** and a running Pi timer. The dashboard shows waypoint distance and commanded speed separately from measured speed.
+- **Search** uses concentric rings with an inward view of the centre and outward views of the perimeter for circles. Polygons and selected grids use parallel strips along the narrowest cross-track span. An explicit `strip_angle_deg` selects parallel strips. The flight path stays inside the inset while the camera searches out to the drawn fence. Each leg, including guided return, is checked for clearance around concave corners.
+- **Coverage** counts a cell after its entire square fits in the usable camera image on three distinct processed frames by default. Projection uses the box-top plane and the pose sampled before inference. The edge calculation includes partial cells conservatively. The planner aims at unseen cells from safe positions for up to two extra passes. It reports incomplete coverage if it runs out of passes or safe routes. The five-minute mission limit, battery checks and pilot overrides still take priority. The displayed percentage measures projected views. Blur, obstructions, incorrect calibration, terrain and detector misses can still hide a box.
+- **Box lock** requires a consistent detection inside the outer fence. With the configured forward-facing camera, the aircraft brakes, turns toward the box, closes the distance and descends while keeping the box in view. A box near the edge may require a longer standoff or a higher final scan. The configured search altitude is 5.5 m. The launch control still targets 5 m.
+- **QR scan** pauses at the lower of the current height, search height and 7 m. The default sequence from 5.5 m is **5.5 → 5 → 4 → 3.5 → 3 → 2.5 → 2 m**. Higher minimums take precedence. The separate `--qr-trial` profile retains the 7 m handoff, parallel strips and 3 m floor. The dashboard shows the current scan, latest attempt, sharpness and estimated pixels per module. A result requires matching payloads from separate captures within the box crop and must satisfy `config/qr_rule.json` (exactly two digits by default). At the lowest step the camera can try full-resolution stills and up to three stationary bursts. A failed read never authorizes descent below the floor.
+- `LAST SEEN` means the last locked position is no longer fresh. The approach pauses for reacquisition. Prolonged loss ends the approach. Check the actual camera mounting, calibration and estimated distance against known stationary targets before flight.
+- Pixhawk RTL stops Pi guidance for that session. A green preflight list does not clear `EMERGENCY`. Review the log with the aircraft disarmed before starting a new session.
+
+#### Offline search and QR checks
+
+Run `python -m unittest tests.test_field_search tests.test_qr_trial tests.test_qr_scanner` for simulated motion and QR tests. The simulation assumes ideal velocity tracking and level, unobstructed ground. Run `python -m tools.qr_test --image path/to/box-crop.jpg` on a saved camera crop to check the actual printed payload. Leave a [four-module white margin](https://www.qrcode.com/en/howto/code.html) on every side when printing.
+
+Before flight, verify the surveyed boundary, camera calibration, mount angle, box height, and actual clearance above the field. Heights in the app use the autopilot's relative altitude. This planner has no terrain following or obstacle avoidance. Verify the independent [ArduPilot fence](https://ardupilot.org/copter/docs/common-geofencing-landing-page.html), pilot takeover and failsafes in the [bench checklist](docs/BENCH_TEST_CHECKLIST.md).
+
 For SSH / systemd log tailing when on Wi-Fi:
 ```bash
 journalctl -u drone-mission.service -f
@@ -118,7 +146,21 @@ tail -f ~/autonomous_drone/logs/drone.log
   ```
 
 ### 3. Immediately After Landing (Logs, Atomic Results & Frame Replay)
-Every flight writes durable offline records on the Pi SD card:
+With the aircraft disarmed and the laptop on the Pi hotspot, run the following in Windows PowerShell to copy and open the highest numbered mission log. The Pi may create another log after a restart. If the latest one only contains startup messages, check earlier numbers in the same folder.
+
+```powershell
+$folder = Join-Path $HOME "Downloads\DroneLogs"
+New-Item -ItemType Directory -Force -Path $folder | Out-Null
+scp "drone@10.42.0.1:~/autonomous_drone/logs/mission_run_*.log" "$folder"
+if ($LASTEXITCODE -eq 0) {
+    $log = Get-ChildItem -LiteralPath $folder -Filter 'mission_run_*.log' | Sort-Object Name -Descending | Select-Object -First 1
+    if ($log) { notepad.exe $log.FullName }
+}
+```
+
+Search for `MISSION STATE`, `Start Mission blocked`, `Rejected start`, `Navigation`, `Boundary check` and `RTL`. Older versions may only record transitions. A `startup_run_*.log` file is a configuration check.
+
+The Pi stores these records on the SD card:
 - **Decoded QR result (`results/result_XXXX.json` + `result_XXXX.jpg`)**: Contains `raw_payload`, `two_digit_code`, timestamps, GPS coordinates, and full-res evidence photo.
 - **Full text log (`logs/mission_run_XXXX.log`)**: Timestamped record (`mono=+... | px_boot=... | gps=...`) of every decision, detection, command guard, and failsafe event.
 - **Annotated frame replay (`logs/runs/run_XXXX/`)**:

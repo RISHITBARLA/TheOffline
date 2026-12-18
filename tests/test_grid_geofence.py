@@ -286,6 +286,10 @@ class GridGeofenceIntegrationTest(unittest.TestCase):
                 self.assertEqual(arm_code, 409)
 
                 # Clicking Start Mission / holding start button outside safe fence MUST refuse
+                command_url = f"{base_url}/api/command"
+                code, rejection = _http_json(command_url, {"command": "start_mission"})
+                self.assertEqual(code, 409)
+                self.assertIn("outside safe geofence", rejection["message"])
                 btn.trigger_simulated_hold()
                 self.assertEqual(mgr.step(), MissionState.AWAIT_START)
                 self.assertIn("outside safe geofence", mgr.status_reason.lower())
@@ -296,8 +300,13 @@ class GridGeofenceIntegrationTest(unittest.TestCase):
                 self.assertTrue(snap_in["map"]["drone_inside_safe"])
                 self.assertTrue(snap_in["allowed_commands"]["start_mission"])
 
-                btn.trigger_simulated_hold()
+                self.assertEqual(_http_json(command_url, {"command": "start_mission"})[0], 200)
+                self.assertTrue(_http_json(f"{base_url}/api/status")[1]["start_pending"])
                 self.assertEqual(mgr.step(), MissionState.SEARCHING)
+                _, started = _http_json(f"{base_url}/api/status")
+                self.assertFalse(started["start_pending"])
+                self.assertIn("accepted", started["start_result"])
+                self.assertTrue(started["flight_metrics"]["timer_active"])
             finally:
                 gcs.stop()
 

@@ -167,9 +167,9 @@
     "strip_angle_deg": null,
     "yaw_aligned_strips": false,
     "waypoint_acceptance_radius_m": 1.5,
-    "completion_coverage_ratio": 0.95,
+    "completion_coverage_ratio": 1.0,
     "max_revisit_passes": 2,
-    "revisit_min_unvisited_cells": 3,
+    "revisit_min_unvisited_cells": 1,
     "max_search_time_s": 300.0
   },
   "mission": {

@@ -1,10 +1,4 @@
-"""Grid-based ground coverage map for tracking observed search area and missed pockets.
-
-Divides the safe search region into square cells (configured via
-``navigation.coverage_cell_size_m``), projects the downward IMX477 camera
-ground footprint onto the grid at each telemetry update, and exposes unvisited
-cell centers for Stage 6 revisit planning and completion checks.
-"""
+"""Track camera observations in local metres, independently of aircraft clearance."""
 
 from __future__ import annotations
 
@@ -78,7 +72,13 @@ class CoverageMap:
         boundary: BoundaryManager,
         camera_cfg: CameraConfig,
         nav_cfg: NavigationConfig,
+        *,
+        whole_field: bool = False,
+        required_views: int = 1,
     ) -> None:
+        self._whole_field = whole_field
+        self._required_views = required_views
+        self._last_frame = -math.inf
         self._boundary = boundary
         self._camera_cfg = camera_cfg
         self._cell_size_m = float(nav_cfg.coverage_cell_size_m)
@@ -87,8 +87,8 @@ class CoverageMap:
         min_n, min_e, max_n, max_e = boundary.outer_bounding_box_ne()
         self._min_n = min_n
         self._min_e = min_e
-        self._rows = max(1, int(math.ceil((max_n - min_n) / self._cell_size_m)))
-        self._cols = max(1, int(math.ceil((max_e - min_e) / self._cell_size_m)))
+        self._rows = max(1, math.ceil((max_n - min_n) / self._cell_size_m - 1e-8))
+        self._cols = max(1, math.ceil((max_e - min_e) / self._cell_size_m - 1e-8))
 
         self._safe_cells: dict[tuple[int, int], LocalPointNE] = {}
         self._visit_counts: dict[tuple[int, int], int] = {}
@@ -99,7 +99,11 @@ class CoverageMap:
             cn = self._min_n + (r + 0.5) * self._cell_size_m
             for c in range(self._cols):
                 ce = self._min_e + (c + 0.5) * self._cell_size_m
-                if boundary.is_inside_safe(cn, ce):
+                # Include even a sliver of the outer fence. Half a diagonal is
+                # a conservative bound for any cell intersecting the field.
+                inset = boundary.signed_margin_distance_m(cn, ce)
+                limit = -(boundary.margin_m + self._cell_size_m / math.sqrt(2)) if whole_field else 0.0
+                if inset >= limit - 1e-6:
                     key = (r, c)
                     self._safe_cells[key] = LocalPointNE(cn, ce)
                     self._visit_counts[key] = 0
@@ -139,6 +143,14 @@ class CoverageMap:
             return 0
 
         footprint = CameraFootprint.project(self._camera_cfg, altitude_m, self._usable_ratio, camera_pitch_deg)
+        if self._whole_field:
+            c, s = math.cos(yaw_rad), math.sin(yaw_rad)
+            corners = []
+            for f, sign in ((footprint.near_m, -1), (footprint.far_m, -1),
+                            (footprint.far_m, 1), (footprint.near_m, 1)):
+                r = sign * (footprint.width_intercept + f * footprint.width_slope)
+                corners.append((north_m + f*c - r*s, east_m + f*s + r*c))
+            return self.mark_frame(tuple(corners), time.monotonic() if timestamp_mono is None else timestamp_mono)
         radius = footprint.radius_m
 
         r_min = max(0, int(math.floor((north_m - radius - self._min_n) / self._cell_size_m)))
@@ -171,13 +183,55 @@ class CoverageMap:
 
         return newly_visited
 
+    def mark_frame(self, corners: tuple[tuple[float, float], ...], stamp: float) -> int:
+        """Credit a whole square only when all four corners fit in the projected image."""
+        if len(corners) != 4 or not math.isfinite(stamp) or not all(math.isfinite(v) for p in corners for v in p):
+            return 0
+        ns, es = zip(*corners)
+        side = self._cell_size_m
+        rows = range(max(0, math.floor((min(ns) - self._min_n) / side)),
+                     min(self._rows, math.ceil((max(ns) - self._min_n) / side)))
+        cols = range(max(0, math.floor((min(es) - self._min_e) / side)),
+                     min(self._cols, math.ceil((max(es) - self._min_e) / side)))
+        # Inset each half-plane by the support of a half-cell along its normal.
+        planes = []
+        for i, (n, e) in enumerate(corners):
+            a, b = es[i-1] - e, n - ns[i-1]
+            if a * (sum(ns)/4 - n) + b * (sum(es)/4 - e) < 0:
+                a, b = -a, -b
+            if math.hypot(a, b) < 1e-6 or any(a*(x-n) + b*(y-e) < -1e-6 for x, y in corners):
+                return 0
+            planes.append((a, b, a*n + b*e + (abs(a)+abs(b)) * side/2))
+        added = 0
+        with self._lock:
+            if stamp <= self._last_frame:
+                return 0
+            self._last_frame = stamp
+            for r in rows:
+                for col in cols:
+                    key = r, col
+                    p = self._safe_cells.get(key)
+                    if p is None or self._visit_counts[key] >= self._required_views:
+                        continue
+                    if all(a*p.north_m + b*p.east_m >= d - 1e-7 for a, b, d in planes):
+                        self._visit_counts[key] += 1
+                        added += self._visit_counts[key] == self._required_views
+                        self._last_visit_mono[key] = stamp
+        return added
+
+    def observed(self, center: LocalPointNE) -> bool:
+        key = (math.floor((center.north_m - self._min_n) / self._cell_size_m),
+               math.floor((center.east_m - self._min_e) / self._cell_size_m))
+        with self._lock:
+            return self._visit_counts.get(key, 0) >= self._required_views
+
     def get_stats(self) -> CoverageStats:
         """Return current visited/unvisited counts and coverage ratio [0.0, 1.0]."""
         total = len(self._safe_cells)
         if total == 0:
-            return CoverageStats(total_safe_cells=0, visited_cells=0, unvisited_cells=0, coverage_ratio=1.0)
+            return CoverageStats(total_safe_cells=0, visited_cells=0, unvisited_cells=0, coverage_ratio=0.0)
         with self._lock:
-            visited = sum(1 for count in self._visit_counts.values() if count > 0)
+            visited = sum(1 for count in self._visit_counts.values() if count >= self._required_views)
         unvisited = total - visited
         return CoverageStats(
             total_safe_cells=total,
@@ -192,7 +246,7 @@ class CoverageMap:
             return [
                 self._safe_cells[key]
                 for key, count in self._visit_counts.items()
-                if count == 0
+                if count < self._required_views
             ]
 
     def is_complete(self, min_coverage_ratio: float) -> bool:
@@ -203,12 +257,12 @@ class CoverageMap:
         """Return a thread-friendly copy of all safe cells and current drone cell."""
         with self._lock:
             cells = tuple(
-                (r, c, self._visit_counts.get((r, c), 0) > 0)
+                (r, c, self._visit_counts.get((r, c), 0) >= self._required_views)
                 for (r, c) in sorted(self._safe_cells.keys())
             )
             total = len(self._safe_cells)
-            visited = sum(1 for count in self._visit_counts.values() if count > 0)
-            ratio = 1.0 if total == 0 else float(visited) / float(total)
+            visited = sum(1 for count in self._visit_counts.values() if count >= self._required_views)
+            ratio = 0.0 if total == 0 else float(visited) / float(total)
         drone_cell: tuple[int, int] | None = None
         if current_pos is not None:
             r = int(math.floor((current_pos.north_m - self._min_n) / self._cell_size_m))

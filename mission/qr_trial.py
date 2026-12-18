@@ -18,10 +18,26 @@ HEADING_TOLERANCE_RAD = math.radians(4.0)
 SETTLE_S = 0.4
 
 
+def scan_floor(settings: AppSettings) -> float:
+    return max(settings.safety.min_altitude_m or 0,
+               settings.mission.qr_scan_altitude_m or SCAN_LEVELS_M[-1])
+
+
+def grid_scan_levels(settings: AppSettings, height_m: float) -> list[float]:
+    """Start at or below the current search height. Never lower a configured floor."""
+    floor = scan_floor(settings)
+    top = min(height_m, settings.navigation.search_altitude_m or height_m,
+              settings.safety.max_altitude_m or height_m, HANDOFF_M)
+    if top < floor or settings.vision.box_height_m >= floor:
+        return []
+    levels = sorted(set((*SCAN_LEVELS_M, 2.5, *settings.vision.qr_step_down_altitudes_m)), reverse=True)
+    return [top] + [h for h in levels if floor + 0.10 < h < top - 0.10] + ([floor] if top > floor + 0.10 else [])
+
+
 def trial_settings(settings: AppSettings) -> AppSettings:
     """Build a process-local profile without reducing any configured minimum."""
     mission, vision, safety = settings.mission, settings.vision, settings.safety
-    floor = max(SCAN_LEVELS_M[-1], safety.min_altitude_m or 0, mission.qr_scan_altitude_m or 0)
+    floor = max(SCAN_LEVELS_M[-1], scan_floor(settings))
     if not 0 < vision.camera_pitch_deg < 90 - settings.camera.vfov_deg / 2 or vision.camera_yaw_offset_deg != 0:
         raise ConfigError("The QR trial assumes a forward, body-aligned camera.")
     if floor >= HANDOFF_M or vision.box_height_m >= floor:
@@ -55,12 +71,12 @@ def guide(
 ) -> Guidance:
     """Body velocities, positive down. The caller checks pose, visibility and fence."""
     mission, vision, control = settings.mission, settings.vision, settings.control
-    floor = mission.qr_scan_altitude_m
-    if (floor is None or not all(map(math.isfinite, (
+    floor = scan_floor(settings)
+    if (not all(map(math.isfinite, (
             height_m, scan_height_m, range_m, bearing_error_rad, aligned_s)))
             or height_m < floor or not floor <= scan_height_m <= HANDOFF_M or range_m <= 0):
         return Guidance("stop")
-    yaw_limit = math.radians(control.max_yaw_rate_deg_s)
+    yaw_limit = math.radians(min(control.max_yaw_rate_deg_s, TRIAL_YAW_LIMIT_DEG_S))
     yaw = max(-yaw_limit, min(yaw_limit, control.yaw_kp * bearing_error_rad))
     if abs(bearing_error_rad) > HEADING_TOLERANCE_RAD or aligned_s < SETTLE_S:
         return Guidance("turn", yaw_rate_rad_s=yaw)

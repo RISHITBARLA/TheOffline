@@ -97,6 +97,30 @@ class QrScannerAndPpmTest(unittest.TestCase):
             ("otsu", "img_otsu", 1.0),
         ]
 
+    @unittest.skipUnless(hasattr(cv2, "QRCodeEncoder_create"), "Requires OpenCV QR encoder")
+    def test_opencv_recovers_tight_dim_and_perspective_labels(self):
+        # Force the OpenCV-only fallback even on systems with ZBar and ZXing.
+        scanner = QRScanner(self.vis_cfg, zxing_decoder=lambda _: [], pyzbar_decoder=lambda _: [])
+        symbol = cv2.QRCodeEncoder_create().encode("42")[2:-2, 2:-2]
+        tight = np.repeat(np.repeat(symbol, 5, axis=0), 5, axis=1)
+        dim = cv2.GaussianBlur((tight/18 + 100).astype(np.uint8), (5, 5), .8)
+        self.assertLess(compute_blur_score(dim), self.vis_cfg.qr_min_sharpness)
+        paper = np.pad(tight, 20, constant_values=255)
+        side = paper.shape[0] - 1
+        warp = cv2.getPerspectiveTransform(
+            np.float32([[0, 0], [side, 0], [side, side], [0, side]]),
+            np.float32([[41, 49], [154, 37], [189, 116], [14, 128]]))
+        tilted = cv2.warpPerspective(paper, warp, (210, 166), borderValue=70)
+        for label in (paper, tight, dim, tilted, cv2.rotate(tilted, cv2.ROTATE_90_CLOCKWISE),
+                      cv2.resize(tilted, (100, 80), interpolation=cv2.INTER_AREA)):
+            with self.subTest(shape=label.shape):
+                h, w = label.shape
+                result = scanner.scan_roi(label, (0, 0, w, h), padding_px=0)
+                self.assertIsNotNone(result)
+                self.assertEqual(result.payload, "42")
+                self.assertEqual(result.decoder, "opencv")
+        self.assertIsNone(scanner.scan_roi(np.full_like(tight, 70), (0, 0, 105, 105)))
+
     def test_pyzbar_first_and_stops_on_first_matching_variant(self) -> None:
         calls: list[tuple[str, object]] = []
 

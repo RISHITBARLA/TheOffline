@@ -3,7 +3,7 @@
 # SAFETY NOTICE:
 # - DO NOT enable this service until ALL Stage 9/10 bench (props-off) and
 #   supervised field checks have passed and competition configs are filled in.
-# - `main.py` NEVER arms or takes off; it stops at READY until pilot TX + button.
+# - This service leaves --web-launch disabled. The RC pilot handles launch.
 # - `Restart=no` is intentional: an aborted or completed mission must NEVER
 #   auto-restart mid-flight.
 # - Sets DRONE_SYSTEMD_SERVICE=1 so tools/live_preview.py refuses to run under systemd.

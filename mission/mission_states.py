@@ -140,6 +140,8 @@ class VisionDetectionEvent:
     tentative: bool = False
     # Absolute local position projected using the pose sampled before inference.
     box_ne: tuple[float, float] | None = None
+    # Calibrated corners at box-top height. Empty means invalid projection.
+    footprint_ne: tuple[tuple[float, float], ...] | None = None
 
 
 @dataclass(frozen=True)

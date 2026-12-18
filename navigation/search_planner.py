@@ -1,10 +1,4 @@
-"""Onboard lawn-mower search planner with revisit logic and battery/time budgets.
-
-Generates boustrophedon (back-and-forth) search strips strictly inside the
-safe boundary (polygon or circle minus inward margin), tracks progress via
-``CoverageMap``, inserts revisit passes for any unvisited pockets, and checks
-battery/time completion criteria without sending preloaded Pixhawk waypoints.
-"""
+"""Camera-directed rings, parallel strips, gap revisits and mission budgets."""
 
 from __future__ import annotations
 
@@ -13,9 +7,9 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Sequence
 
-from core.config_loader import CameraConfig, ConfigError, NavigationConfig, SafetyConfig
+from core.config_loader import CameraConfig, ConfigError, NavigationConfig, SafetyConfig, VisionConfig
 from navigation.boundary_manager import BoundaryManager
-from navigation.coverage_map import CoverageMap
+from navigation.coverage_map import CameraFootprint, CoverageMap
 from navigation.geo import LocalPointNE, distance_ne_m
 
 
@@ -25,6 +19,7 @@ class SearchOutcome(str, Enum):
     CONTINUE = "CONTINUE"
     TARGET_FOUND = "TARGET_FOUND"
     COMPLETE_COVERAGE_REACHED = "COMPLETE_COVERAGE_REACHED"
+    INCOMPLETE_COVERAGE = "INCOMPLETE_COVERAGE"
     BUDGET_TIME_EXHAUSTED = "BUDGET_TIME_EXHAUSTED"
     BUDGET_BATTERY_LOW = "BUDGET_BATTERY_LOW"
 
@@ -38,6 +33,9 @@ class SearchWaypoint:
     altitude_m: float
     strip_index: int
     is_revisit: bool = False
+    view_yaw_rad: float | None = None
+    look_at: LocalPointNE | None = None
+    connector: bool = False
 
     def as_point(self) -> LocalPointNE:
         """Return the 2D local NE coordinates of this waypoint."""
@@ -129,16 +127,25 @@ def choose_optimal_strip_angle_rad(boundary: BoundaryManager, nav_cfg: Navigatio
         return 0.0
 
     verts = boundary.local_vertices
-    best_angle_deg = 0.0
-    best_span = float("inf")
-    for deg in range(0, 180, 5):
-        rad = math.radians(deg)
-        vs = [_rotate_ne_to_uv(pt.north_m, pt.east_m, rad)[1] for pt in verts]
-        span = max(vs) - min(vs)
-        if span < best_span:
-            best_span = span
-            best_angle_deg = float(deg)
-    return math.radians(best_angle_deg)
+    # The minimum-width enclosing strip is parallel to an edge of the
+    # convex hull. Include hull edges spanning indentations too.
+    pts = sorted({(p.north_m, p.east_m) for p in verts})
+    def half(points):
+        hull = []
+        for x, y in points:
+            while len(hull) >= 2:
+                (a, b), (c, d) = hull[-2:]
+                if (c-a)*(y-b) > (d-b)*(x-a):
+                    break
+                hull.pop()
+            hull.append((x, y))
+        return hull[:-1]
+    hull = half(pts) + half(reversed(pts))
+    def width(angle):
+        vs = [_rotate_ne_to_uv(n, e, angle)[1] for n, e in hull]
+        return max(vs) - min(vs)
+    angles = [math.atan2(e-hull[i-1][1], n-hull[i-1][0]) % math.pi for i, (n, e) in enumerate(hull)]
+    return min(angles, key=width)
 
 
 def _scanline_polygon_intervals_u(
@@ -232,7 +239,12 @@ def generate_lawnmower_waypoints(
             v_positions.append(edge_v)
 
     strip_segments: list[list[tuple[LocalPointNE, LocalPointNE]]] = []
-    for v_line in v_positions:
+    # A legal narrow corridor can fit between two nominal sweep lines.
+    anchor = boundary.safe_anchor
+    fallback_v = _rotate_ne_to_uv(anchor.north_m, anchor.east_m, angle_rad)[1]
+    for idx, v_line in enumerate([*v_positions, fallback_v]):
+        if idx == len(v_positions) and strip_segments:
+            break
         raw_intervals: list[tuple[float, float]] = []
         if boundary.shape == "circle":
             center = boundary.local_center
@@ -274,17 +286,17 @@ def generate_lawnmower_waypoints(
         ordered_segs = list(reversed(row_segs)) if reverse_dir else list(row_segs)
         for seg_a, seg_b in ordered_segs:
             p_enter, p_exit = (seg_b, seg_a) if reverse_dir else (seg_a, seg_b)
-            if waypoints:
-                prev_pt = waypoints[-1].as_point()
-                if not boundary.is_segment_safe(prev_pt, p_enter):
-                    anchor = boundary.safe_anchor
-                    if boundary.is_segment_safe(prev_pt, anchor) and boundary.is_segment_safe(anchor, p_enter):
-                        waypoints.append(
-                            SearchWaypoint(anchor.north_m, anchor.east_m, altitude_m, strip_idx)
-                        )
-            waypoints.append(SearchWaypoint(p_enter.north_m, p_enter.east_m, altitude_m, strip_idx))
-            if distance_ne_m(p_enter, p_exit) > 0.25:
-                waypoints.append(SearchWaypoint(p_exit.north_m, p_exit.east_m, altitude_m, strip_idx))
+            for target in (p_enter, p_exit):
+                if waypoints and distance_ne_m(waypoints[-1].as_point(), target) < 1e-5:
+                    continue
+                prev = waypoints[-1].as_point() if waypoints else start_pos
+                leg = boundary.safe_route(prev, target) if prev is not None else [target]
+                if leg is None:
+                    # Leave disconnected ground for observation from a reachable pose.
+                    continue
+                for p in leg:
+                    waypoints.append(SearchWaypoint(p.north_m, p.east_m, altitude_m, strip_idx,
+                                                    connector=p != target))
         reverse_dir = not reverse_dir
 
     return waypoints
@@ -324,6 +336,34 @@ def generate_revisit_waypoints(
     return selected
 
 
+def _rings(boundary: BoundaryManager, alt: float, spacing: float, footprint: CameraFootprint,
+           yaw_offset: float) -> list[SearchWaypoint]:
+    """Look inward over the centre, then outwards over overlapping annuli."""
+    center, limit = boundary.local_center, boundary.safe_radius_m
+    focus = max(0.0, (footprint.near_m + footprint.far_m) / 2)
+    radii = []
+    if footprint.near_m > 0:
+        radii.append((min(focus, limit), math.pi))
+    # Place the rim in the outer half of the swath, retaining a quarter
+    # swath for tracking error. This avoids flying a redundant last orbit.
+    rim_range = focus + 0.25 * (footprint.far_m - footprint.near_m)
+    last = max(0.0, min(limit, boundary.outer_radius_m - rim_range))
+    steps = max(1, math.ceil(last / spacing))
+    radii.extend((last * i / steps, 0.0) for i in range(steps + 1) if last or not i)
+    waypoints = []
+    for k, (radius, look) in enumerate(radii):
+        count = max(12, math.ceil(math.tau * radius / 5.5))
+        # At the centre the tilted camera scans by yawing in place.
+        if not radius and footprint.near_m <= 0:
+            count = 1
+        for i in range(count):
+            a = math.tau*i/count
+            waypoints.append(SearchWaypoint(center.north_m + radius*math.cos(a),
+                                            center.east_m + radius*math.sin(a), alt, k,
+                                            view_yaw_rad=a + look - yaw_offset))
+    return waypoints
+
+
 class SearchPlanner:
     """Stateful onboard search mission planner managing strips, revisits, and budgets."""
 
@@ -361,8 +401,40 @@ class SearchPlanner:
         if not self._waypoints:
             raise ConfigError("Generated search plan has 0 waypoints; boundary safe area is too small.")
 
+        self.strategy = "Parallel strips"
+        self._vision: VisionConfig | None = None
+        self._pending_cells: set[LocalPointNE] = set()
+        self._looking_for_pose = False
         self._wp_idx = 0
         self._revisit_passes_done = 0
+
+    def configure_camera(self, vision: VisionConfig, *, parallel_only: bool = False) -> None:
+        """Bind the installed camera before launch. Keep explicit strip overrides."""
+        if self._vision == vision:
+            return
+        self._vision = vision
+        nav, boundary = self._nav_cfg, self._boundary
+        height = self._altitude_m - vision.box_height_m
+        if height <= 0:
+            raise ConfigError("Search altitude must exceed the box height.")
+        try:
+            self._view = CameraFootprint.project(self._camera_cfg, height, nav.footprint_usable_ratio,
+                                                 abs(vision.camera_pitch_deg))
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from exc
+        self._yaw_offset = math.radians(vision.camera_yaw_offset_deg) + (math.pi if vision.camera_pitch_deg < 0 else 0)
+        self._coverage = CoverageMap(boundary, self._camera_cfg, nav, whole_field=True,
+                                     required_views=vision.confirmation_frames)
+        if not parallel_only and nav.strip_angle_deg is None and boundary.shape == "circle":
+            self.strategy = "Concentric rings"
+            depth = self._view.far_m - self._view.near_m
+            self._strip_spacing_m = max(0.5, (depth - nav.coverage_cell_size_m * math.sqrt(2))
+                                        * (1 - nav.strip_overlap_ratio))
+            self._waypoints = _rings(boundary, self._altitude_m, self._strip_spacing_m, self._view, self._yaw_offset)
+        elif boundary.shape != "circle":
+            self.strategy = "Grid strips" if boundary.definition.grid_meta else "Polygon strips"
+        self._wp_idx = self._revisit_passes_done = 0
+        self._pending_cells.clear()
 
     @property
     def strip_spacing_m(self) -> float:
@@ -405,32 +477,118 @@ class SearchPlanner:
         altitude_m: float,
         yaw_rad: float = 0.0,
         timestamp_mono: float | None = None,
-        camera_pitch_deg: float = 0.0,
+        camera_pitch_deg: float | None = None,
+        footprint_ne: tuple[tuple[float, float], ...] | None = None,
     ) -> None:
         """Record current drone observation in the coverage map and advance reached waypoints."""
-        if altitude_m > 0:
+        if footprint_ne is not None:
+            if timestamp_mono is not None:
+                self._coverage.mark_frame(footprint_ne, timestamp_mono)
+        elif altitude_m > 0:
             self._coverage.mark_observed(
                 current_pos.north_m,
                 current_pos.east_m,
                 altitude_m=altitude_m,
-                yaw_rad=yaw_rad,
+                yaw_rad=yaw_rad + (math.radians(self._vision.camera_yaw_offset_deg) if self._vision else 0),
                 timestamp_mono=timestamp_mono,
-                camera_pitch_deg=camera_pitch_deg,
+                camera_pitch_deg=(camera_pitch_deg if camera_pitch_deg is not None
+                                  else self._vision.camera_pitch_deg if self._vision else 0.0),
             )
 
         accept_r = self._nav_cfg.waypoint_acceptance_radius_m
         while self._wp_idx < len(self._waypoints):
-            target = self._waypoints[self._wp_idx].as_point()
-            if distance_ne_m(current_pos, target) <= accept_r:
+            wp = self._waypoints[self._wp_idx]
+            if wp.look_at is not None and self._coverage.observed(wp.look_at):
                 self._wp_idx += 1
-            else:
+                continue
+            distance = distance_ne_m(current_pos, wp.as_point())
+            if distance > (min(accept_r, 0.3) if wp.connector or wp.is_revisit else accept_r):
                 break
+            if wp.view_yaw_rad is not None:
+                if altitude_m <= 0 or abs(math.remainder(yaw_rad - wp.view_yaw_rad, math.tau)) > math.radians(10):
+                    break
+                if wp.look_at is not None:
+                    # Give the verifier a full window of fresh frames at the pose.
+                    self._settling_frames += 1
+                    precise = distance <= 0.06 and abs(math.remainder(yaw_rad - wp.view_yaw_rad, math.tau)) <= math.radians(2)
+                    if not precise and self._settling_frames < 3 * self._vision.confirmation_window:
+                        break
+                    self._dwell_frames += 1
+                    if self._dwell_frames < self._vision.confirmation_window:
+                        break
+            self._wp_idx += 1
 
         # If current pass finished, check whether revisit waypoints are needed
         if self._wp_idx >= len(self._waypoints):
             self._maybe_schedule_revisit(current_pos)
 
+    def _viewpoint(self, current: LocalPointNE, cell: LocalPointNE) -> SearchWaypoint | None:
+        """Find a safe pose looking at a gap, including ground outside the flight inset."""
+        view = self._view
+        clearance = self._coverage.cell_size_m / math.sqrt(2)
+        # Keep room for the position acceptance radius and residual yaw error.
+        clearance += min(0.6, max(0.0, (view.far_m - view.near_m - 2*clearance) / 4))
+        low = max(0.0, view.near_m + clearance)
+        high = view.far_m - clearance
+        if high < low:
+            return None
+        dn, de = cell.north_m - current.north_m, cell.east_m - current.east_m
+        angle = math.atan2(de, dn)
+        focus = (high + low) / 2 if low > 0 else 0.0
+        distances = (max(low, min(high, math.hypot(dn, de))), focus, low, high)
+        candidates = []
+        tight = []
+        # Include the exact strip axes and diagonals even when the bearing
+        # to the nearest cell falls halfway between them.
+        bearings = [angle] + [self._angle_rad + math.tau*i/16 for i in range(16)]
+        for i, yaw in enumerate(bearings):
+            # In narrow fields retry the same rays with less extra clearance.
+            # The aircraft inset and actual whole-cell test stay unchanged.
+            half_cell = self._coverage.cell_size_m * (abs(math.cos(yaw)) + abs(math.sin(yaw))) / 2
+            near_limit = max(0.0, view.near_m + half_cell + 0.08)
+            for d in (*distances, near_limit):
+                n, e = cell.north_m - d*math.cos(yaw), cell.east_m - d*math.sin(yaw)
+                if self._boundary.is_inside_safe(n, e):
+                    wp = SearchWaypoint(n, e, self._altitude_m, len(self._waypoints), True,
+                                        yaw - self._yaw_offset, cell)
+                    (tight if d < low else candidates).append(wp)
+                    if not i and d == distances[0] and self._boundary.is_segment_safe(current, wp.as_point()):
+                        return wp
+        for group in (candidates, tight):
+            for wp in sorted(group, key=lambda w: distance_ne_m(current, w.as_point())):
+                if self._boundary.is_segment_safe(current, wp.as_point()):
+                    return wp
+        candidates.extend(tight)
+        if candidates and self._boundary.safe_route(current, candidates[0].as_point()):
+            return candidates[0]
+        return None
+
+    def _next_gap(self, current: LocalPointNE) -> None:
+        self._looking_for_pose = False
+        unseen = set(self._coverage.unvisited_centers())
+        if not unseen:
+            return
+        # Bound the number of unreachable cells examined on one control tick.
+        for _ in range(2):
+            self._pending_cells.intersection_update(unseen)
+            if not self._pending_cells:
+                if self._revisit_passes_done >= self._nav_cfg.max_revisit_passes:
+                    return
+                self._pending_cells = unseen.copy()
+                self._revisit_passes_done += 1
+            cell = min(self._pending_cells, key=lambda p: distance_ne_m(current, p))
+            self._pending_cells.remove(cell)
+            wp = self._viewpoint(current, cell)
+            if wp:
+                self._waypoints.append(wp)
+                self._dwell_frames = self._settling_frames = 0
+                return
+        self._looking_for_pose = True
+
     def _maybe_schedule_revisit(self, current_pos: LocalPointNE) -> None:
+        if self._vision is not None:
+            self._next_gap(current_pos)
+            return
         stats = self._coverage.get_stats()
         if stats.coverage_ratio >= self._nav_cfg.completion_coverage_ratio:
             return
@@ -534,11 +692,24 @@ class SearchPlanner:
                     revisit_passes_done=self._revisit_passes_done,
                     reason=(
                         f"Search time ({elapsed_search_s:.1f}s + {rtl_reserve_s:.1f}s RTL reserve) "
-                        f"reached budget {self._nav_cfg.max_search_time_s:.1f}s."
+                        f"reached budget {self._nav_cfg.max_search_time_s:.1f}s. "
+                        f"{stats.unvisited_cells} cells unobserved."
                     ),
                 )
 
-        if stats.coverage_ratio >= self._nav_cfg.completion_coverage_ratio or next_wp is None:
+        threshold = 1.0 if self._vision is not None else self._nav_cfg.completion_coverage_ratio
+        if next_wp is None and self._looking_for_pose and stats.unvisited_cells:
+            return SearchPlanStatus(
+                SearchOutcome.CONTINUE, None, stats.coverage_ratio, self._wp_idx,
+                len(self._waypoints), self._revisit_passes_done, "Finding a safe view of remaining cells.",
+            )
+        if next_wp is None and stats.coverage_ratio < threshold:
+            return SearchPlanStatus(
+                SearchOutcome.INCOMPLETE_COVERAGE, None, stats.coverage_ratio, self._wp_idx,
+                len(self._waypoints), self._revisit_passes_done,
+                f"Search incomplete. {stats.unvisited_cells}/{stats.total_safe_cells} cells still unobserved.",
+            )
+        if stats.coverage_ratio >= threshold:
             return SearchPlanStatus(
                 outcome=SearchOutcome.COMPLETE_COVERAGE_REACHED,
                 next_waypoint=None,
@@ -551,6 +722,19 @@ class SearchPlanner:
                     f"(completed {self._wp_idx}/{len(self._waypoints)} waypoints)."
                 ),
             )
+
+        # The actual aircraft may turn early or start on the far side of a notch.
+        if self._vision is not None:
+            route = self._boundary.safe_route(current_pos, next_wp.as_point())
+            if not route:
+                return SearchPlanStatus(
+                    SearchOutcome.INCOMPLETE_COVERAGE, None, stats.coverage_ratio, self._wp_idx,
+                    len(self._waypoints), self._revisit_passes_done,
+                    f"No safe route. {stats.unvisited_cells} cells still unobserved.",
+                )
+            if len(route) > 1:
+                p = route[0]
+                next_wp = SearchWaypoint(p.north_m, p.east_m, self._altitude_m, next_wp.strip_index, connector=True)
 
         return SearchPlanStatus(
             outcome=SearchOutcome.CONTINUE,

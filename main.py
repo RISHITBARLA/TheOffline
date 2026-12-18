@@ -3,9 +3,8 @@
 Safety guarantees:
 - Validates config BEFORE starting; refuses to enter READY if boundary, qr_rule,
   altitude limits, or speed limits are still null/TODO.
-- NEVER arms, NEVER takes off, and NEVER touches motors/ESCs/PWM/servos.
-  The pilot arms and takes off with the RC transmitter and presses the start
-  button only once airborne in GUIDED mode.
+- RC launch by default. Optional Web GCS launch requires an operator for
+  each command. Start Mission is a separate airborne handoff.
 - Handles SIGINT/SIGTERM gracefully: holds zero velocity, stops camera, recorder,
   GPIO indicator, telemetry service, and releases logs/mission_active.lock.
 """
@@ -17,6 +16,7 @@ import dataclasses
 import logging
 import math
 import re
+import secrets
 import signal
 import sys
 import threading
@@ -60,7 +60,7 @@ LOGGER = logging.getLogger("main")
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse CLI arguments for the main drone application."""
     parser = argparse.ArgumentParser(
-        description="Offline autonomous search-and-detect drone (never arms or takes off)."
+        description="Offline autonomous search-and-detect drone (pilot-controlled launch)."
     )
     parser.add_argument("--qr-trial", action="store_true",
                         help="Select the 7 m circle trial with heading alignment and staged QR scans.")
@@ -96,6 +96,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--no-web-gcs",
         action="store_true",
         help="Disable the offline Web GCS HTTP/MJPEG interface on port 8080",
+    )
+    parser.add_argument(
+        "--web-launch",
+        action="store_true",
+        help="Enable ground-only GUIDED, Arm, Disarm and Takeoff 5 m buttons with a per-run console code.",
     )
     parser.add_argument(
         "--gcs-port",
@@ -173,8 +178,15 @@ def run_mission_app(
     allow_pending_boundary: bool = False,
     allow_ui_setup: bool = False,
     gcs_port: int | None = None,
+    web_launch: bool = False,
 ) -> MissionState:
-    """Run the full autonomous mission lifecycle cleanly without arming or taking off."""
+    """Run the mission, with optional supervised Web GCS launch."""
+    web_gcs_on = settings.mission.web_gcs_enabled if enable_web_gcs is None else bool(enable_web_gcs)
+    if web_launch:
+        if not web_gcs_on or settings.mission.qr_trial:
+            raise ConfigError("--web-launch requires Web GCS and is separate from the 7 m QR trial.")
+        rates = dict(settings.mavlink.telemetry_rates_hz, EXTENDED_SYS_STATE=2.0)
+        settings = dataclasses.replace(settings, mavlink=dataclasses.replace(settings.mavlink, telemetry_rates_hz=rates))
     secondary = load_secondary_configs(settings)
     standby_setup = bool(allow_ui_setup or allow_pending_boundary)
     if standby_setup:
@@ -200,7 +212,7 @@ def run_mission_app(
     indicator.set_state(MissionState.BOOT)
 
     conn = PixhawkConnection(settings.mavlink, connection_factory=connection_factory)
-    store = TelemetryStore(clock=get_drone_clock())
+    store = TelemetryStore(clock=get_drone_clock(), target_system=settings.mavlink.expected_target_system)
     service = TelemetryService(conn, settings.mavlink, store=store)
     manager: MissionManager | None = None
     movement: MovementController | None = None
@@ -313,6 +325,7 @@ def run_mission_app(
                 else:
                     service._initial_streams_requested = True
 
+        launch_code = secrets.token_hex(6) if web_launch else None
         manager = MissionManager(
             settings=settings,
             telemetry=store,
@@ -333,8 +346,8 @@ def run_mission_app(
             allow_pending_boundary=standby_setup,
             allow_pending_setup=standby_setup,
             on_heartbeat_ready=_on_hb_ready,
+            web_launch_code=launch_code,
         )
-        web_gcs_on = settings.mission.web_gcs_enabled if enable_web_gcs is None else bool(enable_web_gcs)
         if web_gcs_on:
             web_gcs = WebGcsServer(
                 mission_manager=manager,
@@ -344,6 +357,8 @@ def run_mission_app(
                 tiles_dir=settings.project_root / "data" / "map_tiles",
             )
             web_gcs.start()
+            if launch_code:
+                print(f"Web launch session code: {launch_code}  (trusted offline network only)", flush=True)
         if ext_stop.is_set():
             manager.request_stop()
         return manager.run(max_steps=max_steps, stay_alive_on_terminal=web_gcs_on)
@@ -475,7 +490,8 @@ def main(argv: list[str] | None = None) -> int:
     if not args.no_web_gcs and settings.mission.web_gcs_enabled:
         gcs_p = args.gcs_port if args.gcs_port is not None else settings.mission.web_gcs_port
         print(f"Offline Web GCS enabled on port {gcs_p} (http://<pi-ip>:{gcs_p}, e.g. http://10.42.0.1:{gcs_p})")
-    print("SAFETY: Pi NEVER arms or takes off. Pilot arms and climbs via RC transmitter.")
+    print("Web launch enabled. Keep the RC pilot ready to take over." if args.web_launch
+          else "Web launch disabled. Pilot arms and climbs via RC transmitter.")
     try:
         final_state = run_mission_app(
             settings=settings,
@@ -485,6 +501,7 @@ def main(argv: list[str] | None = None) -> int:
             allow_pending_boundary=ui_setup_mode,
             allow_ui_setup=ui_setup_mode,
             gcs_port=args.gcs_port,
+            web_launch=args.web_launch,
         )
         print(f"Mission finished cleanly in state: {final_state.value}")
         return 0

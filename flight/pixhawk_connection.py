@@ -1,4 +1,4 @@
-"""Read-only MAVLink connection manager for Pixhawk 2.4.8 over UART or SITL.
+"""MAVLink connection manager for Pixhawk 2.4.8 over UART or SITL.
 
 References:
 - ArduPilot Raspberry Pi via MAVLink:
@@ -6,9 +6,8 @@ References:
 - ArduPilot Requesting Data (MAV_CMD_SET_MESSAGE_INTERVAL):
   https://ardupilot.org/dev/docs/mavlink-requesting-data.html
 
-SAFETY: This module only opens the MAVLink link, sends a 1 Hz GCS heartbeat,
-and sends read-only telemetry interval/version requests. It contains NO arming,
-NO takeoff, NO mode-change, and NO actuator/movement commands.
+Opening the link and requesting telemetry never commands flight. The operator
+launch interface has fixed packets and no force, RC override or actuator option.
 """
 
 from __future__ import annotations
@@ -40,6 +39,10 @@ MAV_AUTOPILOT_INVALID = 8
 MAV_STATE_ACTIVE = 4
 MAV_FRAME_BODY_OFFSET_NED = 9
 MAV_CMD_NAV_LAND = 21
+MAV_CMD_NAV_TAKEOFF = 22
+MAV_CMD_COMPONENT_ARM_DISARM = 400
+WEB_TAKEOFF_M = 5.0
+ARDUPILOT_CUSTOM_MODE_GUIDED = 4
 MAV_CMD_DO_SET_MODE = 176
 MAV_CMD_SET_MESSAGE_INTERVAL = 511
 MAV_CMD_REQUEST_MESSAGE = 512
@@ -81,6 +84,7 @@ MESSAGE_NAME_TO_ID: dict[str, int] = {
     "BATTERY_STATUS": 147,
     "AUTOPILOT_VERSION": 148,
     "EKF_STATUS_REPORT": 193,
+    "EXTENDED_SYS_STATE": 245,
 }
 
 REQUIRED_TELEMETRY_STREAMS: tuple[str, ...] = (
@@ -197,7 +201,7 @@ def resolve_message_id(msg_name: str) -> int:
 
 
 class PixhawkConnection:
-    """Thread-safe MAVLink link wrapper for read-only connection and telemetry requests."""
+    """Thread-safe MAVLink link wrapper with a single receiver and serialized writes."""
 
     def __init__(
         self,
@@ -647,11 +651,34 @@ class PixhawkConnection:
                 0.0,
             )
 
+    def send_web_launch_command(self, action: str) -> int:
+        """Transmit one operator request. Return the command ID for asynchronous ACK tracking."""
+        endpoint = self._endpoint
+        if endpoint is None or endpoint.autopilot != 3 or endpoint.mav_type != 2:
+            raise PixhawkConnectionError("Expected an identified ArduPilot quadcopter.")
+        if action == "mode_guided":
+            cmd = MAV_CMD_DO_SET_MODE
+            p1, p2, p7 = float(MAV_MODE_FLAG_CUSTOM_MODE_ENABLED), float(ARDUPILOT_CUSTOM_MODE_GUIDED), 0.0
+        elif action in {"arm", "disarm"}:
+            cmd = MAV_CMD_COMPONENT_ARM_DISARM
+            # param2 stays zero so the autopilot can refuse either request.
+            p1, p2, p7 = float(action == "arm"), 0.0, 0.0
+        elif action == "takeoff_5m":
+            cmd = MAV_CMD_NAV_TAKEOFF
+            p1, p2, p7 = 0.0, 0.0, WEB_TAKEOFF_M
+        else:
+            raise ValueError("Unknown web launch command.")
+        master = self._require_master()
+        with self._tx_lock:
+            master.mav.command_long_send(
+                endpoint.system_id, endpoint.component_id, cmd, 0, p1, p2, 0.0, 0.0, 0.0, 0.0, p7,
+            )
+        return cmd
+
     def send_manual_mode_disarmed(self, mode_name: str) -> None:
         """Send MAV_CMD_DO_SET_MODE (176) for STABILIZE, ALT_HOLD, or LOITER only.
 
-        Safety: Explicitly refuses GUIDED or any other mode so software can NEVER
-        switch the autopilot into GUIDED autonomously.
+        The manual bench controls cannot select GUIDED.
         """
         key = mode_name.strip().upper()
         if key not in DISARMED_MANUAL_MODES:

@@ -50,6 +50,13 @@ BENCH_FAILSAFE_PARAMS: tuple[str, ...] = (
 )
 
 TELEM2_SERIAL_AND_MAV_PARAMS: tuple[str, ...] = (
+    "AHRS_EKF_TYPE",
+    "EK3_ENABLE",
+    "EK3_SRC1_POSXY",
+    "EK3_SRC1_VELXY",
+    "EK3_SRC1_YAW",
+    "EK3_GPS_CHECK",
+    "GPS1_TYPE",
     "SERIAL0_PROTOCOL",
     "SERIAL1_PROTOCOL",
     "SERIAL2_PROTOCOL",
@@ -90,9 +97,9 @@ PARAM_DESCRIPTIONS: dict[str, str] = {
     "FENCE_TYPE": "Onboard fence bitmask (1=MaxAlt, 2=Circle, 3=MaxAlt+Circle, 4=Polygon)",
     "FENCE_RADIUS": "Onboard circular geofence radius in metres (>= 50 m recommended; must exceed Pi boundary & FENCE_MARGIN)",
     "FENCE_ALT_MAX": "Onboard max altitude fence in metres (should sit above Pi safety.max_altitude_m, e.g. 15 m vs 10 m)",
-    "FENCE_ACTION": "Onboard fence breach action (0=ReportOnly, 1=RTL/Land, 4=Brake then Land)",
+    "FENCE_ACTION": "Onboard fence breach action (0=ReportOnly, 1=RTL or Land, 4=Brake or Land)",
     "FENCE_MARGIN": "Onboard fence margin in metres (must be < FENCE_RADIUS)",
-    "FENCE_OPTIONS": "Onboard fence options bitmask (leave bit 0 OFF so breach action can switch mode)",
+    "FENCE_OPTIONS": "Bit 0 restricts mode changes during fence breach recovery",
     "FENCE_ALT_MAX_TP": "Onboard max-alt reference (1 = above home)",
     "GUID_TIMEOUT": "Guided-mode velocity target timeout (seconds)",
     "SYSID_MYGCS": "Expected GCS MAVLink system ID (Pi uses settings.mavlink.source_system)",
@@ -279,7 +286,7 @@ def assess_bench_params(
 
         f_act = records.get("FENCE_ACTION")
         if f_act is not None and f_act.found and f_act.value is not None and int(round(f_act.value)) == 0:
-            notes.append("WARNING: FENCE_ACTION=0 (Report Only); set 4 (Brake then Land) or 1 (RTL/Land).")
+            notes.append("WARNING: FENCE_ACTION=0 (Report Only). Verify the required breach response.")
 
         f_rad = records.get("FENCE_RADIUS")
         f_mar = records.get("FENCE_MARGIN")

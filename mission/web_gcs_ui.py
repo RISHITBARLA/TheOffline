@@ -3,9 +3,7 @@
 Safety & offline guarantees:
 - Zero external scripts, stylesheets, fonts, CDNs, or tile URLs (no ``http://`` or
   ``https://`` strings anywhere in the rendered HTML).
-- Strictly RC-only arming: never exposes software arm, takeoff, or motor-test controls.
-  Disarmed-only manual mode buttons (STABILIZE / ALT_HOLD / LOITER) assist indoor
-  props-off readiness checks while hardware arming stays exclusively on the RC TX.
+- Launch controls start locked and follow the server's per-command gates.
 """
 
 from __future__ import annotations
@@ -548,6 +546,12 @@ _INDEX_HTML = """<!doctype html>
     .log-px { color: #fcd34d; }
     .log-tr { color: #93c5fd; }
     .btn-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+    .launch-panel { display: grid; gap: 7px; background: var(--surface-2); border: 1px solid var(--border); border-radius: 7px; padding: 9px; }
+    .launch-panel input { width: 145px; margin-left: auto; }
+    .launch-panel .hint { color: var(--muted); }
+    .launch-buttons { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+    .launch-buttons button { padding: 9px 4px; }
+    @media (max-width: 480px) { .launch-buttons { grid-template-columns: 1fr 1fr; } }
   </style>
 </head>
 <body>
@@ -556,7 +560,7 @@ _INDEX_HTML = """<!doctype html>
       <div class="brand">
         <span class="brand-title">OFFLINE DRONE GCS</span>
         <span id="stateBadge" class="pill">CONNECTING</span>
-        <span id="armBadge" class="pill">DISARMED</span>
+        <span id="armBadge" class="pill">UNKNOWN</span>
         <span id="modeBadge" class="pill">--</span>
         <span id="piHealthBadge" class="pill">PI: --</span>
         <span id="topTimerPill" class="pill mono" title="SAE ADDC 5-Minute Mission Clock">ADDC 05:00</span>
@@ -567,12 +571,12 @@ _INDEX_HTML = """<!doctype html>
         <button id="btnResume" class="btn-start" onclick="sendCmd('resume')">Resume Search</button>
         <button id="btnReturnGuided" class="btn-ret" onclick="sendCmd('return_guided')">Return to Start &amp; Land</button>
         <button id="btnRtl" class="btn-rtl" onclick="confirmRtl()">RTL (Pixhawk)</button>
-        <button id="btnLandNow" class="btn-land" onclick="confirmLand()">Land Here</button>
+        <button id="btnLandNow" class="btn-land" onclick="confirmLand()" disabled>Land Here</button>
       </div>
     </div>
     <div class="status-ribbon">
       <span id="stateReason" class="mono">Status: Connecting to Raspberry Pi...</span>
-      <span id="cmdStatus" class="mono">Safety: RC-only arming · Hardware RTL stops Pi GUIDED control</span>
+      <span id="cmdStatus" class="mono">Waiting for Pixhawk status</span>
     </div>
   </header>
 
@@ -678,7 +682,7 @@ _INDEX_HTML = """<!doctype html>
         <section class="card">
           <div class="card-head">
             <h3>
-              <span>RC Arm / Disarm &amp; Pre-Flight Readiness</span>
+              <span>Flight controls &amp; preflight</span>
               <span id="readyStatePill" class="pill warn">CHECKING</span>
             </h3>
             <div class="btn-row">
@@ -686,6 +690,23 @@ _INDEX_HTML = """<!doctype html>
               <button id="btnModeAltHold" class="btn-sec btn-sm" onclick="sendCmd('mode_alt_hold')">ALT_HOLD</button>
               <button id="btnModeLoiter" class="btn-sec btn-sm" onclick="sendCmd('mode_loiter')">LOITER</button>
             </div>
+          </div>
+
+          <div class="launch-panel" role="group" aria-label="Ground launch">
+            <div class="btn-row">
+              <h3>Ground launch</h3>
+              <span id="groundState" class="pill">UNKNOWN</span>
+              <input id="launchCode" type="password" placeholder="Pi session code" aria-label="Pi session code"
+                     autocomplete="off" spellcheck="false" maxlength="12" oninput="renderLaunch()" disabled>
+            </div>
+            <div class="launch-buttons">
+              <button id="btnModeGuided" class="btn-ret" onclick="confirmLaunch('mode_guided')" disabled>Set GUIDED</button>
+              <button id="btnArm" class="btn-hold" onclick="confirmLaunch('arm')" disabled>Arm</button>
+              <button id="btnTakeoff5m" class="btn-start" onclick="confirmLaunch('takeoff_5m')" disabled>Take off 5 m</button>
+              <button id="btnDisarm" class="btn-land" onclick="confirmLaunch('disarm')" disabled>Disarm</button>
+            </div>
+            <div id="launchHint" class="hint">Waiting for flight status.</div>
+            <div id="launchResult" class="hint mono" role="status" hidden></div>
           </div>
 
           <div class="rc-bars">
@@ -710,9 +731,9 @@ _INDEX_HTML = """<!doctype html>
             </div>
           </div>
 
-          <div id="armStatusBanner" class="banner mono">TX ARMING: Pi NEVER blocks FlySky TX arming (switch to STABILIZE with PROPS OFF, then arm/disarm with RC stick: Throttle DOWN + Rudder RIGHT to arm / LEFT to disarm).</div>
+          <div id="armStatusBanner" class="banner mono">Keep the RC transmitter in hand and stay clear of the propellers.</div>
           <div id="readinessPanel" class="pill-grid"></div>
-          <div id="readinessHint" class="hint">Indoor props-off check: click STABILIZE above, confirm green checks, then arm/disarm via FlySky TX stick (Throttle down + Rudder right to arm / left to disarm).</div>
+          <div id="readinessHint" class="hint">Remove propellers for bench checks.</div>
         </section>
       </div>
 
@@ -871,7 +892,7 @@ _INDEX_HTML = """<!doctype html>
                 <label>Min Alt (m) <input id="cfgMinAlt" type="number" step="0.5" placeholder="1.5"></label>
                 <label>Search Alt (m) <input id="cfgSearchAlt" type="number" step="0.5" placeholder="5.5"></label>
                 <label>Max Alt (m) <input id="cfgMaxAlt" type="number" step="0.5" placeholder="20.0"></label>
-                <label>QR Scan Alt (m) <input id="cfgQrAlt" type="number" step="0.5" placeholder="2.0"></label>
+                <label>QR minimum height (m) <input id="cfgQrAlt" type="number" step="0.5" placeholder="2.0"></label>
                 <label title="An optional shorter search limit. The Pi still enforces the mission deadline during approach and QR scanning.">Search limit (s) <input id="cfgMaxTime" type="number" step="10" placeholder="300"></label>
                 <label>Camera Pitch (deg) <input id="cfgCamPitch" type="number" step="1" placeholder="45"></label>
               </div>
@@ -1096,19 +1117,110 @@ _INDEX_HTML = """<!doctype html>
       img.src = '/stream.mjpg?t=' + Date.now();
     }
 
-    async function sendCmd(cmd) {
+    let commandNoticeUntil = 0;
+    function showCommandStatus(d) {
       const msg = document.getElementById('cmdStatus');
+      if (d.mission_state === 'EMERGENCY') {
+        msg.textContent = 'Pi control stopped. Review Events & Diagnostics.';
+        msg.style.color = '#fca5a5';
+      } else if (Date.now() >= commandNoticeUntil) {
+        if (d.start_pending) {
+          msg.textContent = 'Start received. Waiting for flight loop.';
+          msg.style.color = '#fde68a';
+        } else if (d.mission_state === 'AWAIT_START' || d.mission_state === 'SEARCHING') {
+          msg.textContent = d.start_result || d.start_blocker || 'Ready for pilot Start';
+          msg.style.color = (d.start_result || '').startsWith('Start Mission accepted') ||
+            (!d.start_result && !d.start_blocker) ? '#86efac' : '#fde68a';
+        } else {
+          msg.textContent = 'Keep the RC pilot ready. Hardware RTL stops Pi control.';
+          msg.style.color = '#8ea4bc';
+        }
+      }
+    }
+
+    const launchButtons = {
+      mode_guided: ['btnModeGuided', 'Switch the disarmed aircraft to GUIDED?'],
+      arm: ['btnArm', 'Arm motors now? Propellers may spin. Confirm the area is clear and the RC pilot is ready.'],
+      takeoff_5m: ['btnTakeoff5m', 'Take off to 5 m above home now? Confirm the airspace is clear and the RC pilot is ready.'],
+      disarm: ['btnDisarm', 'Confirm the aircraft is stationary on the ground. Disarm the motors now?'],
+    };
+    let launchSending = false;
+    let launchExpiry = null;
+    let launchOnline = false;
+    let launchError = '';
+    function renderLaunch() {
+      const d = latestState;
+      const panel = launchOnline && d && d.launch;
+      const tel = d && d.telemetry;
+      const code = document.getElementById('launchCode');
+      const hint = document.getElementById('launchHint');
+      const result = document.getElementById('launchResult');
+      const ground = document.getElementById('groundState');
+      const state = panel && tel ? tel.landed_state : null;
+      ground.textContent = panel && !panel.enabled ? 'OFF' :
+        (['UNKNOWN', 'ON GROUND', 'IN AIR', 'TAKING OFF', 'LANDING'][state] || 'UNKNOWN');
+      ground.className = 'pill ' + (state === 1 ? 'good' : (state === 2 ? 'info' : 'warn'));
+      code.disabled = !panel || !panel.enabled;
+      const hasCode = !code.disabled && code.value.length === 12;
+      for (const [cmd, [id, prompt]] of Object.entries(launchButtons)) {
+        const btn = document.getElementById(id);
+        btn.disabled = !hasCode || launchSending || !d.allowed_commands[cmd];
+        btn.title = panel ? (panel.blockers[cmd] || (hasCode ? prompt : 'Enter the Pi session code.')) : 'Offline';
+      }
+      const next = tel && tel.armed ? 'takeoff_5m' : (tel && tel.mode === 'GUIDED' ? 'arm' : 'mode_guided');
+      if (!panel) hint.textContent = 'Launch locked. Waiting for fresh dashboard status.';
+      else if (!panel.enabled) hint.textContent = panel.blockers.arm;
+      else if (d.mission_state === 'EMERGENCY') hint.textContent = 'Pi control stopped. Pilot takeover required.';
+      else if (d.flight_metrics.land_requested || state === 4) {
+        hint.textContent = state === 1 && tel.armed ? 'Confirm touchdown before disarming.' : 'LAND requested. Verify the flight mode and touchdown.';
+      }
+      else if (!hasCode) hint.textContent = 'Enter the 12-character session code shown in the Pi terminal.';
+      else if (panel.pending || launchSending) hint.textContent = 'Check flight mode, armed state and altitude before continuing.';
+      else if (state >= 2) hint.textContent = 'Use Land Here to land. Start Mission begins a separate search.';
+      else hint.textContent = panel.blockers[next] || ({
+        mode_guided: 'Select GUIDED while disarmed.',
+        arm: 'Keep the RC transmitter in hand. Arm only when clear to fly.',
+        takeoff_5m: 'Take off to 5 m above home or disarm on the ground.',
+      })[next];
+      result.textContent = panel ? (launchError || panel.result) : '';
+      result.style.color = launchError ? '#fca5a5' : '#fde68a';
+      result.hidden = !result.textContent;
+    }
+
+    async function confirmLaunch(cmd) {
+      const [id, prompt] = launchButtons[cmd];
+      if (document.getElementById(id).disabled || !confirm(prompt)) return;
+      launchSending = true;
+      launchError = '';
+      renderLaunch();
+      try {
+        launchError = await sendCmd(cmd, {launch_code: document.getElementById('launchCode').value,
+                                          confirmed: true, status_time: latestState.timestamp_mono});
+      } finally {
+        launchSending = false;
+      }
+    }
+
+    async function sendCmd(cmd, fields = {}) {
+      const msg = document.getElementById('cmdStatus');
+      let error = '';
+      commandNoticeUntil = Date.now() + 3000;
+      if (cmd === 'start_mission') document.getElementById('btnStart').disabled = true;
       msg.textContent = `Sending ${cmd}...`;
       msg.style.color = '#8ea4bc';
       try {
-        const res = await postJson('/api/command', {command: cmd});
+        const res = await postJson('/api/command', {command: cmd, ...fields});
+        commandNoticeUntil = Date.now() + (res.ok ? (cmd === 'start_mission' ? 0 : 1000) : 5000);
         msg.textContent = res.text;
-        msg.style.color = res.ok ? '#86efac' : '#fca5a5';
+        msg.style.color = res.ok ? '#fde68a' : '#fca5a5';
+        if (!res.ok) error = res.text;
       } catch (err) {
         msg.textContent = 'Connection error: ' + String(err);
         msg.style.color = '#fca5a5';
+        error = 'Could not confirm delivery. Check Pixhawk before retrying.';
       }
       pollStatus();
+      return error;
     }
 
     function confirmRtl() {
@@ -1795,7 +1907,7 @@ _INDEX_HTML = """<!doctype html>
         }
 
         // Locked Target Box + 45-deg QR viewing standoff point
-        if (mdata.target_box_ne) {
+        if (mdata.target_box_ne && latestState.vision.box_coord_locked) {
           const [tx, ty] = toPx(mdata.target_box_ne[0], mdata.target_box_ne[1]);
           if (mdata.target_approach_ne) {
             const [ax, ay] = toPx(mdata.target_approach_ne[0], mdata.target_approach_ne[1]);
@@ -1816,7 +1928,7 @@ _INDEX_HTML = """<!doctype html>
           ctx.strokeRect(tx - 6, ty - 6, 12, 12);
           ctx.fillStyle = '#86efac';
           ctx.font = 'bold 11px monospace';
-          ctx.fillText('LOCKED BOX', tx + 9, ty + 4);
+          ctx.fillText(latestState.vision.target_visible ? 'LOCKED BOX' : 'LAST SEEN', tx + 9, ty + 4);
         }
 
         // Drone directional arrow
@@ -1907,7 +2019,7 @@ _INDEX_HTML = """<!doctype html>
         }
         const curText = `Cursor: N=${hoverNE[0].toFixed(1)}m, E=${hoverNE[1].toFixed(1)}m${gpsCur}`;
         const pl = (latestState && latestState.map && latestState.map.planner);
-        const planStr = pl ? `Plan: ${pl.waypoints_completed}/${pl.total_waypoints} wps | spacing ${pl.strip_spacing_m}m | ${pl.coverage_pct}%` : 'Plan: waiting for geofence';
+        const planStr = pl ? `${pl.strategy} | WP ${pl.waypoints_completed}/${pl.total_waypoints} | spacing ${pl.strip_spacing_m}m | ${pl.coverage_pct}% | ${pl.unobserved_cells} unseen` : 'Plan: waiting for geofence';
         document.getElementById('planInfo').textContent = `${planStr} | ${curText}`;
       }
     }
@@ -2241,6 +2353,8 @@ _INDEX_HTML = """<!doctype html>
         d = await res.json();
         rtt = Math.round(performance.now() - t0);
       } catch (netErr) {
+        launchOnline = false;
+        renderLaunch();
         const rttEl = document.getElementById('instRtt');
         rttEl.textContent = 'WIFI OFFLINE';
         rttEl.className = 'inst-badge danger mono';
@@ -2248,7 +2362,12 @@ _INDEX_HTML = """<!doctype html>
       }
 
       try {
+        if (latestState && d.timestamp_mono < latestState.timestamp_mono && launchOnline) return;
         latestState = d;
+        launchOnline = rtt < 2000;
+        clearTimeout(launchExpiry);
+        launchExpiry = setTimeout(() => { launchOnline = false; renderLaunch(); }, 2000);
+        renderLaunch();
         const tel = d.telemetry || {};
         const ages = tel.ages_s || {};
         const stale = tel.stale || {};
@@ -2278,10 +2397,10 @@ _INDEX_HTML = """<!doctype html>
         const cpuStr = sys.cpu_percent != null ? `${sys.cpu_percent.toFixed(0)}%` : '--%';
         if (sys.under_voltage_now || sys.throttled_now) {
           piBadge.className = 'pill danger pulse';
-          piBadge.textContent = `PI UNDER-VOLT ${sys.throttled_hex || ''} (${tempStr})`;
+          piBadge.textContent = `PI ${sys.under_voltage_now ? 'UNDER-VOLT' : 'THROTTLED'} ${sys.throttled_hex || ''} (${tempStr})`;
         } else if (sys.under_voltage_occurred || sys.throttled_occurred) {
           piBadge.className = 'pill warn';
-          piBadge.textContent = `PI PWR DIP ${sys.throttled_hex || ''} · ${tempStr}`;
+          piBadge.textContent = `PI ${sys.under_voltage_occurred ? 'PAST DIP' : 'PAST THROTTLE'} ${sys.throttled_hex || ''} · ${tempStr}`;
         } else if (sys.temp_c != null && sys.temp_c >= 75) {
           piBadge.className = 'pill warn';
           piBadge.textContent = `PI HOT ${tempStr} · ${cpuStr}`;
@@ -2348,8 +2467,8 @@ _INDEX_HTML = """<!doctype html>
           distEl.className = 'inst-val mono';
         }
         const fBadge = document.getElementById('instFenceBadge');
-        if (dFence == null) {
-          fBadge.textContent = 'Fence UNSET';
+        if (dFence == null || stale.local_pos) {
+          fBadge.textContent = d.readiness.geofence_ok ? 'Fence · WAIT POS' : 'Fence UNSET';
           fBadge.className = 'inst-badge warn mono';
         } else {
           fBadge.textContent = `Fence ${dFence >= 0 ? '+' : ''}${dFence.toFixed(1)}m`;
@@ -2383,7 +2502,7 @@ _INDEX_HTML = """<!doctype html>
         }
         const pl = d.map && d.map.planner;
         document.getElementById('instCovBadge').textContent = `COV ${pl ? pl.coverage_pct : '0'}%`;
-        document.getElementById('instCovSub').textContent = pl ? `WP ${pl.waypoints_completed}/${pl.total_waypoints} · Strip ${pl.strip_spacing_m}m` : 'No active search plan';
+        document.getElementById('instCovSub').textContent = pl ? `${pl.strategy} · ${pl.unobserved_cells}/${pl.total_cells} unseen · Pass ${pl.revisit_passes_done + 1}` : 'No active search plan';
 
         // Instrument 4: SAE ADDC 5-Minute Mission Timer
         syncAddcTimerFromBackend(fm, d.mission_state);
@@ -2433,9 +2552,12 @@ _INDEX_HTML = """<!doctype html>
         document.getElementById('btnModeLoiter').classList.toggle('btn-mode-active', tel.mode === 'LOITER');
 
         const armBanner = document.getElementById('armStatusBanner');
-        if (tel.armed) {
+        if (stale.heartbeat) {
+          armBanner.className = 'banner alert mono';
+          armBanner.textContent = 'Pixhawk heartbeat missing or stale. Verify the aircraft directly.';
+        } else if (tel.armed) {
           armBanner.className = 'banner found mono';
-          armBanner.textContent = `ARMED in ${tel.mode} mode via RC TX (Keep clear of motors/props! Disarm via FlySky TX stick after landing).`;
+          armBanner.textContent = `ARMED in ${tel.mode}. Keep clear of propellers. Disarm only after touchdown.`;
         } else if (stale.rc) {
           armBanner.className = 'banner alert mono';
           armBanner.textContent = `RC TELEMETRY STALE (${fmtAge(ages.rc)}): requesting RC_CHANNELS (65) via MAVLink...`;
@@ -2444,7 +2566,7 @@ _INDEX_HTML = """<!doctype html>
           armBanner.textContent = `RC FAILSAFE CAUSE: Pixhawk sees CH3=${ch3} (no RC link on RCIN! Check FlySky RX bind, PPM/iBUS/SBUS port & RX power).`;
         } else if (rc && ch3 != null && ch3 > 0 && ch3 < 975) {
           armBanner.className = 'banner alert mono';
-          armBanner.textContent = `RC FAILSAFE CAUSE: Throttle CH3=${ch3}us < 975us! Raise FlySky Ch3 min/trim above 985us or lower FS_THR_VALUE.`;
+          armBanner.textContent = `Low RC throttle signal (${ch3} µs). Check the RC link and calibration before arming.`;
         } else if (tel.prearm_warning) {
           armBanner.className = 'banner alert mono';
           armBanner.textContent = `PIXHAWK PRE-ARM BLOCKER: ${tel.prearm_warning}`;
@@ -2454,7 +2576,7 @@ _INDEX_HTML = """<!doctype html>
         } else {
           armBanner.className = 'banner mono';
           const rcNote = rc ? `CH3=${ch3}us CH5=${ch5}us (${fmtAge(ages.rc)})` : 'RC waiting';
-          armBanner.textContent = `TX ARMING: Pi NEVER blocks FlySky TX arming (Mode=${tel.mode}, ${rcNote}; switch to STABILIZE indoors props-off, then arm/disarm on TX stick).`;
+          armBanner.textContent = `DISARMED in ${tel.mode}. ${rcNote}. Keep the RC pilot ready.`;
         }
 
         // Pre-flight readiness matrix
@@ -2477,22 +2599,25 @@ _INDEX_HTML = """<!doctype html>
           if (rd.outdoor_ready) {
             rp.className = 'pill good'; rp.textContent = 'OUTDOOR READY';
             rh.style.color = '#86efac';
-            rh.textContent = 'OUTDOOR AUTONOMOUS READY: Arm via FlySky TX inside geofence, climb to GUIDED hover, then press Start Mission.';
+            rh.textContent = 'Start Mission is a separate action. Use it only when ready to begin the search from a stable GUIDED hover.';
           } else if (rd.indoor_ready) {
             rp.className = 'pill info'; rp.textContent = 'INDOOR READY';
             rh.style.color = '#93c5fd';
-            rh.textContent = 'INDOOR BENCH READY (PROPS OFF): Click STABILIZE above and arm/disarm using FlySky TX sticks (GPS/Geofence only needed outdoors).';
+            rh.textContent = 'Remove propellers for bench checks. Web launch requires GPS and an aligned geofence.';
           } else {
             rp.className = 'pill danger'; rp.textContent = 'CHECK ITEMS';
             rh.style.color = '#fbbf24';
-            rh.textContent = 'INDOOR CHECKLIST INCOMPLETE: Resolve red items above before arming with FlySky TX (props off).';
+            rh.textContent = 'Resolve the highlighted checks before arming. Remove propellers for bench checks.';
           }
         }
 
         // Vision & QR
         document.getElementById('stateReason').textContent = 'Status: ' + d.status_reason;
         const off = d.vision.ground_offset_m;
-        document.getElementById('lockPill').style.display = d.vision.box_coord_locked ? 'inline-flex' : 'none';
+        const lockPill = document.getElementById('lockPill');
+        lockPill.style.display = d.vision.box_coord_locked ? 'inline-flex' : 'none';
+        lockPill.textContent = d.vision.target_visible ? 'COORD LOCKED' : 'LAST SEEN';
+        lockPill.className = 'pill ' + (d.vision.target_visible ? 'good' : 'warn');
         const cFps = d.vision.camera_fps != null ? d.vision.camera_fps.toFixed(1) : '--';
         const sFps = d.vision.stream_fps != null ? d.vision.stream_fps.toFixed(1) : '--';
         const yFps = d.vision.yolo_fps != null ? d.vision.yolo_fps.toFixed(1) : '--';
@@ -2508,6 +2633,12 @@ _INDEX_HTML = """<!doctype html>
           qb.className = 'banner found mono';
           const saveStatus = d.qr.save_failed ? 'SAVE FAILED' : d.qr.saved_result_id == null ? 'SAVING' : `SAVED #${d.qr.saved_result_id}`;
           qb.innerHTML = `<span class="qr-code-chip">${d.qr.two_digit_code}</span>MISSION QR ${saveStatus} (raw=${String(d.qr.decoded_text || '').replace(/</g,'&lt;')})`;
+        } else if (d.qr.step_altitudes_m?.length && ['BOX_DETECTED', 'TARGET_ALIGNMENT', 'QR_SCANNING', 'RESULT_VALIDATION'].includes(d.mission_state)) {
+          qb.className = 'banner mono';
+          const heights = d.qr.step_altitudes_m, index = d.qr.step_index;
+          const log = d.qr.attempt_log || [], last = log[log.length - 1];
+          const detail = last ? `Last frame at ${last.altitude_m} m · ${last.outcome} · ${last.decoder || last.stream} · ${last.ppm ?? '--'} px/module · sharpness ${last.blur}` : 'Waiting for steady hover';
+          qb.textContent = `Box locked · Scan ${index + 1}/${heights.length} at ${heights[index]} m | ${detail}`;
         } else if (d.qr.live_qr_text) {
           qb.className = 'banner found mono';
           const chip = d.qr.live_qr_code ? `<span class="qr-code-chip">${String(d.qr.live_qr_code).replace(/</g,'&lt;')}</span>` : '';
@@ -2520,6 +2651,8 @@ _INDEX_HTML = """<!doctype html>
 
         // Command enable/disable gating
         const ac = d.allowed_commands;
+        showCommandStatus(d);
+        document.getElementById('btnStart').title = d.start_blocker || 'Start search and Pi timer';
         document.getElementById('btnModeStab').disabled = !ac.set_manual_mode;
         document.getElementById('btnModeAltHold').disabled = !ac.set_manual_mode;
         document.getElementById('btnModeLoiter').disabled = !ac.set_manual_mode;
@@ -2531,7 +2664,8 @@ _INDEX_HTML = """<!doctype html>
         document.getElementById('btnLandNow').disabled = !ac.land_now;
 
         const lockB = document.getElementById('fenceLockBadge');
-        lockB.textContent = ac.set_geofence ? 'EDITABLE (DISARMED)' : 'LOCKED IN FLIGHT';
+        lockB.textContent = ac.set_geofence ? 'EDITABLE (DISARMED)' :
+          (d.mission_state === 'EMERGENCY' ? 'PI CONTROL STOPPED' : (tel.armed ? 'LOCKED IN FLIGHT' : 'LOCKED'));
         lockB.className = 'pill ' + (ac.set_geofence ? 'good' : 'danger');
         ['btnSaveCircle','btnSavePoly','btnSaveGrid','btnSaveGridCells','btnSaveFlightCfg','btnQuickGpsFence'].forEach(id => {
           document.getElementById(id).disabled = !ac.set_geofence;
@@ -2555,7 +2689,7 @@ _INDEX_HTML = """<!doctype html>
         }
 
         const cfgLock = document.getElementById('cfgLockBadge');
-        cfgLock.textContent = ac.set_geofence ? 'EDITABLE (DISARMED)' : 'LOCKED IN FLIGHT';
+        cfgLock.textContent = lockB.textContent;
         cfgLock.className = 'pill ' + (ac.set_geofence ? 'good' : 'danger');
 
         // Populate Flight Limits once + update setup pending badge
@@ -2610,7 +2744,7 @@ _INDEX_HTML = """<!doctype html>
             pfPill.className = 'pill good';
             pfPill.textContent = `GO ${pf.go_count}/${pf.total_checks}`;
             pfBanner.className = 'banner found mono';
-            pfBanner.textContent = `GO — ALL ${pf.total_checks} PRE-FLIGHT CHECKS PASSED (ready for RC TX arm & Start Mission inside fence)`;
+            pfBanner.textContent = `All ${pf.total_checks} preflight checks passed. Verify Pixhawk and RC status before flight.`;
           } else {
             pfPill.className = 'pill danger';
             pfPill.textContent = `NO-GO (${pf.no_go_count})`;
@@ -2632,7 +2766,7 @@ _INDEX_HTML = """<!doctype html>
 
         // Diagnostics Tab
         document.getElementById('diagPi').textContent =
-          `CPU ${cpuStr} | Temp ${tempStr} | Power ${sys.throttled_hex || 'n/a'} ${sys.power_ok === false ? '(CHECK 5V BEC!)' : '(OK)'}`;
+          `CPU ${cpuStr} | Temp ${tempStr} | Power ${sys.throttled_hex || 'n/a'} ${sys.under_voltage_now || sys.under_voltage_occurred ? '(CHECK 5V)' : sys.throttled_now || sys.throttled_occurred ? '(THROTTLING FLAG)' : ''}`;
         const prof = camInfo.profile || camInfo.backend || 'camera';
         const fbNote = camInfo.fallback_reason ? ` | FB: ${camInfo.fallback_reason}` : '';
         document.getElementById('diagCam').textContent =
@@ -2641,10 +2775,13 @@ _INDEX_HTML = """<!doctype html>
           `${rd ? rd.detector_backend : '--'} @ ${yFps}fps | Locked: ${d.vision.box_coord_locked ? 'YES' : 'NO'} | Trail: ${(d.map && d.map.flight_trail) ? d.map.flight_trail.length : 0} pts`;
         const staleTags = Object.keys(stale).filter(k => stale[k]);
         document.getElementById('diagPx').textContent =
-          `HB ${fmtAge(ages.heartbeat)} | EKF ${d.telemetry.ekf_ok ? 'OK' : 'WAIT'} | HDOP ${g.hdop ?? '--'} | Stale: ${staleTags.length ? staleTags.join(',') : 'none'}`;
+          `HB ${fmtAge(ages.heartbeat)} | EKF ${d.telemetry.ekf_detail || 'WAIT'} | HDOP ${g.hdop ?? '--'} | Stale: ${staleTags.length ? staleTags.join(',') : 'none'}`;
 
         // Event log
         const rows = [];
+        if (d.start_result && !d.start_result.startsWith('Start Mission accepted')) {
+          rows.push(`<div class="log-tr">[START] ${d.start_result.replace(/</g,'&lt;')}</div>`);
+        }
         for (const t of (d.transitions || []).slice().reverse()) {
           rows.push(`<div class="log-tr">[t=+${t.t_mono}s] ${String(t.from).replace(/</g,'&lt;')} -&gt; ${String(t.to).replace(/</g,'&lt;')}: ${String(t.reason).replace(/</g,'&lt;')}</div>`);
         }

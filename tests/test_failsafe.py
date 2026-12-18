@@ -74,6 +74,8 @@ class FailsafeWatchdogTest(unittest.TestCase):
             FakeMavMsg("GPS_RAW_INT", fix_type=fix_type, lat=129716000, lon=775946000, alt=900000, eph=int(hdop * 100), epv=150, satellites_visible=sats)
         )
         self.store.handle_message(FakeMavMsg("LOCAL_POSITION_NED", time_boot_ms=1000, x=0.0, y=0.0, z=-5.0, vx=0, vy=0, vz=0))
+        self.store.handle_message(FakeMavMsg("GLOBAL_POSITION_INT", time_boot_ms=1000, lat=129716000, lon=775946000,
+                                             alt=900000, relative_alt=5000, vx=0, vy=0, vz=0, hdg=0))
         self.store.handle_message(FakeMavMsg("ATTITUDE", time_boot_ms=1000, roll=0.0, pitch=0.0, yaw=0.0, rollspeed=0.0, pitchspeed=0.0, yawspeed=0.0))
         self.store.handle_message(
             FakeMavMsg("EKF_STATUS_REPORT", flags=ekf_flags, velocity_variance=0.01, pos_horiz_variance=0.01, pos_vert_variance=0.01, compass_variance=0.01, terrain_alt_variance=0.0)

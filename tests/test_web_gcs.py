@@ -6,6 +6,7 @@ import dataclasses
 import json
 import os
 import tempfile
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -30,11 +31,14 @@ from mission.start_button import StartButtonListener
 from mission.web_gcs import (
     LatestPreviewBuffer,
     WebGcsServer,
+    finalize_preflight_checklist,
     inspect_offline_tiles,
     parse_geofence_payload,
     parse_vcgencmd_throttled,
 )
+from navigation.boundary_manager import BoundaryDefinition, BoundaryManager
 from navigation.geo import GeoOrigin
+from navigation.search_planner import SearchPlanner
 from tests.test_movement_controller import RecordingSenderMaster
 from tests.test_pixhawk_and_telemetry import FakeMavMsg
 from tools.cache_offline_tiles import compute_tile_list, lat_lon_to_tile_xy
@@ -113,6 +117,213 @@ class WebGcsUnitAndIntegrationTest(unittest.TestCase):
         self.store.handle_message(FakeMavMsg("ATTITUDE", time_boot_ms=2000, roll=0.0, pitch=0.0, yaw=0.0, rollspeed=0.0, pitchspeed=0.0, yawspeed=0.0))
         self.store.handle_message(FakeMavMsg("EKF_STATUS_REPORT", flags=1 | 2 | 4 | 8 | 16 | 32, velocity_variance=0.01, pos_horiz_variance=0.01, pos_vert_variance=0.01, compass_variance=0.01, terrain_alt_variance=0.0))
         self.store.handle_message(FakeMavMsg("SYS_STATUS", voltage_battery=12000, current_battery=100, battery_remaining=90, load=200, drop_rate_comm=0, errors_comm=0))
+
+    def _launch_manager(self, code="cbd610a5b208") -> MissionManager:
+        # Simulate distinct dashboard samples even on coarse Windows clocks.
+        self.launch_status_time = time.monotonic() - 1.0
+        self._push_telem()
+        self.store.handle_message(FakeMavMsg("EXTENDED_SYS_STATE", landed_state=1))
+        self.store.handle_message(FakeMavMsg("RC_CHANNELS", chancount=8, chan3_raw=1000))
+        boundary = BoundaryManager(
+            BoundaryDefinition(shape="circle", circle_center_gps=(12.9716, 77.5946), circle_radius_m=30),
+            margin_m=2, origin=GeoOrigin(12.9716, 77.5946),
+        )
+        movement = MovementController(self.conn, self.store, self.safety_cfg, self.ctrl_cfg, self.mav_cfg, boundary)
+        planner = SearchPlanner(boundary, self.settings.camera, self.nav_cfg, self.safety_cfg)
+        mgr = MissionManager(
+            self.settings, self.store, movement, boundary, planner, mock.Mock(is_open=True),
+            mock.Mock(), BoxConfirmationTracker(3, 5, 90.0), mock.Mock(),
+            QrRuleConfig(r"^(\d{2})$", 1, True, "42"),
+            StartButtonListener(self.settings.mission, simulate_only=True), mock.Mock(),
+            web_launch_code=code,
+        )
+        self.assertEqual(mgr.step(), MissionState.SELF_CHECK)
+        self.assertEqual(mgr.step(), MissionState.READY)
+        return mgr
+
+    def _launch_request(self, mgr, command):
+        self.launch_status_time += 0.05
+        return mgr.enqueue_remote_command(command, launch_code="cbd610a5b208", confirmed=True,
+                                          status_time=self.launch_status_time)
+
+    def test_web_launch_fixed_commands_and_independent_landing(self):
+        mgr = self._launch_manager()
+        gcs = WebGcsServer(mgr, self.settings.mission, host="127.0.0.1", port=0)
+        gcs.start()
+        self.addCleanup(gcs.stop)
+        url = f"http://127.0.0.1:{gcs.server_address[1]}"
+        html = _http_get_bytes(url)[1].decode()
+        for label in ("Set GUIDED", "Arm", "Disarm", "Take off 5 m"):
+            self.assertIn(f">{label}</button>", html)
+
+        def submit(cmd, **fields):
+            snapshot = _http_json(url + "/api/status")[1]
+            body = dict(command=cmd, launch_code="cbd610a5b208", confirmed=True,
+                        status_time=snapshot["timestamp_mono"])
+            self.assertNotIn(body["launch_code"], json.dumps(snapshot) + html)
+            return _http_json(url + "/api/command", {**body, **fields})[0]
+
+        send = self.master.mav.command_long_send = mock.Mock(wraps=self.master.mav.command_long_send)
+        self.assertEqual(submit("arm"), 409)
+        self.assertEqual(submit("mode_guided", confirmed=False), 409)
+        self.assertEqual(submit("mode_guided", launch_code="wrong"), 409)
+        self.assertEqual(submit("mode_guided", status_time=time.monotonic() - 10), 409)
+        self.assertEqual(submit("mode_guided"), 200)
+        self.assertEqual(submit("mode_guided"), 409)
+        send.assert_not_called()
+        mgr.step()
+        send.assert_called_once_with(1, 1, 176, 0, 1, 4, 0, 0, 0, 0, 0)
+        self.store.handle_message(FakeMavMsg("COMMAND_ACK", command=176, result=0))
+        mgr.step()
+        self.assertEqual(submit("arm"), 409)  # ACK does not confirm mode.
+        self._push_telem("GUIDED")
+        mgr.step()
+        self.assertEqual(submit("arm"), 200)
+        mgr.step()
+        send.assert_called_with(1, 1, 400, 0, 1, 0, 0, 0, 0, 0, 0)
+        self.assertEqual(submit("takeoff_5m"), 409)
+        self._push_telem("GUIDED", True)
+        self.assertEqual(mgr.step(), MissionState.ARMED)
+        self.assertEqual(submit("takeoff_5m", altitude_m=10), 400)
+        self.assertEqual(submit("takeoff_5m"), 200)
+        mgr.step()
+        send.assert_called_with(1, 1, 22, 0, 0, 0, 0, 0, 0, 0, 5.0)
+        self.assertEqual(submit("disarm"), 409)
+        self._push_telem("GUIDED", True, 2.3)
+        self.store.handle_message(FakeMavMsg("EXTENDED_SYS_STATE", landed_state=3))
+        self.assertEqual(mgr.step(), MissionState.ARMED)
+        self.assertFalse(mgr.get_gcs_snapshot()["allowed_commands"]["start_mission"])
+        self._push_telem("GUIDED", True, 5)
+        self.store.handle_message(FakeMavMsg("EXTENDED_SYS_STATE", landed_state=2))
+        self.assertEqual(mgr.step(), MissionState.AWAIT_START)
+        self.assertEqual(mgr.step(), MissionState.AWAIT_START)
+        self.assertTrue(mgr.get_gcs_snapshot()["allowed_commands"]["start_mission"])
+        self.assertEqual(submit("disarm"), 409)
+        self.assertEqual(submit("takeoff_5m"), 409)
+        self.assertEqual(send.call_count, 3)
+        self.assertEqual(_http_json(url + "/api/command", {"command": "land_now"})[0], 200)
+        mgr.step()
+        self.assertEqual(send.call_args.args[2], 21)
+        self.assertFalse(mgr.get_gcs_snapshot()["allowed_commands"]["start_mission"])
+        self.assertFalse(self.master.velocity_targets)
+        self._push_telem("LAND", True)
+        self.store.handle_message(FakeMavMsg("EXTENDED_SYS_STATE", landed_state=1))
+        mgr.step()
+        self.assertNotIn("airborne", mgr.get_gcs_snapshot()["launch"]["result"])
+        self.assertEqual(submit("disarm"), 200)
+        mgr.step()
+        send.assert_called_with(1, 1, 400, 0, 0, 0, 0, 0, 0, 0, 0)
+        self._push_telem("LAND", False)
+        self.assertEqual(mgr.step(), MissionState.READY)
+        self.assertIn("DISARMED", mgr.get_gcs_snapshot()["launch"]["result"])
+
+    def test_web_launch_disabled_by_default(self):
+        mgr = self._launch_manager(code=None)
+        self.assertFalse(app_main.parse_args([]).web_launch)
+        self.assertTrue(app_main.parse_args(["--web-launch"]).web_launch)
+        for cmd in ("mode_guided", "arm", "disarm", "takeoff_5m"):
+            self.assertFalse(mgr.get_gcs_snapshot()["allowed_commands"][cmd])
+            self.assertFalse(self._launch_request(mgr, cmd)[0])
+            mgr.step()
+        self.assertFalse(self.master.mav.commands)
+
+    def test_launch_rechecks_rc_fence_limits_and_prearm_at_dispatch(self):
+        mgr = self._launch_manager()
+        self._push_telem("GUIDED")
+        self.assertTrue(self._launch_request(mgr, "arm")[0])
+        self.store.handle_message(FakeMavMsg("RC_CHANNELS", chancount=8, chan3_raw=940))
+        mgr.step()
+        self.assertIn("RC link", mgr.get_gcs_snapshot()["launch"]["result"])
+        self.store.handle_message(FakeMavMsg("RC_CHANNELS", chancount=8, chan3_raw=1000))
+        self.assertTrue(self._launch_request(mgr, "arm")[0])
+        self.store.handle_message(FakeMavMsg("LOCAL_POSITION_NED", x=50, y=0, z=0, vx=0, vy=0, vz=0, time_boot_ms=1))
+        mgr.step()
+        self.assertIn("geofence", mgr.get_gcs_snapshot()["launch"]["result"])
+        self._push_telem("GUIDED")
+        mgr._movement.update_safety_limits_disarmed(dataclasses.replace(self.safety_cfg, max_altitude_m=4))
+        self.assertFalse(self._launch_request(mgr, "arm")[0])
+        mgr._movement.update_safety_limits_disarmed(self.safety_cfg)
+        self.assertTrue(self._launch_request(mgr, "arm")[0])
+        self.store.handle_message(FakeMavMsg("STATUSTEXT", text="PreArm: RC failsafe"))
+        mgr.step()
+        self.assertIn("RC failsafe", mgr.get_gcs_snapshot()["launch"]["result"])
+        self.assertFalse(self.master.mav.commands)
+
+    def test_disarm_requires_current_ground_confirmation_from_target(self):
+        mgr = self._launch_manager()
+        self._push_telem("GUIDED", True)
+        mgr.step()
+        for state in (0, 2, 3, 4):
+            self.store.handle_message(FakeMavMsg("EXTENDED_SYS_STATE", landed_state=state))
+            self.store.handle_message(FakeMavMsg("EXTENDED_SYS_STATE", src_sys=9, landed_state=1))
+            self.assertFalse(self._launch_request(mgr, "disarm")[0])
+        self.store.handle_message(FakeMavMsg("EXTENDED_SYS_STATE", landed_state=1))
+        self.assertTrue(self._launch_request(mgr, "disarm")[0])
+        self._push_telem("GUIDED", True, 2.5)
+        mgr.step()
+        self.assertFalse(self.master.mav.commands)
+        self._push_telem("GUIDED", True)
+        self.store._last_rx_mono["EXTENDED_SYS_STATE"] -= 2
+        self.assertFalse(self._launch_request(mgr, "disarm")[0])
+        self.assertFalse(self._launch_request(mgr, "takeoff_5m")[0])
+
+    def test_web_launch_respects_pixhawk_health_and_low_battery(self):
+        mgr = self._launch_manager()
+        self._push_telem("GUIDED")
+        rc, prearm = 1 << 16, 1 << 28
+        for health, millivolts, reason in [(rc, 12000, "pre-arm"), (prearm, 12000, "RC link"),
+                                           (rc | prearm, 9000, "battery")]:
+            self.store.handle_message(FakeMavMsg(
+                "SYS_STATUS", onboard_control_sensors_present=rc | prearm,
+                onboard_control_sensors_health=health, voltage_battery=millivolts,
+                current_battery=100, battery_remaining=90, load=100, drop_rate_comm=0, errors_comm=0,
+            ))
+            ok, message = self._launch_request(mgr, "arm")
+            self.assertFalse(ok)
+            self.assertIn(reason, message)
+        self.assertFalse(self.master.mav.commands)
+
+    def test_web_launch_land_preempts_takeoff_and_watchdog_preempts_arm(self):
+        mgr = self._launch_manager()
+        self._push_telem("GUIDED", True)
+        mgr.step()
+        self.assertTrue(self._launch_request(mgr, "takeoff_5m")[0])
+        self.assertTrue(mgr.enqueue_remote_command("land_now")[0])
+        mgr.step()
+        self.assertEqual(self.master.all_commands_long, [(21, 0.0)])
+        self._push_telem("GUIDED", False)
+        mgr.step()
+        self.assertTrue(self._launch_request(mgr, "arm")[0])
+        mgr._failsafe_check = lambda *_: "Watchdog test"
+        self.assertEqual(mgr.step(), MissionState.FAILSAFE)
+        self.assertFalse(mgr.get_gcs_snapshot()["launch"]["pending"])
+        self.assertEqual(self.master.all_commands_long, [(21, 0.0)])
+
+    def test_launch_denial_expiry_and_override_never_retry(self):
+        mgr = self._launch_manager()
+        self._push_telem("GUIDED")
+        self.assertTrue(self._launch_request(mgr, "arm")[0])
+        mgr.step()
+        self.store.handle_message(FakeMavMsg("COMMAND_ACK", command=400, result=2))
+        mgr.step()
+        self.assertIn("DENIED", mgr.get_gcs_snapshot()["launch"]["result"])
+        self.assertFalse(mgr.enqueue_remote_command("arm", launch_code="cbd610a5b208", confirmed=True,
+                                                    status_time=self.launch_status_time)[0])
+        self.assertTrue(self._launch_request(mgr, "arm")[0])
+        with mock.patch("time.monotonic", return_value=time.monotonic() + 1.1):
+            mgr.step()
+        self.assertIn("expired", mgr.get_gcs_snapshot()["launch"]["result"])
+        self.assertEqual(len(self.master.mav.commands), 1)
+        self._push_telem("GUIDED", True)
+        mgr.step()
+        self.assertTrue(self._launch_request(mgr, "takeoff_5m")[0])
+        mgr.step()
+        self._push_telem("LOITER", True, 2)
+        self.assertEqual(mgr.step(), MissionState.EMERGENCY)
+        self._push_telem("GUIDED", True, 5)
+        self.assertEqual(mgr.step(), MissionState.EMERGENCY)
+        self.assertFalse(self._launch_request(mgr, "mode_guided")[0])
+        self.assertEqual(len(self.master.mav.commands), 2)
 
     def test_preview_buffer_keeps_only_newest_frame(self) -> None:
         buf = LatestPreviewBuffer(fps=10.0, jpeg_quality=55, max_width=400)
@@ -823,6 +1034,14 @@ class WebGcsUnitAndIntegrationTest(unittest.TestCase):
                 mgr.stop()
                 gcs.stop()
 
+    def test_power_messages_distinguish_throttle_and_voltage(self):
+        for mask, detail in (("0x0", "OK"), ("0x1", "undervoltage now"),
+                             ("0x10000", "undervoltage since boot"), ("0x4", "throttling now")):
+            health = parse_vcgencmd_throttled("throttled=" + mask)
+            row = finalize_preflight_checklist([], {}, health)["checks"][-1]
+            self.assertIn(detail, row["detail"])
+            self.assertEqual(row["go"], mask == "0x0")
+
     def test_pi_health_throttle_decoder_and_cockpit_telemetry_metrics(self) -> None:
         # 1. Pure bitmask decoder for vcgencmd get_throttled
         ok_res = parse_vcgencmd_throttled("throttled=0x0\n")
@@ -1159,7 +1378,8 @@ class WebGcsUnitAndIntegrationTest(unittest.TestCase):
                     f"{base_url}/api/geofence",
                     {"shape": "grid_cells", "cell_size_m": 5, "cells": [[r, c] for r in range(-2, 2) for c in range(-2, 2)]},
                 )
-                _, st_go = _http_json(f"{base_url}/api/status")
+                with mock.patch.object(gcs, "_get_pi_health", return_value=parse_vcgencmd_throttled("throttled=0x0")):
+                    _, st_go = _http_json(f"{base_url}/api/status")
                 pf = st_go["preflight"]
                 expected_ids = [
                     "telemetry_fresh",

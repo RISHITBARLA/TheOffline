@@ -1,7 +1,7 @@
 """Guided-mode velocity movement controller with strict safety guards.
 
 Safety guarantees:
-- NEVER arms, takes off, or changes flight mode back to GUIDED.
+- Separate operator launch requests are ground-only and cannot resume an active session.
 - Only sends ``SET_POSITION_TARGET_LOCAL_NED`` (velocity-only, ``BODY_OFFSET_NED``)
   while Pixhawk HEARTBEAT reports ``GUIDED`` (and fresh heartbeat).
 - If mode leaves ``GUIDED`` during an active session, immediately stops and latches
@@ -23,8 +23,8 @@ import time
 from dataclasses import dataclass
 
 from core.config_loader import ConfigError, ControlConfig, MavlinkConfig, SafetyConfig
-from flight.pixhawk_connection import PixhawkConnection
-from flight.telemetry import TelemetrySnapshot, TelemetryStore
+from flight.pixhawk_connection import WEB_TAKEOFF_M, PixhawkConnection
+from flight.telemetry import MAV_LANDED_STATE_ON_GROUND, TelemetrySnapshot, TelemetryStore
 from navigation.boundary_manager import BoundaryManager
 
 LOGGER = logging.getLogger(__name__)
@@ -208,7 +208,7 @@ class MovementController:
             return f"Mode guard active: Pixhawk is in {hb.mode}, requires {self._safety.guided_mode_name}."
 
         if self._control.require_armed_for_motion and not hb.armed:
-            return "Vehicle is disarmed; pilot must arm with RC transmitter."
+            return "Vehicle is disarmed."
 
         self._guided_session_active = True
         return None
@@ -445,6 +445,7 @@ class MovementController:
         target_alt_m: float,
         cruise_speed_mps: float | None = None,
         yaw_toward_target: bool = False,
+        target_yaw_rad: float | None = None,
     ) -> CommandOutcome:
         """Drive toward a local NE+alt target using Guided body-offset velocity commands."""
         snap = self._telemetry.get_snapshot()
@@ -465,6 +466,10 @@ class MovementController:
         )
         # Proportional velocity tapering smoothly near target
         raw_speed = min(desired_speed, self._control.pos_kp * horiz_dist)
+        # Avoid projecting beyond a safe waypoint into the margin at a strip end.
+        # The post-slew boundary guard still checks the actual command.
+        if self._boundary is not None and self._control.boundary_lookahead_s > 0:
+            raw_speed = min(raw_speed, horiz_dist / self._control.boundary_lookahead_s)
         if horiz_dist > 1e-4:
             vn = raw_speed * (dn / horiz_dist)
             ve = raw_speed * (de / horiz_dist)
@@ -483,8 +488,8 @@ class MovementController:
 
         yaw_rate = 0.0
         use_yaw = False
-        if yaw_toward_target and horiz_dist > 0.5:
-            desired_yaw = math.atan2(de, dn)
+        if target_yaw_rad is not None or (yaw_toward_target and horiz_dist > 0.5):
+            desired_yaw = target_yaw_rad if target_yaw_rad is not None else math.atan2(de, dn)
             yaw_err = _wrap_angle_pi(desired_yaw - yaw_rad)
             yaw_rate = self._control.yaw_kp * yaw_err
             use_yaw = True
@@ -560,6 +565,63 @@ class MovementController:
         self._min_alt_m = min_alt
         self._max_alt_m = max_alt
         self._limits_configured = True
+
+    def web_launch_blocker(self, action: str, snap: TelemetrySnapshot) -> str | None:
+        """Check ground state independently of browser state and mission readiness."""
+        hb, endpoint = snap.heartbeat, self._conn.endpoint
+        if self._emergency_latched or self._guided_session_active:
+            return "Pi control stopped or mission guidance active."
+        if not hb or snap.heartbeat_age_s is None or snap.heartbeat_age_s > min(2.0, self._mav_cfg.heartbeat_timeout_s):
+            return "Waiting for a fresh Pixhawk heartbeat."
+        if (not endpoint or hb.autopilot != 3 or hb.mav_type != 2
+                or (hb.system_id, hb.component_id) != (endpoint.system_id, endpoint.component_id)):
+            return "Waiting for the connected ArduPilot quadcopter."
+        limit = min(1.5, self._safety.telemetry_stale_timeout_s)
+        age = snap.stream_age_s("EXTENDED_SYS_STATE")
+        if age is None or age > limit:
+            return "Waiting for fresh EXTENDED_SYS_STATE from Pixhawk."
+        if snap.landed_state != MAV_LANDED_STATE_ON_GROUND:
+            return "Pixhawk must confirm the aircraft is on the ground."
+        alt, _ = snap.control_altitude(limit)
+        pos = snap.position
+        if (alt is None or abs(alt) > 0.75 or not snap.position_pair_fresh(limit)
+                or not pos or pos.vd_mps is None or not abs(pos.vd_mps) <= 0.25):
+            return "Check ground height, vertical speed and position telemetry."
+        if action == "disarm":
+            return None if hb.armed else "Already disarmed."
+        if hb.system_status not in (3, 4):
+            return f"Pixhawk reports {hb.system_status_name}."
+        if hb.armed != (action == "takeoff_5m"):
+            return "Arm first." if not hb.armed else "Already armed."
+        if action == "mode_guided":
+            return "Already in GUIDED." if hb.mode == "GUIDED" else None
+        if hb.mode != "GUIDED" or self._safety.guided_mode_name != "GUIDED":
+            return "Select GUIDED and wait for Pixhawk confirmation."
+        if (self._min_alt_m is None or self._max_alt_m is None
+                or not self._min_alt_m <= WEB_TAKEOFF_M <= self._max_alt_m):
+            return "5 m is outside the configured flight limits."
+        rc = snap.rc
+        if (not rc or snap.captured_mono - rc.timestamp_mono > limit or rc.chancount < 3
+                or not 975 <= (rc.chan3_throttle_us or 0) <= 1150 or snap.rc_healthy is False):
+            return "Check RC link and low throttle (CH3 975–1150 µs)."
+        age = snap.stream_age_s("SYS_STATUS")
+        if age is None or age > limit:
+            return "Waiting for fresh SYS_STATUS from Pixhawk."
+        if snap.prearm_warning or (not hb.armed and snap.prearm_healthy is False):
+            return snap.prearm_warning or "Pixhawk pre-arm checks have not passed."
+        bat = snap.battery
+        reserve = self._safety.min_battery_remaining_pct
+        if (not bat or bat.voltage_v is None or not math.isfinite(bat.voltage_v)
+                or not bat.voltage_v > (self._safety.min_battery_voltage_v or 0)
+                or (reserve is not None and (bat.remaining_pct is None or bat.remaining_pct <= reserve))):
+            return "Check battery telemetry and reserve."
+        return None
+
+    def request_web_launch(self, action: str) -> int:
+        reason = self.web_launch_blocker(action, self._telemetry.get_snapshot())
+        if reason:
+            raise ValueError(reason)
+        return self._conn.send_web_launch_command(action)
 
     def request_disarmed_mode(self, mode_name: str) -> bool:
         """Switch Pixhawk to a manual bench mode (STABILIZE/ALT_HOLD/LOITER) ONLY while DISARMED."""

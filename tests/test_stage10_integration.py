@@ -211,6 +211,24 @@ class Stage10ConfigAndMainTest(unittest.TestCase):
             # Lockfile must be cleaned up on graceful shutdown
             self.assertFalse((settings.logging.log_dir / "mission_active.lock").exists())
 
+    def test_web_launch_startup_requests_landed_state_without_commanding_flight(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = load_settings(_write_ready_temp_configs(root), project_root=root)
+            master = _ReadyTelemetryMaster()
+            cam = mock.MagicMock(is_open=True, is_streaming=True)
+            cam.get_latest_frame.return_value = None
+            with mock.patch("builtins.print") as console:
+                state = app_main.run_mission_app(
+                    settings, simulate_gpio=True, max_steps=4, connection_factory=lambda *_: master,
+                    camera_factory=lambda _: cam, gcs_port=0, allow_ui_setup=True, web_launch=True,
+                )
+            self.assertEqual(state, MissionState.READY)
+            self.assertIn("Web launch session code", str(console.call_args_list))
+            self.assertIn((511, 245), master.all_commands_long)
+            self.assertTrue(all(cmd in {511, 512} for cmd, _ in master.all_commands_long))
+            self.assertFalse(master.velocity_targets)
+
     def test_systemd_service_and_offline_script_safety_requirements(self) -> None:
         svc_text = Path("systemd/drone-mission.service").read_text(encoding="utf-8")
         self.assertIn("DISABLED BY DEFAULT", svc_text)

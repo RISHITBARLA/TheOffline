@@ -146,6 +146,8 @@ class BoxVerifierUnitTest(unittest.TestCase):
                 store.handle_message(FakeMavMsg("HEARTBEAT", src_sys=1, type=2, autopilot=3, base_mode=0x80, custom_mode=4, system_status=4))
                 store.handle_message(FakeMavMsg("GPS_RAW_INT", fix_type=3, lat=172830574, lon=785529811, alt=500000, eph=100, epv=150, satellites_visible=10))
                 store.handle_message(FakeMavMsg("LOCAL_POSITION_NED", time_boot_ms=2000, x=0.0, y=0.0, z=-5.5, vx=0, vy=0, vz=0))
+                store.handle_message(FakeMavMsg("GLOBAL_POSITION_INT", time_boot_ms=2000, lat=172830574, lon=785529811,
+                                                alt=500000, relative_alt=5500, vx=0, vy=0, vz=0, hdg=0))
                 store.handle_message(FakeMavMsg("ATTITUDE", time_boot_ms=2000, roll=0.0, pitch=0.0, yaw=0.0, rollspeed=0.0, pitchspeed=0.0, yawspeed=0.0))
                 store.handle_message(FakeMavMsg("EKF_STATUS_REPORT", flags=1 | 2 | 4 | 8 | 16 | 32, velocity_variance=0.01, pos_horiz_variance=0.01, pos_vert_variance=0.01, compass_variance=0.01, terrain_alt_variance=0.0))
                 store.handle_message(FakeMavMsg("SYS_STATUS", voltage_battery=12000, current_battery=100, battery_remaining=90, load=200, drop_rate_comm=0, errors_comm=0))
@@ -157,6 +159,7 @@ class BoxVerifierUnitTest(unittest.TestCase):
 
                 # Clear rate limiter interval and push tentative hit -> search velocity must slow down to <= 1.0 m/s
                 mv._last_send_mono = None
+                time.sleep(0.02)  # Post-Start detector frame, including on coarse monotonic clocks.
                 cand = BoxCandidate(bbox=(300, 220, 40, 34), center_px=(320.0, 237.0), confidence=0.85, source="yolo")
                 mgr._vision_queue.put(
                     VisionDetectionEvent(

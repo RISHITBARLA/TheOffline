@@ -184,7 +184,9 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"ERROR: Could not read image file: {img_path}", file=sys.stderr)
                 return 1
             print(f"\nScanning image file: {img_path} ({image.shape[1]}x{image.shape[0]})")
-            res = scanner.scan_frame(image)
+            # Saved box crops should use the same recovery as a stationary burst.
+            h, w = image.shape[:2]
+            res = scanner.scan_roi(image, (0, 0, w, h), padding_px=0)
             _print_decode_result(res, "Image decode")
             if res is not None:
                 _try_extract_digits(res.payload, qr_rule, args.test_regex)

@@ -10,8 +10,8 @@ Architecture & safety design:
 - Telemetry, mission state, coverage cells, and lawnmower plan updates use a small
   read-only JSON endpoint (``/api/status``).
 - Operator actions are strictly safety-gated:
-  - Never arms, never takes off, never sends PWM/RC overrides, and never switches
-    Pixhawk back into GUIDED mode.
+  - The optional ground launch controls require a session code and a separate
+    confirmation per action. The mission loop rechecks telemetry before sending.
   - Geofence edits are rejected unless the aircraft is DISARMED (BOOT/SELF_CHECK/READY).
   - Supports Circle (Lat/Lon + Radius or Diameter), Custom Polygon (4+ Lat/Lon edges),
     and Clickable Map Grid (local North/East metres converted via ``local_ne_to_gps``).
@@ -46,6 +46,7 @@ from core.config_loader import MissionConfig
 from mission.mission_manager import MissionManager
 from mission.qr_payload_parser import QRPayloadParseError, QrRuleConfig, extract_two_digit_code
 from mission.web_gcs_ui import _INDEX_HTML
+from mission.web_launch import LAUNCH_COMMANDS
 from navigation.boundary_manager import BoundaryDefinition, BoundaryError
 from navigation.geo import GeoOrigin, local_ne_to_gps, validate_lat_lon
 from navigation.grid_geofence import GridGeofenceError, grid_cells_to_boundary_definition
@@ -120,16 +121,18 @@ def finalize_preflight_checklist(
     uv_now = bool(sys_health.get("under_voltage_now"))
     uv_past = bool(sys_health.get("under_voltage_occurred"))
     thr_now = bool(sys_health.get("throttled_now"))
-    uv_go = not (uv_now or uv_past or thr_now)
+    thr_past = bool(sys_health.get("throttled_occurred"))
     thr_hex = sys_health.get("throttled_hex")
-    uv_detail = (
-        f"FLAGGED ({thr_hex or 'under-voltage'}) - check 5V BEC"
-        if not uv_go
-        else (f"OK ({thr_hex})" if thr_hex else "OK (no vcgencmd flags)")
-    )
+    flags = []
+    if uv_now or uv_past:
+        flags.append("5V undervoltage now" if uv_now else "5V undervoltage since boot")
+    if thr_now or thr_past:
+        flags.append("throttling now" if thr_now else "throttling since boot")
+    uv_go = bool(thr_hex) and not flags
+    uv_detail = f"{', '.join(flags) or 'OK'} ({thr_hex})" if thr_hex else "Pi power status unavailable"
     uv_row = {
         "id": "no_under_voltage",
-        "label": "No Under-Voltage",
+        "label": "Pi Power / Throttling",
         "go": uv_go,
         "detail": uv_detail,
     }
@@ -711,6 +714,7 @@ class WebGcsServer:
                     body = _INDEX_HTML.encode("utf-8")
                     self.send_response(HTTPStatus.OK)
                     self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("X-Frame-Options", "DENY")
                     self.send_header("Cache-Control", "no-store")
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
@@ -831,8 +835,17 @@ class WebGcsServer:
                 if path == "/api/command":
                     try:
                         body = self._read_json_body()
-                        cmd = str(body.get("command", ""))
-                        ok, msg = gcs._manager.enqueue_remote_command(cmd, detail="web_gcs")
+                        cmd = str(body.get("command", "")).strip().lower()
+                        if cmd in LAUNCH_COMMANDS:
+                            if (self.headers.get_content_type() != "application/json"
+                                    or set(body) != {"command", "launch_code", "confirmed", "status_time"}):
+                                raise ValueError("Use the flight panel to confirm this fixed command.")
+                            ok, msg = gcs._manager.enqueue_remote_command(
+                                cmd, detail="web_gcs", launch_code=body["launch_code"],
+                                confirmed=body["confirmed"], status_time=body["status_time"],
+                            )
+                        else:
+                            ok, msg = gcs._manager.enqueue_remote_command(cmd, detail="web_gcs")
                         self._send_json(HTTPStatus.OK if ok else HTTPStatus.CONFLICT, {"ok": ok, "message": msg})
                     except Exception as exc:
                         self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})

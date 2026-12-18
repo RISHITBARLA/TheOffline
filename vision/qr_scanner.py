@@ -3,8 +3,7 @@
 Decoding pipeline per frame:
 1. Generate grayscale image variants in fast-to-heavy order:
    ``gray`` -> ``clahe`` -> ``upscale`` -> ``otsu``
-2. On each variant, try ``pyzbar`` (libzbar0) first, then OpenCV ``QRCodeDetector``
-   as a fallback.
+2. On each variant try ZXing, ZBar and OpenCV when available.
 3. Stop early once a valid QR payload is decoded.
 4. Aggregate detections across a burst of frames with majority/threshold voting.
 
@@ -172,13 +171,10 @@ def compute_effective_ppm(
 
 def _order_quad_points(pts: Any) -> Any:
     """Order 4 corner points consistently as (top-left, top-right, bottom-right, bottom-left)."""
-    s = pts.sum(axis=1)
-    diff = np.diff(pts, axis=1).reshape(-1)
-    tl = pts[int(np.argmin(s))]
-    br = pts[int(np.argmax(s))]
-    tr = pts[int(np.argmin(diff))]
-    bl = pts[int(np.argmax(diff))]
-    return np.array([tl, tr, br, bl], dtype=np.float32)
+    # Sum/difference extrema can select the same vertex twice on a diamond.
+    centered = pts - pts.mean(axis=0)
+    ordered = pts[np.argsort(np.arctan2(centered[:, 1], centered[:, 0]))]
+    return np.roll(ordered, -int(np.argmin(ordered.sum(axis=1))), axis=0).astype(np.float32)
 
 
 def deskew_box_top_qr(image: Any, out_size: int = 360) -> Any | None:
@@ -524,6 +520,34 @@ class QRScanner:
             ]
         return [(cleaned, _polygon_to_bbox(poly), poly)]
 
+    def _recover_crop(self, crop: Any) -> QRDecodeResult | None:
+        """Try a white quiet zone on small, tightly cut or unevenly lit labels."""
+        gray = _to_grayscale(crop)
+        h, w = gray.shape
+        if min(h, w) < 16 or max(h, w) > 1200 or int(gray.max()) == int(gray.min()):
+            return None
+        # Roughly four modules even for a tightly cropped version 1 symbol.
+        pad = max(8, math.ceil(max(w, h) * 4 / 21))
+        normalized = cv2.normalize(gray, None, 0, 255, cv2.NORM_MINMAX)
+        sigma = max(0.8, min(h, w) / 100)
+        smooth = cv2.GaussianBlur(normalized, (0, 0), sigma)
+        sharp = cv2.addWeighted(normalized, 1.8, smooth, -0.8, 0)
+        block = min(81, max(9, int(min(h, w) / 5) | 1))
+        local = cv2.adaptiveThreshold(normalized, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+                                      cv2.THRESH_BINARY, block, 5)
+        for label, candidate in (("quiet", sharp), ("adaptive", local)):
+            padded = cv2.copyMakeBorder(candidate, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=255)
+            res = self.scan_frame(padded, fast_preview=True)
+            if res is None:
+                continue
+            bbox = None
+            if res.bbox:
+                x, y, bw, bh = res.bbox
+                bbox = (x - pad, y - pad, bw, bh)
+            return QRDecodeResult(res.payload, res.decoder, label, bbox,
+                                  [(x-pad, y-pad) for x, y in res.polygon], res.decode_time_ms)
+        return None
+
     def scan_roi(
         self,
         image: Any,
@@ -553,6 +577,8 @@ class QRScanner:
                 return None
 
         res = self.scan_frame(crop, fast_preview=fast_preview)
+        if res is None and not fast_preview and cv2 is not None and hasattr(crop, "dtype"):
+            res = self._recover_crop(crop)
         if res is None and not fast_preview and cv2 is not None and hasattr(crop, "dtype"):
             warped = deskew_box_top_qr(crop)
             if warped is not None:
@@ -625,7 +651,7 @@ class QRScanner:
                 fast_list.append(("zxingcpp", self._zxing_decoder))
             if pyzbar is not None:
                 fast_list.append(("pyzbar", self._pyzbar_decoder))
-            if not fast_list:
+            if not fast_list or max(variants[0][1].shape[:2]) <= 640:
                 fast_list.append(("opencv", self._opencv_decoder))
             decoders = tuple(fast_list)
         else:
