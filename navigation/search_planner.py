@@ -226,17 +226,28 @@ def generate_lawnmower_waypoints(
     if max_v - min_v <= 0.0:
         return []
 
-    v_positions: list[float] = []
-    v_curr = min_v + min(0.5 * strip_spacing_m, 0.5 * (max_v - min_v))
-    while v_curr < max_v:
-        v_positions.append(v_curr)
-        v_curr += strip_spacing_m
+    if boundary.definition.grid_meta:
+        # Distribute the lanes across the flight inset. A half-swath from
+        # the outer edge can be outside the inset and lose an entire row.
+        inset = max(boundary.margin_m + 0.25, strip_spacing_m / 2)
+        span = max_v - min_v - 2 * inset
+        if span <= 0:
+            v_positions = [(min_v + max_v) / 2]
+        else:
+            intervals = math.ceil(span / strip_spacing_m)
+            v_positions = [min_v + inset + span * i / intervals for i in range(intervals + 1)]
+    else:
+        v_positions = []
+        v_curr = min_v + min(0.5 * strip_spacing_m, 0.5 * (max_v - min_v))
+        while v_curr < max_v:
+            v_positions.append(v_curr)
+            v_curr += strip_spacing_m
 
-    # Ensure last edge band isn't skipped when field width is not an exact multiple of spacing
-    if not v_positions or (max_v - v_positions[-1]) > 0.6 * strip_spacing_m:
-        edge_v = max_v - min(0.5 * strip_spacing_m, 0.25 * (max_v - min_v))
-        if not v_positions or edge_v > v_positions[-1] + 0.25:
-            v_positions.append(edge_v)
+        # Ensure the last edge band isn't skipped for a non-integral number of strips.
+        if not v_positions or (max_v - v_positions[-1]) > 0.6 * strip_spacing_m:
+            edge_v = max_v - min(0.5 * strip_spacing_m, 0.25 * (max_v - min_v))
+            if not v_positions or edge_v > v_positions[-1] + 0.25:
+                v_positions.append(edge_v)
 
     strip_segments: list[list[tuple[LocalPointNE, LocalPointNE]]] = []
     # A legal narrow corridor can fit between two nominal sweep lines.
@@ -387,6 +398,7 @@ class SearchPlanner:
         self._safety_cfg = safety_cfg
         self._altitude_m = alt_m
         self._cruise_speed_mps = speed_mps
+        self._start_pos = start_pos
         self._strip_spacing_m = compute_strip_spacing_m(alt_m, camera_cfg, nav_cfg)
         self._angle_rad = choose_optimal_strip_angle_rad(boundary, nav_cfg)
         self._coverage = CoverageMap(boundary, camera_cfg, nav_cfg)
@@ -433,8 +445,32 @@ class SearchPlanner:
             self._waypoints = _rings(boundary, self._altitude_m, self._strip_spacing_m, self._view, self._yaw_offset)
         elif boundary.shape != "circle":
             self.strategy = "Grid strips" if boundary.definition.grid_meta else "Polygon strips"
+            if boundary.definition.grid_meta and not parallel_only and self._view.near_m > 0:
+                # Narrowest cross-track swath of the tilted camera on the box-top plane.
+                width = 2 * (self._view.width_intercept + self._view.near_m * self._view.width_slope)
+                spacing = width * (1 - nav.strip_overlap_ratio)
+                if spacing > 0.1:
+                    lanes = generate_lawnmower_waypoints(
+                        boundary, self._altitude_m, spacing, self._angle_rad, self._start_pos,
+                    )
+                    if lanes:
+                        self._strip_spacing_m, self._waypoints = spacing, lanes
         self._wp_idx = self._revisit_passes_done = 0
         self._pending_cells.clear()
+
+    def select_grid_entry(self, start: LocalPointNE) -> None:
+        """Fly the sweep from the end with the shorter safe route at handoff."""
+        if not self._boundary.definition.grid_meta or self._wp_idx or self._revisit_passes_done:
+            return
+
+        def cost(wp: SearchWaypoint) -> float:
+            route = self._boundary.safe_route(start, wp.as_point())
+            if not route:
+                return math.inf
+            return sum(distance_ne_m(a, b) for a, b in zip([start, *route], route))
+
+        if cost(self._waypoints[-1]) < cost(self._waypoints[0]):
+            self._waypoints.reverse()
 
     @property
     def strip_spacing_m(self) -> float:

@@ -22,7 +22,7 @@ from flight.pixhawk_connection import (
     MAV_CMD_DO_SET_MODE,
     PixhawkConnection,
 )
-from flight.telemetry import TelemetryStore
+from flight.telemetry import TelemetryService, TelemetryStore
 from mission.mission_manager import MissionManager
 from mission.mission_states import MissionState
 from mission.qr_payload_parser import QrRuleConfig
@@ -217,6 +217,63 @@ class WebGcsUnitAndIntegrationTest(unittest.TestCase):
         self.assertEqual(mgr.step(), MissionState.READY)
         self.assertIn("DISARMED", mgr.get_gcs_snapshot()["launch"]["result"])
 
+    def test_disabled_checks_warning_survives_status_refresh(self):
+        mgr = self._launch_manager()
+        self.store.handle_message(FakeMavMsg("STATUSTEXT", text="Warning: Arming Checks Disabled"))
+        self._push_telem("GUIDED")
+        self.assertFalse(self._launch_request(mgr, "arm")[0])
+        self._push_telem("GUIDED", True, 5)
+        mgr.step()
+        mgr.step()
+        status = mgr.get_gcs_snapshot()
+        self.assertIn("checks disabled", status["start_blocker"])
+        self.assertFalse(status["allowed_commands"]["start_mission"])
+        self.assertFalse(status["preflight_base"][0]["go"])
+        self.assertTrue(status["allowed_commands"]["land_now"])
+        self.assertFalse(self.master.velocity_targets)
+
+    def test_ground_readback_and_health_required_to_clear_disabled_checks(self):
+        for name, disabled, restored in [("ARMING_CHECK", 0, 1), ("ARMING_SKIPCHK", 32, 0)]:
+            with self.subTest(name=name):
+                self.store = TelemetryStore(target_system=1)
+                mgr = self._launch_manager()
+                self._push_telem("GUIDED")
+                service = TelemetryService(self.conn, self.mav_cfg, store=self.store)
+                self.master.mav.parameter_reads.clear()
+                service._check_arming_configuration(time.monotonic())
+                self.assertIn((1, 1, name.encode(), -1), self.master.mav.parameter_reads)
+
+                def param(value, comp=1):
+                    self.store.handle_message(FakeMavMsg("PARAM_VALUE", src_comp=comp,
+                                                         param_id=name.encode(), param_value=value))
+
+                def healthy():
+                    self.store.handle_message(FakeMavMsg(
+                        "SYS_STATUS", onboard_control_sensors_present=1 << 28,
+                        onboard_control_sensors_health=1 << 28, voltage_battery=12000,
+                        current_battery=100, battery_remaining=90, load=100, drop_rate_comm=0, errors_comm=0))
+
+                param(disabled)
+                param(restored, comp=190)
+                healthy()
+                self.assertIn(name, mgr.get_gcs_snapshot()["launch"]["blockers"]["arm"])
+                self._push_telem("GUIDED", True, 4.1)
+                self.master.mav.parameter_reads.clear()
+                service._check_arming_configuration(time.monotonic() + 6)
+                self.assertFalse(self.master.mav.parameter_reads)
+                param(restored)
+                healthy()
+                self.assertTrue(self.store.get_snapshot().arming_checks_disabled)
+                self._push_telem("GUIDED")
+                healthy()
+                self.assertFalse(mgr.get_gcs_snapshot()["allowed_commands"]["arm"])
+                param(restored)
+                self.assertTrue(self.store.get_snapshot().arming_checks_disabled)
+                time.sleep(.025)
+                healthy()
+                self.assertTrue(mgr.get_gcs_snapshot()["allowed_commands"]["arm"])
+                self.assertFalse(self.master.mav.commands)
+
     def test_web_launch_disabled_by_default(self):
         mgr = self._launch_manager(code=None)
         self.assertFalse(app_main.parse_args([]).web_launch)
@@ -282,6 +339,49 @@ class WebGcsUnitAndIntegrationTest(unittest.TestCase):
             self.assertFalse(ok)
             self.assertIn(reason, message)
         self.assertFalse(self.master.mav.commands)
+
+    def test_old_arm_text_is_history_not_a_second_launch_gate(self):
+        mgr = self._launch_manager()
+        self._push_telem("GUIDED")
+        for text in ("PreArm: Need 3D Fix", "Arm: Mode not armable", "Disarm: normal"):
+            self.store.handle_message(FakeMavMsg("STATUSTEXT", text=text))
+        status = mgr.get_gcs_snapshot()
+        self.assertIn("PreArm: Need 3D Fix", status["telemetry"]["statustext_recent"])
+        self.assertIsNone(status["readiness"]["prearm_warning"])
+        self.assertTrue(status["readiness"]["outdoor_ready"])
+        self.assertTrue(status["allowed_commands"]["arm"])
+        self.assertTrue(self._launch_request(mgr, "arm")[0])
+        self.store.handle_message(FakeMavMsg("STATUSTEXT", text="PreArm: Need 3D Fix"))
+        mgr.step()
+        self.assertEqual(self.master.all_commands_long, [(400, 1.0)])
+        self._push_telem("GUIDED", True)
+        mgr.step()
+        self.assertTrue(mgr.get_gcs_snapshot()["allowed_commands"]["takeoff_5m"])
+
+    def test_active_fault_at_dispatch_and_subsequent_recovery(self):
+        mgr = self._launch_manager()
+        self._push_telem("GUIDED")
+        self.store.handle_message(FakeMavMsg("STATUSTEXT", src_comp=190, text="PreArm: RC failsafe"))
+        self.assertTrue(self._launch_request(mgr, "arm")[0])
+        rc, prearm = 1 << 16, 1 << 28
+        def health(bits):
+            self.store.handle_message(FakeMavMsg(
+                "SYS_STATUS", onboard_control_sensors_present=rc | prearm,
+                onboard_control_sensors_health=bits, voltage_battery=12000,
+                current_battery=100, battery_remaining=90, load=100, drop_rate_comm=0, errors_comm=0,
+            ))
+        health(rc)
+        mgr.step()
+        self.assertFalse(self.master.mav.commands)
+        self.assertFalse(mgr.get_gcs_snapshot()["allowed_commands"]["arm"])
+        self.store.handle_message(FakeMavMsg("STATUSTEXT", text="PreArm: RC failsafe"))
+        self.store.handle_message(FakeMavMsg("STATUSTEXT", text="PreArm: Hardware safety switch"))
+        self.store.handle_message(FakeMavMsg("STATUSTEXT", text="Radio Failsafe Cleared"))
+        self.assertIn("safety switch", mgr.get_gcs_snapshot()["launch"]["blockers"]["arm"])
+        health(rc | prearm)
+        self.assertTrue(mgr.get_gcs_snapshot()["allowed_commands"]["arm"])
+        mgr.step()
+        self.assertFalse(self.master.mav.commands)  # Recovery cannot replay a rejected request.
 
     def test_web_launch_land_preempts_takeoff_and_watchdog_preempts_arm(self):
         mgr = self._launch_manager()
@@ -1370,6 +1470,8 @@ class WebGcsUnitAndIntegrationTest(unittest.TestCase):
                 html = h_bytes.decode("utf-8")
                 self.assertIn("mainTabPreflight", html)
                 self.assertIn("Pre-Flight GO / NO-GO", html)
+                self.assertNotIn("PIXHAWK PRE-ARM BLOCKER", html)
+                self.assertNotIn("mkPill('PreArm'", html)
                 self.assertIn("preflightTableBody", html)
                 self.assertNotIn("http://", html)
                 self.assertNotIn("https://", html)

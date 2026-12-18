@@ -185,8 +185,9 @@ def run_mission_app(
     if web_launch:
         if not web_gcs_on or settings.mission.qr_trial:
             raise ConfigError("--web-launch requires Web GCS and is separate from the 7 m QR trial.")
-        rates = dict(settings.mavlink.telemetry_rates_hz, EXTENDED_SYS_STATE=2.0)
-        settings = dataclasses.replace(settings, mavlink=dataclasses.replace(settings.mavlink, telemetry_rates_hz=rates))
+    # Ground verification also applies to RC launches.
+    rates = dict(settings.mavlink.telemetry_rates_hz, EXTENDED_SYS_STATE=2.0)
+    settings = dataclasses.replace(settings, mavlink=dataclasses.replace(settings.mavlink, telemetry_rates_hz=rates))
     secondary = load_secondary_configs(settings)
     standby_setup = bool(allow_ui_setup or allow_pending_boundary)
     if standby_setup:

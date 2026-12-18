@@ -53,6 +53,10 @@ class FakeMavSender:
         self._master = master
         self.heartbeats: list[tuple[int, int, int, int, int]] = []
         self.commands: list[tuple[int, int, int, float, float]] = []
+        self.parameter_reads: list[tuple[int, int, bytes, int]] = []
+
+    def param_request_read_send(self, system: int, component: int, name: bytes, index: int) -> None:
+        self.parameter_reads.append((system, component, name, index))
 
     def heartbeat_send(
         self,

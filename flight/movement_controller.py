@@ -607,8 +607,8 @@ class MovementController:
         age = snap.stream_age_s("SYS_STATUS")
         if age is None or age > limit:
             return "Waiting for fresh SYS_STATUS from Pixhawk."
-        if snap.prearm_warning or (not hb.armed and snap.prearm_healthy is False):
-            return snap.prearm_warning or "Pixhawk pre-arm checks have not passed."
+        if snap.launch_health_blocker:
+            return snap.launch_health_blocker
         bat = snap.battery
         reserve = self._safety.min_battery_remaining_pct
         if (not bat or bat.voltage_v is None or not math.isfinite(bat.voltage_v)

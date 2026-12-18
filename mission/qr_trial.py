@@ -23,15 +23,38 @@ def scan_floor(settings: AppSettings) -> float:
                settings.mission.qr_scan_altitude_m or SCAN_LEVELS_M[-1])
 
 
-def grid_scan_levels(settings: AppSettings, height_m: float) -> list[float]:
-    """Start at or below the current search height. Never lower a configured floor."""
+def grid_scan_levels(
+    settings: AppSettings, height_m: float, *, box_range_m: float | None = None,
+) -> list[float]:
+    """Choose the first useful viewing height, keeping the configured scan floor."""
     floor = scan_floor(settings)
     top = min(height_m, settings.navigation.search_altitude_m or height_m,
               settings.safety.max_altitude_m or height_m, HANDOFF_M)
     if top < floor or settings.vision.box_height_m >= floor:
         return []
     levels = sorted(set((*SCAN_LEVELS_M, 2.5, *settings.vision.qr_step_down_altitudes_m)), reverse=True)
-    return [top] + [h for h in levels if floor + 0.10 < h < top - 0.10] + ([floor] if top > floor + 0.10 else [])
+    steps = [top] + [h for h in levels if floor + 0.10 < h < top - 0.10] + ([floor] if top > floor + 0.10 else [])
+    if box_range_m is None or not 0 < settings.vision.camera_pitch_deg < 90:
+        return steps
+
+    # A square on the horizontal box top is foreshortened along the camera's
+    # vertical axis. At image centre its scale is fy*cos(pitch)^2 / height
+    # in that direction and fx*cos(pitch) / height across the image.
+    cam, vision = settings.camera, settings.vision
+    width, height = ((cam.fast_main_width, cam.fast_main_height) if cam.backend == "fast"
+                     else (cam.still_width, cam.still_height))
+    fx = width / (2 * math.tan(math.radians(cam.hfov_deg / 2)))
+    fy = height / (2 * math.tan(math.radians(cam.vfov_deg / 2)))
+    pitch = math.radians(vision.camera_pitch_deg)
+    cos_p = math.cos(pitch)
+    resolution_height = (min(fx * cos_p, fy * cos_p**2) * vision.qr_size_m
+                         / (vision.qr_default_modules * vision.qr_min_pixels_per_module))
+    # If already near the optical axis, select a closer viewing point rather
+    # than spending a burst at the detection pose. Never reverse to reach it.
+    travel = min(0.25, settings.mission.align_tolerance_m)
+    range_height = max(0.0, box_range_m - travel) / math.tan(pitch)
+    first = vision.box_height_m + min(resolution_height, range_height)
+    return [h for h in steps if h <= first] or [steps[-1]]
 
 
 def trial_settings(settings: AppSettings) -> AppSettings:

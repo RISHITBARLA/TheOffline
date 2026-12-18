@@ -696,7 +696,7 @@ _INDEX_HTML = """<!doctype html>
             <div class="btn-row">
               <h3>Ground launch</h3>
               <span id="groundState" class="pill">UNKNOWN</span>
-              <input id="launchCode" type="password" placeholder="Pi session code" aria-label="Pi session code"
+              <input id="launchCode" type="password" placeholder="Ground launch code" aria-label="Pi session code"
                      autocomplete="off" spellcheck="false" maxlength="12" oninput="renderLaunch()" disabled>
             </div>
             <div class="launch-buttons">
@@ -706,6 +706,7 @@ _INDEX_HTML = """<!doctype html>
               <button id="btnDisarm" class="btn-land" onclick="confirmLaunch('disarm')" disabled>Disarm</button>
             </div>
             <div id="launchHint" class="hint">Waiting for flight status.</div>
+          <div id="launchChecks" class="hint mono" style="white-space:pre-line"></div>
             <div id="launchResult" class="hint mono" role="status" hidden></div>
           </div>
 
@@ -956,6 +957,10 @@ _INDEX_HTML = """<!doctype html>
     let gridCellSizeM = 5;
     let selectedGridCells = new Map(); // key "r,c" -> [r, c]
     let gridCellsLoadedOnce = false;
+    function gridOffset() {
+      const b = latestState?.map?.boundary;
+      return b?.grid_offset_ne ? b.grid_offset_ne : [0, 0];
+    }
     let gridDragMode = null; // 'paint' | 'erase' | null
     let hoverNE = null;
     let cfgPopulatedOnce = false;
@@ -1121,14 +1126,16 @@ _INDEX_HTML = """<!doctype html>
     function showCommandStatus(d) {
       const msg = document.getElementById('cmdStatus');
       if (d.mission_state === 'EMERGENCY') {
-        msg.textContent = 'Pi control stopped. Review Events & Diagnostics.';
+        msg.textContent = d.telemetry.mode === 'RTL' ? 'Pixhawk RTL active. Pi guidance ended.' : 'Pi control stopped. Verify mode on RC.';
         msg.style.color = '#fca5a5';
       } else if (Date.now() >= commandNoticeUntil) {
         if (d.start_pending) {
           msg.textContent = 'Start received. Waiting for flight loop.';
           msg.style.color = '#fde68a';
         } else if (d.mission_state === 'AWAIT_START' || d.mission_state === 'SEARCHING') {
-          msg.textContent = d.start_result || d.start_blocker || 'Ready for pilot Start';
+          msg.textContent = d.mission_state === 'AWAIT_START'
+            ? (d.start_blocker || 'Ready. Press Start Mission to fly the grid.')
+            : 'Search active. Hold pauses the search. RTL ends it.';
           msg.style.color = (d.start_result || '').startsWith('Start Mission accepted') ||
             (!d.start_result && !d.start_blocker) ? '#86efac' : '#fde68a';
         } else {
@@ -1152,11 +1159,31 @@ _INDEX_HTML = """<!doctype html>
       const d = latestState;
       const panel = launchOnline && d && d.launch;
       const tel = d && d.telemetry;
+      const state = panel && tel ? tel.landed_state : null;
       const code = document.getElementById('launchCode');
       const hint = document.getElementById('launchHint');
+      const checks = document.getElementById('launchChecks');
+      const notes = [];
+      if (panel) {
+        const rd = d.readiness;
+        const config = Object.entries(rd.arming_parameters || {}).map(([key, val]) => key + '=' + val);
+        if (config.length) notes.push('Pixhawk · ' + config.join(' · '));
+        if (rd.arming_checks_disabled) notes.push(rd.prearm_warning);
+        if (panel.enabled && state === 1 && !tel.armed) {
+          if (tel.mode !== 'GUIDED') notes.push('Step 1 · Set GUIDED and wait for mode confirmation.');
+          const ch3 = tel.rc?.ch3_thr_us;
+          if (ch3 != null && (ch3 < 975 || ch3 > 1150)) {
+            notes.push('Arm blocked · CH3 is ' + ch3 + ' µs. Expected low throttle (975–1150 µs).');
+          }
+          if (!rd.arming_checks_disabled && rd.prearm_warning) notes.push(rd.prearm_warning);
+          notes.push('Step 2 · Arm requires GUIDED. Takeoff and Disarm unlock after confirmed arming on the ground.');
+        }
+      }
+      checks.textContent = notes.join('\\n');
+      checks.hidden = !notes.length;
+      checks.style.color = panel && d.readiness.arming_checks_disabled ? '#fca5a5' : '#fde68a';
       const result = document.getElementById('launchResult');
       const ground = document.getElementById('groundState');
-      const state = panel && tel ? tel.landed_state : null;
       ground.textContent = panel && !panel.enabled ? 'OFF' :
         (['UNKNOWN', 'ON GROUND', 'IN AIR', 'TAKING OFF', 'LANDING'][state] || 'UNKNOWN');
       ground.className = 'pill ' + (state === 1 ? 'good' : (state === 2 ? 'info' : 'warn'));
@@ -1174,7 +1201,8 @@ _INDEX_HTML = """<!doctype html>
       else if (d.flight_metrics.land_requested || state === 4) {
         hint.textContent = state === 1 && tel.armed ? 'Confirm touchdown before disarming.' : 'LAND requested. Verify the flight mode and touchdown.';
       }
-      else if (!hasCode) hint.textContent = 'Enter the 12-character session code shown in the Pi terminal.';
+      else if (d.mission_state === 'AWAIT_START') hint.textContent = d.start_blocker || 'Press Start Mission above. No code needed for search.';
+      else if (!hasCode) hint.textContent = 'Ground launch only. Enter the 12-character code printed on the Pi.';
       else if (panel.pending || launchSending) hint.textContent = 'Check flight mode, armed state and altitude before continuing.';
       else if (state >= 2) hint.textContent = 'Use Land Here to land. Start Mission begins a separate search.';
       else hint.textContent = panel.blockers[next] || ({
@@ -1182,6 +1210,7 @@ _INDEX_HTML = """<!doctype html>
         arm: 'Keep the RC transmitter in hand. Arm only when clear to fly.',
         takeoff_5m: 'Take off to 5 m above home or disarm on the ground.',
       })[next];
+      if (Date.now() >= commandNoticeUntil) launchError = '';
       result.textContent = panel ? (launchError || panel.result) : '';
       result.style.color = launchError ? '#fca5a5' : '#fde68a';
       result.hidden = !result.textContent;
@@ -1229,7 +1258,7 @@ _INDEX_HTML = """<!doctype html>
       const mode = latestState && latestState.telemetry ? latestState.telemetry.mode : '--';
       const altStr = alt != null ? `${alt.toFixed(1)} m` : 'unknown';
       const distStr = dist != null ? `${dist.toFixed(1)} m` : 'unknown';
-      const msg = `Trigger Pixhawk HARDWARE RTL now?\\n\\nCurrent Mode: ${mode}\\nAltitude: ${altStr} | Distance from Home: ${distStr}\\n\\nPixhawk climbs to RTL_ALT, flies Home, lands, and Pi permanently stops GUIDED velocity control.`;
+      const msg = `End this mission and hand control to Pixhawk RTL? Search cannot resume in this session.\\n\\nCurrent Mode: ${mode}\\nAltitude: ${altStr} | Distance from Home: ${distStr}\\n\\nPixhawk climbs to RTL_ALT, flies Home, lands, and Pi permanently stops GUIDED velocity control.`;
       if (confirm(msg)) {
         sendCmd('rtl');
       }
@@ -1477,7 +1506,8 @@ _INDEX_HTML = """<!doctype html>
 
     function cellFromNE(northM, eastM) {
       const s = Math.max(1, Number(gridCellSizeM) || 5);
-      return [Math.floor(northM / s), Math.floor(eastM / s)];
+      const [n, e] = gridOffset();
+      return [Math.floor((northM - n) / s), Math.floor((eastM - e) / s)];
     }
 
     function changeGridCellSize(val) {
@@ -1577,7 +1607,9 @@ _INDEX_HTML = """<!doctype html>
         st.style.color = '#fca5a5';
         return;
       }
-      const gpsRef = activeGpsReference();
+      const b = latestState?.map?.boundary;
+      const anchor = b?.grid_offset_ne && b.grid_meta.origin_gps;
+      const gpsRef = anchor ? {lat: anchor[0], lon: anchor[1]} : activeGpsReference();
       const body = {
         shape: 'grid_cells',
         cell_size_m: gridCellSizeM,
@@ -1783,23 +1815,24 @@ _INDEX_HTML = """<!doctype html>
       // Interactive 5m/10m grid cell overlay (works with or without tiles and before GPS/mdata)
       if (activeTab === 'grid_cells') {
         const s = Math.max(1, Number(gridCellSizeM) || 5);
-        const gsMinE = Math.floor((viewE - halfM * 1.6) / s) * s;
-        const gsMaxE = Math.ceil((viewE + halfM * 1.6) / s) * s;
-        const gsMinN = Math.floor((viewN - halfM * 1.3) / s) * s;
-        const gsMaxN = Math.ceil((viewN + halfM * 1.3) / s) * s;
+        const [offsetN, offsetE] = gridOffset();
+        const gsMinE = Math.floor((viewE - offsetE - halfM * 1.6) / s) * s;
+        const gsMaxE = Math.ceil((viewE - offsetE + halfM * 1.6) / s) * s;
+        const gsMinN = Math.floor((viewN - offsetN - halfM * 1.3) / s) * s;
+        const gsMaxN = Math.ceil((viewN - offsetN + halfM * 1.3) / s) * s;
         ctx.strokeStyle = tilesDrawn > 0 ? 'rgba(56, 189, 248, 0.24)' : 'rgba(56, 189, 248, 0.14)';
         ctx.lineWidth = 1;
         for (let e = gsMinE; e <= gsMaxE; e += s) {
-          const [gx] = toPx(0, e);
+          const [gx] = toPx(0, e + offsetE);
           ctx.beginPath(); ctx.moveTo(gx, 0); ctx.lineTo(gx, h); ctx.stroke();
         }
         for (let n = gsMinN; n <= gsMaxN; n += s) {
-          const [, gy] = toPx(n, 0);
+          const [, gy] = toPx(n + offsetN, 0);
           ctx.beginPath(); ctx.moveTo(0, gy); ctx.lineTo(w, gy); ctx.stroke();
         }
         const cellBoxPx = s * scale;
         for (const [r, c] of selectedGridCells.values()) {
-          const [tlx, tly] = toPx((r + 1) * s, c * s);
+          const [tlx, tly] = toPx(offsetN + (r + 1) * s, offsetE + c * s);
           ctx.fillStyle = 'rgba(56, 189, 248, 0.30)';
           ctx.fillRect(tlx, tly, cellBoxPx, cellBoxPx);
           ctx.strokeStyle = '#38bdf8';
@@ -1808,7 +1841,7 @@ _INDEX_HTML = """<!doctype html>
         }
         if (hoverNE) {
           const [hr, hc] = cellFromNE(hoverNE[0], hoverNE[1]);
-          const [hx, hy] = toPx((hr + 1) * s, hc * s);
+          const [hx, hy] = toPx(offsetN + (hr + 1) * s, offsetE + hc * s);
           ctx.strokeStyle = '#fbbf24';
           ctx.lineWidth = 1.5;
           ctx.strokeRect(hx, hy, cellBoxPx, cellBoxPx);
@@ -1870,7 +1903,7 @@ _INDEX_HTML = """<!doctype html>
           });
           ctx.stroke();
           const curIdx = mdata.current_waypoint_index || 0;
-          if (curIdx < wps.length) {
+          if (curIdx < wps.length && !latestState.vision.box_coord_locked) {
             const [tx, ty] = toPx(wps[curIdx][0], wps[curIdx][1]);
             ctx.fillStyle = '#f0abfc';
             ctx.beginPath(); ctx.arc(tx, ty, 5, 0, Math.PI * 2); ctx.fill();
@@ -1928,7 +1961,8 @@ _INDEX_HTML = """<!doctype html>
           ctx.strokeRect(tx - 6, ty - 6, 12, 12);
           ctx.fillStyle = '#86efac';
           ctx.font = 'bold 11px monospace';
-          ctx.fillText(latestState.vision.target_visible ? 'LOCKED BOX' : 'LAST SEEN', tx + 9, ty + 4);
+          const reading = latestState.mission_state === 'QR_SCANNING';
+          ctx.fillText(reading ? 'READING QR' : latestState.vision.target_visible ? 'LOCKED BOX' : 'LAST SEEN', tx + 9, ty + 4);
         }
 
         // Drone directional arrow
@@ -2567,9 +2601,6 @@ _INDEX_HTML = """<!doctype html>
         } else if (rc && ch3 != null && ch3 > 0 && ch3 < 975) {
           armBanner.className = 'banner alert mono';
           armBanner.textContent = `Low RC throttle signal (${ch3} µs). Check the RC link and calibration before arming.`;
-        } else if (tel.prearm_warning) {
-          armBanner.className = 'banner alert mono';
-          armBanner.textContent = `PIXHAWK PRE-ARM BLOCKER: ${tel.prearm_warning}`;
         } else if (tel.required_fresh_ok === false && tel.stale_reasons && tel.stale_reasons.length > 0) {
           armBanner.className = 'banner alert mono';
           armBanner.textContent = `STALE TELEMETRY BLOCKING START: ${tel.stale_reasons.join(', ')}`;
@@ -2588,7 +2619,6 @@ _INDEX_HTML = """<!doctype html>
             mkPill('Pixhawk', rd.heartbeat_ok),
             mkPill(`Mode ${rd.mode}`, rd.indoor_mode_ok || rd.mode === 'GUIDED', true),
             mkPill('RC TX', rd.rc_ok),
-            mkPill('PreArm', rd.prearm_ok),
             mkPill('Battery', rd.battery_ok),
             mkPill(`Cam/${rd.detector_backend} ${rd.camera_pitch_deg}°`, rd.camera_ok),
             mkPill('GPS/EKF (Outdoors)', rd.gps_ok && rd.ekf_ok, true),
@@ -2596,7 +2626,11 @@ _INDEX_HTML = """<!doctype html>
           ].join('');
           const rp = document.getElementById('readyStatePill');
           const rh = document.getElementById('readinessHint');
-          if (rd.outdoor_ready) {
+          if (d.map.drone_inside_safe === false && !tel.armed) {
+            rp.className = 'pill danger'; rp.textContent = 'OUTSIDE SAFE INSET';
+            rh.style.color = '#fca5a5';
+            rh.textContent = 'Check the saved grid and launch location. Start is blocked outside the safe inset.';
+          } else if (rd.outdoor_ready) {
             rp.className = 'pill good'; rp.textContent = 'OUTDOOR READY';
             rh.style.color = '#86efac';
             rh.textContent = 'Start Mission is a separate action. Use it only when ready to begin the search from a stable GUIDED hover.';
@@ -2607,7 +2641,7 @@ _INDEX_HTML = """<!doctype html>
           } else {
             rp.className = 'pill danger'; rp.textContent = 'CHECK ITEMS';
             rh.style.color = '#fbbf24';
-            rh.textContent = 'Resolve the highlighted checks before arming. Remove propellers for bench checks.';
+            rh.textContent = rd.prearm_warning || 'Resolve the highlighted checks before arming. Remove propellers for bench checks.';
           }
         }
 
@@ -2616,8 +2650,9 @@ _INDEX_HTML = """<!doctype html>
         const off = d.vision.ground_offset_m;
         const lockPill = document.getElementById('lockPill');
         lockPill.style.display = d.vision.box_coord_locked ? 'inline-flex' : 'none';
-        lockPill.textContent = d.vision.target_visible ? 'COORD LOCKED' : 'LAST SEEN';
-        lockPill.className = 'pill ' + (d.vision.target_visible ? 'good' : 'warn');
+        const readingQr = d.mission_state === 'QR_SCANNING';
+        lockPill.textContent = readingQr ? 'READING QR' : d.vision.target_visible ? 'COORD LOCKED' : 'LAST SEEN';
+        lockPill.className = 'pill ' + (readingQr ? 'info' : d.vision.target_visible ? 'good' : 'warn');
         const cFps = d.vision.camera_fps != null ? d.vision.camera_fps.toFixed(1) : '--';
         const sFps = d.vision.stream_fps != null ? d.vision.stream_fps.toFixed(1) : '--';
         const yFps = d.vision.yolo_fps != null ? d.vision.yolo_fps.toFixed(1) : '--';
@@ -2637,8 +2672,8 @@ _INDEX_HTML = """<!doctype html>
           qb.className = 'banner mono';
           const heights = d.qr.step_altitudes_m, index = d.qr.step_index;
           const log = d.qr.attempt_log || [], last = log[log.length - 1];
-          const detail = last ? `Last frame at ${last.altitude_m} m · ${last.outcome} · ${last.decoder || last.stream} · ${last.ppm ?? '--'} px/module · sharpness ${last.blur}` : 'Waiting for steady hover';
-          qb.textContent = `Box locked · Scan ${index + 1}/${heights.length} at ${heights[index]} m | ${detail}`;
+          const detail = last ? `Last frame at ${last.altitude_m} m · ${last.outcome} · ${last.decoder || last.stream} · ${last.ppm ?? '--'} px/module · sharpness ${last.blur}` : (readingQr ? 'Capturing box crop' : 'Waiting for scan position');
+          qb.textContent = `${lockPill.textContent} · Scan ${index + 1}/${heights.length} at ${heights[index].toFixed(2)} m | ${detail}`;
         } else if (d.qr.live_qr_text) {
           qb.className = 'banner found mono';
           const chip = d.qr.live_qr_code ? `<span class="qr-code-chip">${String(d.qr.live_qr_code).replace(/</g,'&lt;')}</span>` : '';
@@ -2779,6 +2814,9 @@ _INDEX_HTML = """<!doctype html>
 
         // Event log
         const rows = [];
+        if (d.last_start_blocker) {
+          rows.push(`<div class="log-tr">[LAST START BLOCKER] ${d.last_start_blocker.replace(/</g,'&lt;')}</div>`);
+        }
         if (d.start_result && !d.start_result.startsWith('Start Mission accepted')) {
           rows.push(`<div class="log-tr">[START] ${d.start_result.replace(/</g,'&lt;')}</div>`);
         }

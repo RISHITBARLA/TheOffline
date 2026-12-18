@@ -63,6 +63,7 @@ from navigation.geo import (
     LocalPointNE,
     distance_ne_m,
     estimate_ekf_origin,
+    gps_to_local_ne,
 )
 from navigation.grid_geofence import grid_cells_to_boundary_definition
 from navigation.search_planner import SearchOutcome, SearchPlanStatus, SearchPlanner, validate_navigation_ready
@@ -226,6 +227,7 @@ class MissionManager:
         self._start_lock = threading.Lock()
         self._pending_start: float | None = None
         self._start_result = ""
+        self._last_start_blocker = ""
         self._remote_cmd_queue: queue.Queue[RemoteCommandEvent] = queue.Queue(maxsize=16)
         self._launch = WebLaunch(web_launch_code, telemetry, movement, self._launch_blocker)
 
@@ -515,6 +517,8 @@ class MissionManager:
             return (False, f"Command '{cmd}' requires an active GUIDED mission state (currently {self._state.value}).")
         if cmd == "land_now" and not self._can_land(snap):
             return (False, f"Command 'land_now' is unavailable in state {self._state.value}.")
+        if cmd == "rtl" and (self._state == MissionState.EMERGENCY or self._movement.emergency_latched):
+            return False, "Pi guidance already stopped. Check Pixhawk mode."
         if cmd == "rtl" and not (
             armed or self._state in (ACTIVE_GUIDED_STATES | {MissionState.ARMED, MissionState.AWAIT_START, MissionState.FAILSAFE})
         ):
@@ -646,7 +650,12 @@ class MissionManager:
             planner.strip_spacing_m,
             ekf_aligned,
         )
-        return (True, f"Geofence updated ({bm.shape}, {len(planner.waypoints)} waypoints).")
+        message = f"Geofence updated ({bm.shape}, {len(planner.waypoints)} waypoints)."
+        if ekf_aligned and snap.position:
+            clearance = bm.signed_margin_distance_m(snap.position.north_m, snap.position.east_m)
+            if clearance < 0:
+                message += f" NO-GO. Aircraft is {-clearance:.2f} m outside the safe inset. Check launch location."
+        return True, message
 
     def update_flight_config_disarmed(
         self,
@@ -897,9 +906,7 @@ class MissionManager:
             else ([snap.last_statustext] if snap.last_statustext else [])
         )
         armed_now = bool(hb and hb.armed)
-        prearm_warning = None if armed_now else snap.prearm_warning
-        if not armed_now and not prearm_warning and snap.prearm_healthy is False:
-            prearm_warning = "Pixhawk pre-arm checks have not passed."
+        health_blocker = snap.launch_health_blocker
         rc_state = snap.rc
         rc_payload = (
             {
@@ -963,6 +970,14 @@ class MissionManager:
                         "vertices_gps": [list(v) for v in bm.definition.polygon_vertices_gps],
                         "grid_meta": bm.definition.grid_meta,
                     }
+                    grid = bm.definition.grid_meta
+                    origin = grid.get("origin_gps") if grid else None
+                    if isinstance(origin, list) and len(origin) == 2 and any(origin):
+                        try:
+                            anchor = gps_to_local_ne(*origin, bm.origin)
+                            boundary_payload["grid_offset_ne"] = [anchor.north_m, anchor.east_m]
+                        except (ValueError, TypeError):
+                            boundary_payload["grid_meta"] = None
                     step_prev, pts_prev = bm.safe_preview_grid()
                     safe_preview_payload = {
                         "step_m": step_prev,
@@ -1072,7 +1087,7 @@ class MissionManager:
         )
         rc_ch3 = rc_state.chan3_throttle_us if rc_state is not None else None
         rc_ok = rc_ch3 is not None and 975 <= rc_ch3 <= 2200 and not stale_map["rc"] and snap.rc_healthy is not False
-        prearm_ok = prearm_warning is None
+        prearm_ok = health_blocker is None
         min_batt = self._settings.safety.min_battery_voltage_v
         batt_ok = bool(
             bat is not None
@@ -1100,7 +1115,8 @@ class MissionManager:
         mode_str = hb.mode if hb else "UNKNOWN"
         indoor_mode_ok = mode_str in {"STABILIZE", "ALT_HOLD"}
         indoor_ready = bool(hb_ok and rc_ok and prearm_ok and batt_ok and cam_ok)
-        outdoor_ready = bool(indoor_ready and gps_ok and ekf_ok_bool and geofence_ok and qr_rule_ok)
+        outdoor_ready = bool(indoor_ready and gps_ok and ekf_ok_bool and geofence_ok and qr_rule_ok
+                             and drone_inside_safe and self._boundary_ekf_aligned)
 
         cam_status: dict[str, Any] | None = None
         if isinstance(self._camera, FastCamera):
@@ -1154,7 +1170,9 @@ class MissionManager:
                 "indoor_mode_ok": indoor_mode_ok,
                 "rc_ok": rc_ok,
                 "prearm_ok": prearm_ok,
-                "prearm_warning": prearm_warning,
+                "prearm_warning": health_blocker,
+                "arming_parameters": snap.arming_parameters,
+                "arming_checks_disabled": snap.arming_checks_disabled,
                 "battery_ok": batt_ok,
                 "camera_ok": cam_ok,
                 "detector_backend": self._settings.vision.box_detector_backend,
@@ -1266,7 +1284,7 @@ class MissionManager:
                 "ekf_ok": ekf_ok_bool if ekf else None,
                 "ekf_detail": self._ekf_problem(snap) or "OK",
                 "ekf_flags": ekf.flags if ekf else None,
-                "prearm_warning": prearm_warning,
+                "prearm_warning": None if armed_now else (health_blocker or snap.prearm_warning),
                 "rc": rc_payload,
                 "statustext_recent": list(statustexts),
             },
@@ -1346,13 +1364,14 @@ class MissionManager:
             "start_blocker": start_blocker,
             "start_pending": start_pending,
             "start_result": start_result,
+            "last_start_blocker": self._last_start_blocker,
             "allowed_commands": {
                 **{cmd: reason is None for cmd, reason in launch["blockers"].items()},
                 "start_mission": not start_pending and start_blocker is None,
                 "hold": self._state in (ACTIVE_GUIDED_STATES - {MissionState.RETURN_OR_LAND}) and not self._remote_hold_active,
                 "resume": self._state in (ACTIVE_GUIDED_STATES - {MissionState.RETURN_OR_LAND}) and self._remote_hold_active,
                 "return_guided": self._state in ACTIVE_GUIDED_STATES,
-                "rtl": armed or self._state in (ACTIVE_GUIDED_STATES | {MissionState.ARMED, MissionState.AWAIT_START, MissionState.FAILSAFE}),
+                "rtl": armed and self._state != MissionState.EMERGENCY and not self._movement.emergency_latched,
                 "land_now": self._can_land(snap),
                 "set_geofence": geofence_editable,
                 "set_manual_mode": geofence_editable and hb is not None,
@@ -1565,11 +1584,12 @@ class MissionManager:
             self._transition(MissionState.EMERGENCY, "Lost Pixhawk heartbeat. Companion commands inhibited.")
             return True
 
-        if not hb.armed or hb.mode != self._settings.safety.guided_mode_name:
-            self._transition(
-                MissionState.EMERGENCY,
-                f"Aircraft no longer armed in {self._settings.safety.guided_mode_name} (mode={hb.mode}, armed={hb.armed}).",
-            )
+        if not hb.armed:
+            self._transition(MissionState.EMERGENCY, f"Aircraft disarmed in {hb.mode}. Pi control stopped.")
+            return True
+        if hb.mode != self._settings.safety.guided_mode_name:
+            self._transition(MissionState.EMERGENCY,
+                             f"Left {self._settings.safety.guided_mode_name} for {hb.mode} while armed. Pi control stopped.")
             return True
         return False
 
@@ -1691,7 +1711,7 @@ class MissionManager:
                 self._status_reason = reason
                 return
 
-        self._transition(MissionState.READY, "All pre-arm self-checks passed.")
+        self._transition(MissionState.READY, "Companion self-checks passed.")
 
     def _step_ready(self, snap: TelemetrySnapshot, _now_mono: float) -> None:
         while self._start_button.pop_event() is not None:
@@ -1803,6 +1823,8 @@ class MissionManager:
             return ", ".join(reasons) or "Telemetry stale or missing."
         if not hb or not hb.armed or hb.mode != safety.guided_mode_name:
             return f"Requires armed {safety.guided_mode_name} hover."
+        if snap.arming_checks_disabled:
+            return snap.launch_health_blocker
         problem = self._navigation_blocker(snap)
         if problem:
             return problem
@@ -1832,7 +1854,9 @@ class MissionManager:
         if self._boundary is None or not self._boundary_ekf_aligned or self._planner is None:
             return "Waiting for an aligned geofence and search plan."
         if not self._boundary.is_inside_safe(pos.north_m, pos.east_m):
-            return "Drone is outside safe geofence area."
+            gap = -self._boundary.signed_margin_distance_m(pos.north_m, pos.east_m)
+            return (f"Drone is outside safe geofence by {gap:.2f} m "
+                    f"({self._boundary.margin_m:g} m inset). Check the launch point and saved grid.")
         return None
 
     def _step_await_start(self, snap: TelemetrySnapshot, now_mono: float) -> None:
@@ -1842,6 +1866,9 @@ class MissionManager:
         while event is not None and (newer := self._start_button.pop_event()) is not None:
             event = newer
         reason = self._start_blocker(snap)
+        if reason and reason != self._last_start_blocker:
+            self._last_start_blocker = reason
+            LOGGER.warning("Start unavailable: %s", reason)
         with self._start_lock:
             requested = self._pending_start if event is None else event.timestamp_mono
             if requested is not None:
@@ -1872,6 +1899,8 @@ class MissionManager:
         self._total_distance_flown_m = 0.0
         self._max_distance_from_home_m = 0.0
         with self._nav_lock:
+            if self._planner and not self._trial:
+                self._planner.select_grid_entry(self._home_pos)
             self._flight_trail.clear()
             self._flight_trail.append((round(pos.north_m, 2), round(pos.east_m, 2)))
         self._search_start_mono = now_mono
@@ -2082,6 +2111,17 @@ class MissionManager:
         self._last_ground_offset = event.ground_offset
         self._last_box_bbox = state.candidate.a3_sheet_bbox or state.candidate.bbox
         with self._nav_lock:
+            if not self._trial and self._target_box_ne is not None:
+                # Smooth only fresh observations of the original stationary box.
+                # Keep the association gate anchored to the first lock so it
+                # cannot walk from one candidate to another across frames.
+                prev = self._target_box_ne
+                filtered = LocalPointNE(
+                    prev.north_m + 0.25 * (box.north_m - prev.north_m),
+                    prev.east_m + 0.25 * (box.east_m - prev.east_m),
+                )
+                if self._boundary.is_inside_outer(filtered.north_m, filtered.east_m):
+                    box = filtered
             self._target_box_ne = box
         return True
 
@@ -2122,17 +2162,28 @@ class MissionManager:
         if self._staged_approach:
             if self._trial_observe(vision_evt, now_mono):
                 self._movement.hold_position()
+                box = self._target_box_ne
+                assert box is not None
+                box_range = distance_ne_m(cur_pt, box)
                 self._box_detected_mono = self._target_lock_mono = self._step_move_start_mono = now_mono
                 self._box_coord_locked = True
                 if self._trial:
                     self._qr_step_altitudes = list(self._settings.vision.qr_step_down_altitudes_m)
                 else:
-                    self._qr_step_altitudes = qr_trial.grid_scan_levels(self._settings, alt_m)
+                    self._qr_step_altitudes = qr_trial.grid_scan_levels(
+                        self._settings, alt_m,
+                        box_range_m=box_range if planner.boundary.definition.grid_meta else None,
+                    )
                     if not self._qr_step_altitudes:
                         self._trial_return("No valid scan height inside the configured limits.")
                         return
                 self._qr_step_index = 0
-                self._transition(MissionState.BOX_DETECTED, "Confirmed box inside geofence. Braking before alignment.")
+                self._last_plan_status = planner.evaluate_status(cur_pt, 0.0, target_found=True)
+                self._transition(
+                    MissionState.BOX_DETECTED,
+                    f"Box locked at N {box.north_m:.1f}, E {box.east_m:.1f} m | range {box_range:.1f} m | "
+                    f"braking before approach to {self._qr_step_altitudes[0]:.1f} m scan height.",
+                )
                 return
             if (self._last_detection_mono <= self._vision_after
                     or now_mono - self._last_detection_mono > qr_trial.MAX_IMAGE_AGE_S):
@@ -2223,7 +2274,8 @@ class MissionManager:
             else self._settings.navigation.search_speed_mps
         )
         distance = distance_ne_m(cur_pt, wp.as_point())
-        progress = f"WP {status.waypoints_completed + 1}/{status.total_waypoints} | {distance:.1f} m to go"
+        leg = "Detour" if wp.connector else "Revisit" if wp.is_revisit else planner.strategy
+        progress = f"{leg} | WP {status.waypoints_completed + 1}/{status.total_waypoints} | {distance:.1f} m to go"
         if self._boundary:
             if not self._boundary.is_segment_safe(cur_pt, wp.as_point()):
                 self._movement.hold_position()
@@ -2269,12 +2321,10 @@ class MissionManager:
             self._transition(MissionState.SEARCHING, "Lost box during settle; resuming search.")
             return
 
-        if (now_mono - (self._box_detected_mono or now_mono)) >= self._settings.mission.box_settle_s:
-            msg = (
-                "Settled after detection; flying to locked box coordinates for close QR scan."
-                if self._box_coord_locked
-                else "Settled after detection; aligning over box."
-            )
+        if (self._box_detected_mono is not None
+                and now_mono - self._box_detected_mono >= self._settings.mission.box_settle_s):
+            msg = ("Turning toward the locked box for a close QR scan."
+                   if self._box_coord_locked else "Settled after detection. Aligning over box.")
             self._transition(MissionState.TARGET_ALIGNMENT, msg)
 
     def _edge_guidance(
@@ -2327,24 +2377,27 @@ class MissionManager:
         elif self._aligned_since is None:
             self._aligned_since = self._last_box_seen_mono
         # Measure alignment dwell in camera time, so one cached image cannot satisfy it.
-        dwell = self._last_box_seen_mono - (self._aligned_since or self._last_box_seen_mono)
+        dwell = self._last_box_seen_mono - self._aligned_since if self._aligned_since is not None else 0.0
         level = self._qr_step_altitudes[self._qr_step_index]
-        cmd = qr_trial.guide(self._settings, pos.relative_alt_m, level, math.hypot(dn, de), error, dwell)
+        distance = math.hypot(dn, de)
+        cmd = qr_trial.guide(self._settings, pos.relative_alt_m, level, distance, error, dwell)
         current = LocalPointNE(pos.north_m, pos.east_m)
-        cmd = self._edge_guidance(cmd, current, att.yaw_rad, pos.relative_alt_m, level, math.hypot(dn, de))
+        cmd = self._edge_guidance(cmd, current, att.yaw_rad, pos.relative_alt_m, level, distance)
         level = self._qr_step_altitudes[self._qr_step_index]
         approach = self._compute_approach_point_ne(box, bearing, level)
-        if self._boundary and not self._boundary.is_segment_safe(current, approach):
+        if (distance_ne_m(box, approach) > distance
+                or (self._boundary and not self._boundary.is_segment_safe(current, approach))):
             approach = current
         with self._nav_lock:
             self._target_approach_ne = approach
             self._target_approach_yaw_rad = bearing
-        self._status_reason = f"QR {cmd.phase} | heading error {math.degrees(error):+.1f} deg | scan {level:.1f} m"
+        progress = f"Box {distance:.2f} m away | scan height {level:.1f} m"
         if cmd.phase == "stop":
             self._trial_return("QR height or range invalid.")
             return
         if cmd.phase == "scan":
             self._movement.hold_position()
+            self._status_reason = f"{progress} | Settling for QR capture."
             if not self._stationary(snap):
                 self._stationary_since = None
             elif self._stationary_since is None:
@@ -2353,7 +2406,8 @@ class MissionManager:
                 _latest_from_queue(self._qr_queue)
                 self._qr_scan_in_progress = False
                 self._trial_scan_started = now
-                self._transition(MissionState.QR_SCANNING, f"Stationary at {pos.relative_alt_m:.2f} m. Reading box QR.")
+                self._transition(MissionState.QR_SCANNING,
+                                 f"Stationary at {pos.relative_alt_m:.2f} m. Reading QR from {distance:.2f} m away.")
             return
         self._stationary_since = None
         outcome = self._movement.command_velocity(
@@ -2364,6 +2418,11 @@ class MissionManager:
             self._trial_return("QR approach blocked by geofence.")
         elif not outcome.sent and not outcome.rate_limited:
             self._status_reason = f"QR approach blocked: {outcome.reason}"
+        elif cmd.phase == "turn":
+            self._status_reason = f"{progress} | Aligning heading {math.degrees(error):+.1f} deg."
+        else:
+            self._status_reason = (f"{progress} | Commanded forward {outcome.vx_fwd_mps:.2f}, "
+                                   f"down {outcome.vz_down_mps:.2f} m/s")
 
     def _step_target_alignment(self, snap: TelemetrySnapshot, now_mono: float) -> None:
         if self._remote_hold_active:
@@ -2802,9 +2861,10 @@ class MissionManager:
         return [
             {
                 "id": "telemetry_fresh",
-                "label": "Telemetry Fresh",
-                "go": bool(required_fresh_ok),
-                "detail": "All 5 required MAVLink streams fresh" if required_fresh_ok else ", ".join(stale_reasons),
+                "label": "Telemetry and arming configuration",
+                "go": bool(required_fresh_ok and not snap.arming_checks_disabled),
+                "detail": (snap.launch_health_blocker if snap.arming_checks_disabled else
+                           "Required MAVLink streams fresh" if required_fresh_ok else ", ".join(stale_reasons)),
             },
             {
                 "id": "gps_ekf",

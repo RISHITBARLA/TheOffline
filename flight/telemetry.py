@@ -38,6 +38,8 @@ MAV_LANDED_STATE_ON_GROUND = 1
 MAV_LANDED_STATE_IN_AIR = 2
 MAV_SYS_STATUS_PREARM_CHECK = 1 << 28
 MAV_SYS_STATUS_SENSOR_RC_RECEIVER = 1 << 16
+# Older Copter firmware selects checks. Newer firmware selects checks to skip.
+ALL_CHECKS = {"ARMING_CHECK": 1, "ARMING_SKIPCHK": 0}
 
 COPTER_MODE_NAMES: dict[int, str] = {
     0: "STABILIZE",
@@ -283,6 +285,24 @@ class TelemetrySnapshot:
     rc_healthy: bool | None = None
     prearm_warning: str | None = None
     command_acks: dict[int, tuple[float, int]] = field(default_factory=dict)
+    launch_interlock: str | None = None
+    arming_checks_disabled: bool = False
+    arming_parameters: dict[str, int] = field(default_factory=dict)
+
+    @property
+    def launch_health_blocker(self) -> str | None:
+        """Use reported health for launch. Ordinary status text is diagnostic history."""
+        if self.arming_checks_disabled:
+            for name, value in self.arming_parameters.items():
+                if value != ALL_CHECKS[name]:
+                    return (f"Pixhawk {name}={value}. Restore all checks ({name}={ALL_CHECKS[name]}) "
+                            "in Mission Planner while disarmed, then verify ground health.")
+            return "Pixhawk reported arming checks disabled. Restore all checks in Mission Planner and verify on the ground."
+        if self.launch_interlock:
+            return self.launch_interlock
+        if self.heartbeat and not self.heartbeat.armed and self.prearm_healthy is False:
+            return self.prearm_warning or "Pixhawk pre-arm checks have not passed. Check Events & Diagnostics."
+        return None
 
     @property
     def heartbeat_age_s(self) -> float | None:
@@ -366,6 +386,10 @@ class TelemetryStore:
         self._prearm_healthy: bool | None = None
         self._rc_healthy: bool | None = None
         self._prearm_warning: tuple[float, str] | None = None
+        self._launch_faults: dict[str, tuple[float, str]] = {}
+        self._arming_checks_disabled = False
+        self._arming_parameters: dict[str, int] = {}
+        self._arming_readback_mono: float | None = None
         self._command_acks: dict[int, tuple[float, int]] = {}
 
     def set_target_system(self, target_system: int) -> None:
@@ -390,9 +414,9 @@ class TelemetryStore:
         with self._lock:
             if self._target_system is not None and msg.get_srcSystem() != self._target_system:
                 return
-            if msg_type in {"EXTENDED_SYS_STATE", "COMMAND_ACK", "SYS_STATUS", "RC_CHANNELS"}:
+            if msg_type in {"EXTENDED_SYS_STATE", "COMMAND_ACK", "SYS_STATUS", "RC_CHANNELS", "PARAM_VALUE"}:
                 hb = self._heartbeat
-                if hb is None and msg_type in {"EXTENDED_SYS_STATE", "COMMAND_ACK"}:
+                if hb is None and msg_type in {"EXTENDED_SYS_STATE", "COMMAND_ACK", "PARAM_VALUE"}:
                     return
                 if hb and (msg.get_srcSystem(), msg.get_srcComponent()) != (hb.system_id, hb.component_id):
                     return
@@ -400,6 +424,18 @@ class TelemetryStore:
             self._last_rx_mono[msg_type] = now_mono
             if msg_type == "EXTENDED_SYS_STATE":
                 self._landed_state = int(msg.landed_state)
+            elif msg_type == "PARAM_VALUE":
+                name = _decode_statustext(msg.param_id)
+                if name in ALL_CHECKS:
+                    value = float(msg.param_value)
+                    if not value.is_integer() or not 0 <= value <= 0xFFFFFFFF:
+                        return
+                    self._arming_parameters[name] = int(value)
+                    if value != ALL_CHECKS[name]:
+                        self._arming_checks_disabled = True
+                        self._arming_readback_mono = None
+                    elif self._on_ground_disarmed(now_mono) and self._arming_parameters == {name: int(value)}:
+                        self._arming_readback_mono = now_mono
             elif msg_type == "COMMAND_ACK":
                 self._command_acks[int(msg.command)] = (now_mono, int(msg.result))
 
@@ -430,6 +466,12 @@ class TelemetryStore:
         elif msg_type == "STATUSTEXT":
             self._handle_statustext(msg)
 
+    def _on_ground_disarmed(self, now: float) -> bool:
+        return bool(self._heartbeat and not self._heartbeat.armed
+                    and 0 <= now - self._heartbeat.timestamp_mono <= 2.0
+                    and self._landed_state == MAV_LANDED_STATE_ON_GROUND
+                    and 0 <= now - self._last_rx_mono.get("EXTENDED_SYS_STATE", -math.inf) <= 1.5)
+
     def _handle_heartbeat(self, msg: Any, now_mono: float) -> None:
         mav_type = int(getattr(msg, "type", MAV_TYPE_GCS))
         autopilot = int(getattr(msg, "autopilot", MAV_AUTOPILOT_INVALID))
@@ -458,6 +500,9 @@ class TelemetryStore:
                 component_id=src_comp,
             )
             self._heartbeat = state
+            if state.armed:
+                self._arming_readback_mono = None
+                self._prearm_warning = None
             self._counts["HEARTBEAT"] += 1
             self._last_rx_mono["HEARTBEAT"] = now_mono
 
@@ -600,6 +645,18 @@ class TelemetryStore:
         with self._lock:
             self._prearm_healthy = bool(health & MAV_SYS_STATUS_PREARM_CHECK) if present & MAV_SYS_STATUS_PREARM_CHECK else None
             self._rc_healthy = bool(health & MAV_SYS_STATUS_SENSOR_RC_RECEIVER) if present & MAV_SYS_STATUS_SENSOR_RC_RECEIVER else None
+            if self._prearm_healthy is True:
+                # An armed SYS_STATUS always reports healthy. Only a later,
+                # disarmed health report can confirm a corrected setting.
+                if (self._arming_checks_disabled and self._arming_readback_mono is not None
+                        and 0 < now_mono - self._arming_readback_mono <= 5.0
+                        and self._on_ground_disarmed(now_mono)):
+                    self._arming_checks_disabled = False
+                    LOGGER.info("Pixhawk arming checks verified on ground after parameter readback.")
+                self._prearm_warning = None
+                self._launch_faults.pop("switch", None)
+            if self._rc_healthy is True:
+                self._launch_faults.pop("rc", None)
             prev = self._battery
             if volt_v is None and prev is not None and (now_mono - prev.timestamp_mono) < 5.0:
                 volt_v = prev.voltage_v
@@ -721,9 +778,23 @@ class TelemetryStore:
             return
         with self._lock:
             self._statustexts.append(text)
-            if any(t in text.lower() for t in ("prearm:", "arm:", "arming checks", "check safety switch",
-                                                "radio failsafe", "rc failsafe")):
-                self._prearm_warning = (time.monotonic(), text)
+            hb = self._heartbeat
+            if hb and (msg.get_srcSystem(), msg.get_srcComponent()) == (hb.system_id, hb.component_id):
+                message = text.strip().lower()
+                if message.removeprefix("warning:").strip() == "arming checks disabled":
+                    self._arming_checks_disabled = True
+                    self._arming_readback_mono = None
+                if message.startswith(("prearm:", "arm:", "arming checks")) and not hb.armed:
+                    self._prearm_warning = (time.monotonic(), text)
+                # Keep explicit RC/switch faults independent of old Arm messages.
+                fault = message.removeprefix("prearm:").removeprefix("arm:").strip()
+                if fault.startswith(("radio failsafe", "rc failsafe")):
+                    if fault.endswith(("cleared", "resolved", "off")):
+                        self._launch_faults.pop("rc", None)
+                    else:
+                        self._launch_faults["rc"] = (time.monotonic(), text)
+                elif fault.startswith(("check safety switch", "hardware safety switch")):
+                    self._launch_faults["switch"] = (time.monotonic(), text)
         if severity <= 4:
             LOGGER.warning("Pixhawk STATUSTEXT (sev=%d): %s", severity, text)
         else:
@@ -752,8 +823,12 @@ class TelemetryStore:
                 landed_state=self._landed_state,
                 prearm_healthy=self._prearm_healthy,
                 rc_healthy=self._rc_healthy,
+                arming_checks_disabled=self._arming_checks_disabled,
+                arming_parameters=dict(self._arming_parameters),
                 prearm_warning=(self._prearm_warning[1] if self._prearm_warning
                                 and now_mono - self._prearm_warning[0] <= 10.0 else None),
+                launch_interlock=next((msg for ts, msg in self._launch_faults.values()
+                                       if now_mono - ts <= 10.0), None),
                 command_acks=dict(self._command_acks),
             )
 
@@ -838,6 +913,7 @@ class TelemetryService:
         self._last_hb_sys_id: int | None = None
         self._initial_streams_requested: bool = False
         self._last_stream_req_mono: dict[str, float] = {}
+        self._next_arming_read = 0.0
 
     @property
     def is_running(self) -> bool:
@@ -986,6 +1062,20 @@ class TelemetryService:
                     LOGGER.debug("Failed re-requesting silent stream %s.", msg_name)
         return requested
 
+    def _check_arming_configuration(self, now: float) -> None:
+        snap = self.store.get_snapshot()
+        if (now < self._next_arming_read or not snap.heartbeat or snap.heartbeat.armed
+                or snap.heartbeat_age_s is None or snap.heartbeat_age_s > 2.0
+                or snap.heartbeat.autopilot != 3):
+            return
+        self._next_arming_read = now + 5.0
+        for name in snap.arming_parameters or ALL_CHECKS:
+            try:
+                self._connection.request_param_read(name)
+            except Exception:
+                LOGGER.warning("Could not request Pixhawk parameter %s. Keeping existing checks.", name,
+                               exc_info=True)
+
     def _gcs_heartbeat_loop(self) -> None:
         period_s = 1.0 / self._config.gcs_heartbeat_hz
         while not self._stop_event.is_set():
@@ -993,6 +1083,7 @@ class TelemetryService:
             try:
                 self._connection.send_gcs_heartbeat()
                 self.check_and_request_streams(now_mono=started)
+                self._check_arming_configuration(started)
             except Exception:
                 LOGGER.exception("Failed sending 1 Hz GCS HEARTBEAT.")
             elapsed = time.monotonic() - started

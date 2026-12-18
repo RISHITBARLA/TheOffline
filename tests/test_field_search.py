@@ -132,6 +132,24 @@ class FieldSearchTest(unittest.TestCase):
         cells = [[i, j] for i in range(6) for j in range(6) if j < 2 or j >= 4 or i < 2]
         self._fly(grid_cells_to_boundary_definition(cells, 5, self.o), "Grid strips")
 
+    def test_grid_entry_uses_handoff_position_and_preserves_serpentine_legs(self):
+        cells = [[i, j] for i in range(6) for j in range(4)]
+        fence = BoundaryManager(grid_cells_to_boundary_definition(cells, 5, self.o), 2, self.o)
+        plan = SearchPlanner(fence, self.s.camera, self.s.navigation, self.s.safety)
+        plan.configure_camera(self.s.vision)
+        original = plan.waypoints
+        self.assertGreater(len(original), 4)
+        plan.select_grid_entry(original[-1].as_point())
+        self.assertEqual(plan.waypoints, original[::-1])
+        ends = plan.waypoints[::2]
+        self.assertLess(min(pt.east_m for pt in ends), 2.5)
+        self.assertGreater(max(pt.east_m for pt in ends), 17.5)
+        for a, b in zip(ends, ends[1:]):
+            self.assertLessEqual(abs(a.east_m - b.east_m), plan.strip_spacing_m + 1e-6)
+            self.assertLess((a.north_m - 15) * (b.north_m - 15), 0)
+        for a, b in zip(plan.waypoints, plan.waypoints[1:]):
+            self.assertTrue(fence.is_segment_safe(a.as_point(), b.as_point()))
+
     def test_narrow_corridor_and_corner_views(self):
         self._fly(_make_rectangle_polygon_gps(self.o, 10, 6), "Polygon strips")
         self._fly(_make_rectangle_polygon_gps(self.o, 8, 8), "Polygon strips")
