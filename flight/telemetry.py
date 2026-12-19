@@ -181,7 +181,7 @@ class AttitudeState:
 
 @dataclass(frozen=True)
 class BatteryState:
-    """Latest battery and system health from SYS_STATUS."""
+    """Primary pack and system health. The timestamp follows the voltage sample."""
 
     voltage_v: float | None
     current_a: float | None
@@ -190,6 +190,9 @@ class BatteryState:
     drop_rate_comm_pct: float
     errors_comm: int
     timestamp_mono: float
+    voltage_source: str | None = None
+    sys_voltage_v: float | None = None
+    pack_voltage_v: float | None = None
 
 
 @dataclass(frozen=True)
@@ -414,7 +417,11 @@ class TelemetryStore:
         with self._lock:
             if self._target_system is not None and msg.get_srcSystem() != self._target_system:
                 return
-            if msg_type in {"EXTENDED_SYS_STATE", "COMMAND_ACK", "SYS_STATUS", "RC_CHANNELS", "PARAM_VALUE"}:
+            # This aircraft uses the Pixhawk's first battery monitor. Other
+            # packs must not replace its voltage or refresh its sample age.
+            if msg_type == "BATTERY_STATUS" and getattr(msg, "id", 0) != 0:
+                return
+            if msg_type in {"EXTENDED_SYS_STATE", "COMMAND_ACK", "SYS_STATUS", "BATTERY_STATUS", "RC_CHANNELS", "PARAM_VALUE"}:
                 hb = self._heartbeat
                 if hb is None and msg_type in {"EXTENDED_SYS_STATE", "COMMAND_ACK", "PARAM_VALUE"}:
                     return
@@ -657,22 +664,7 @@ class TelemetryStore:
                 self._launch_faults.pop("switch", None)
             if self._rc_healthy is True:
                 self._launch_faults.pop("rc", None)
-            prev = self._battery
-            if volt_v is None and prev is not None and (now_mono - prev.timestamp_mono) < 5.0:
-                volt_v = prev.voltage_v
-            if curr_a is None and prev is not None and (now_mono - prev.timestamp_mono) < 5.0:
-                curr_a = prev.current_a
-            if rem is None and prev is not None and (now_mono - prev.timestamp_mono) < 5.0:
-                rem = prev.remaining_pct
-            self._battery = BatteryState(
-                voltage_v=volt_v,
-                current_a=curr_a,
-                remaining_pct=rem,
-                load_pct=float(msg.load) / 10.0,
-                drop_rate_comm_pct=float(msg.drop_rate_comm) / 100.0,
-                errors_comm=int(msg.errors_comm),
-                timestamp_mono=now_mono,
-            )
+            self._update_battery_locked(now_mono, volt_v, curr_a, rem, sys_status=msg)
 
     def _handle_battery_status(self, msg: Any, now_mono: float) -> None:
         raw_cells = getattr(msg, "voltages", ()) or ()
@@ -683,22 +675,28 @@ class TelemetryStore:
         curr_a = None if curr_ca < 0 else curr_ca / 100.0
         rem = None if rem_pct < 0 else rem_pct
         with self._lock:
-            prev = self._battery
-            if volt_v is None and prev is not None and (now_mono - prev.timestamp_mono) < 5.0:
-                volt_v = prev.voltage_v
-            if curr_a is None and prev is not None and (now_mono - prev.timestamp_mono) < 5.0:
-                curr_a = prev.current_a
-            if rem is None and prev is not None and (now_mono - prev.timestamp_mono) < 5.0:
-                rem = prev.remaining_pct
-            self._battery = BatteryState(
-                voltage_v=volt_v,
-                current_a=curr_a,
-                remaining_pct=rem,
-                load_pct=prev.load_pct if prev is not None else 0.0,
-                drop_rate_comm_pct=prev.drop_rate_comm_pct if prev is not None else 0.0,
-                errors_comm=prev.errors_comm if prev is not None else 0,
-                timestamp_mono=now_mono,
-            )
+            self._update_battery_locked(now_mono, volt_v, curr_a, rem)
+
+    def _update_battery_locked(
+        self, now: float, voltage: float | None, current: float | None, remaining: int | None,
+        *, sys_status: Any = None,
+    ) -> None:
+        prev = self._battery
+        recent = prev if prev and now - prev.timestamp_mono < 5.0 else None
+        source = "SYS_STATUS" if sys_status is not None else "BATTERY_STATUS"
+        self._battery = BatteryState(
+            voltage_v=voltage if voltage is not None or not recent else recent.voltage_v,
+            current_a=current if current is not None or not recent else recent.current_a,
+            remaining_pct=remaining if remaining is not None or not recent else recent.remaining_pct,
+            load_pct=float(sys_status.load) / 10.0 if sys_status is not None else (prev.load_pct if prev else 0.0),
+            drop_rate_comm_pct=(float(sys_status.drop_rate_comm) / 100.0 if sys_status is not None
+                                else prev.drop_rate_comm_pct if prev else 0.0),
+            errors_comm=int(sys_status.errors_comm) if sys_status is not None else (prev.errors_comm if prev else 0),
+            timestamp_mono=now if voltage is not None or not prev else prev.timestamp_mono,
+            voltage_source=source if voltage is not None else (recent.voltage_source if recent else None),
+            sys_voltage_v=voltage if sys_status is not None else (prev.sys_voltage_v if prev else None),
+            pack_voltage_v=voltage if sys_status is None else (prev.pack_voltage_v if prev else None),
+        )
 
     def _handle_vfr_hud(self, msg: Any, now_mono: float) -> None:
         hud = VfrHudState(

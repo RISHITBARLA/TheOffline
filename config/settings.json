@@ -170,7 +170,14 @@
     "completion_coverage_ratio": 1.0,
     "max_revisit_passes": 2,
     "revisit_min_unvisited_cells": 1,
-    "max_search_time_s": 300.0
+    "max_search_time_s": 300.0,
+    "search_algorithm": "zigzag",
+    "asgs_grid_size_m": 2.5,
+    "asgs_min_valid_views": 2,
+    "asgs_min_quality_score": 0.55,
+    "asgs_stabilize_dwell_s": 0.35,
+    "asgs_max_yaw_rate_deg_s": 18.0,
+    "asgs_min_box_pixels": 14.0
   },
   "mission": {
     "_todo": "TODO: Confirm GPIO pin, alignment height, and home-return behavior in Stage 8.",

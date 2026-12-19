@@ -122,6 +122,127 @@ class TrialTest(unittest.TestCase):
         self.assertFalse(self.f.master.velocity_targets)
         self.assertIsNone(self.m._search_start_mono)
 
+    def test_grid_voltage_dip_recovers_but_sustained_low_wins_over_box(self):
+        self.prepare_grid()
+        self.btn.trigger_simulated_hold()
+        self.assertEqual(self.m.step(), State.SEARCHING)
+
+        def sample(volts, dt):
+            self.t += dt
+            self.f._push_telem(mode="GUIDED", armed=True, alt_m=5.5, batt_v=volts)
+            self.m._vision_queue.put(VisionDetectionEvent(
+                self.t, ConfirmedBoxResult(False, 0, 5, False, None), None, 640, 480))
+            return self.m.step()
+
+        grace = self.f.safety_cfg.battery_low_grace_s
+        self.assertEqual(sample(10.4, .2), State.SEARCHING)
+        self.assertEqual(sample(12.4, grace / 2), State.SEARCHING)
+        self.assertEqual(self.observe(x=5.25, height=5.5), State.BOX_DETECTED)
+        self.assertEqual(sample(10.4, .2), State.TARGET_ALIGNMENT)
+        self.assertEqual(sample(10.4, grace + .01), State.FAILSAFE)
+        self.assertFalse(self.m._land_requested)
+        self.m.step()
+        self.assertTrue(self.m._land_requested)
+        self.push(mode="LAND")
+        self.assertEqual(self.m.step(), State.EMERGENCY)
+        self.assertIn("10.40V", self.m.status_reason)
+        self.assertIn("FAILSAFE", self.m.status_reason)
+        self.assertTrue(self.f.movement.emergency_latched)
+
+    def test_grid_hint_interrupts_pass_but_never_approaches_until_confirmed(self):
+        self.prepare_grid()
+        self.btn.trigger_simulated_hold()
+        self.assertEqual(self.m.step(), State.SEARCHING)
+        self.observe(visible=False)
+        self.push()
+        candidate = BoxCandidate((400, 220, 40, 40), (420, 240), .9, "mock")
+        self.m._vision_queue.put(VisionDetectionEvent(
+            self.t, ConfirmedBoxResult(False, 1, 5, True, candidate),
+            GroundOffsetEstimate(6, 2, math.hypot(6, 2), 6.75), 640, 480,
+            tentative=True, box_ne=(6, 2)))
+        self.assertEqual(self.m.step(), State.SEARCHING)
+        self.assertEqual(self.f.master.velocity_targets[-1][2:5], (0, 0, 0))
+        self.assertGreater(self.f.master.velocity_targets[-1][5], 0)
+        self.assertFalse(self.m._box_coord_locked)
+        self.assertEqual(self.observe(6, 2), State.BOX_DETECTED)
+        self.assertEqual(self.observe(6, 2), State.TARGET_ALIGNMENT)
+        self.assertFalse(self.m._land_requested)
+
+    def test_normal_grid_does_not_land_on_baro_dip_wind_or_single_qr_vote(self):
+        defaults = load_settings()
+        self.base = replace(self.base, mission=defaults.mission, control=defaults.control,
+                            vision=defaults.vision)
+        self.prepare_grid()
+        self.btn.trigger_simulated_hold()
+        self.assertEqual(self.m.step(), State.SEARCHING)
+        # Detect box and settle (box_settle_s=0.5s) into TARGET_ALIGNMENT with multiple step-down heights
+        self.assertEqual(self.observe(x=4.5, height=5.5), State.BOX_DETECTED)
+        for _ in range(4):
+            if self.observe(x=4.5, height=5.5) == State.TARGET_ALIGNMENT:
+                break
+        self.assertEqual(self.m.state, State.TARGET_ALIGNMENT)
+        self.assertGreater(len(self.m._qr_step_altitudes), 1)
+
+        # 1. Brief baro dip below 2.0m scan floor climbs back instead of landing
+        self.assertEqual(self.observe(x=4.5, height=1.92), State.TARGET_ALIGNMENT)
+        vx, vy, vz, _ = self.f.master.velocity_targets[-1][2:]
+        self.assertEqual((vx, vy), (0.0, 0.0))
+        self.assertLess(vz, 0.0)
+        self.assertFalse(self.m._land_requested)
+
+        # 2. Wind drift (>0.20 m/s) during QR_SCANNING must NOT abort and land
+        self.m._state = State.QR_SCANNING
+        self.m._trial_scan_started = self.t
+        self.m._qr_scan_in_progress = True
+        self.push(height=3.0, north=1.5)
+        self.f.store._position = replace(self.f.store._position, vn_mps=0.35, ve_mps=0.10, vd_mps=0.05)
+        self.assertEqual(self.m.step(), State.QR_SCANNING)
+        self.assertFalse(self.m._land_requested)
+
+        # 3. Single-vote (1 < 2) QR decode at higher step descends closer instead of landing
+        prev_idx = self.m._qr_step_index
+        self.m._qr_queue.put(QrScanCompletedEvent(self.t, DECODE, "crop", 1, 2))
+        self.assertEqual(self.m.step(), State.TARGET_ALIGNMENT)
+        self.assertEqual(self.m._qr_step_index, prev_idx + 1)
+        self.assertFalse(self.m._land_requested)
+
+        # 4. Close-in locked coordinates keep descending forward even if YOLO drops box from FOV
+        self.t += 1.0
+        self.push(height=2.8, north=2.3)
+        self.f.store._attitude = replace(self.f.store._attitude, yaw_rad=0.0)
+        self.m._trial_visible = False
+        self.assertEqual(self.m.step(), State.TARGET_ALIGNMENT)
+        self.assertFalse(self.m._land_requested)
+
+    def test_lost_grid_box_with_fresh_detector_recovers_height_and_resumes(self):
+        self.prepare_grid()
+        self.btn.trigger_simulated_hold()
+        self.assertEqual(self.m.step(), State.SEARCHING)
+        self.assertEqual(self.observe(x=5, height=5.5), State.BOX_DETECTED)
+        self.assertEqual(self.observe(x=5, height=5.5), State.TARGET_ALIGNMENT)
+        for _ in range(20):
+            if self.observe(x=5, height=4, visible=False) == State.SEARCHING:
+                break
+            self.assertEqual(self.f.master.velocity_targets[-1][2:5], (0, 0, 0))
+        self.assertEqual(self.m.state, State.SEARCHING)
+        self.assertFalse(self.m._box_coord_locked)
+        self.assertEqual(self.observe(height=4, visible=False), State.SEARCHING)
+        self.assertEqual(self.f.master.velocity_targets[-1][2:4], (0, 0))
+        self.assertLess(self.f.master.velocity_targets[-1][4], 0)
+        for _ in range(2):
+            self.assertEqual(self.observe(height=5.5, visible=False), State.SEARCHING)
+        self.assertGreater(math.hypot(*self.f.master.velocity_targets[-1][2:4]), 0)
+        self.assertFalse(self.m._land_requested)
+        self.assertEqual(self.observe(x=5, height=5.5), State.BOX_DETECTED)
+
+    def test_near_box_uses_forward_descent_from_first_aligned_command(self):
+        settings = load_settings()
+        cmd = qr_trial.guide(settings, 5.5, 2.5, 3.2, 0, 1)
+        self.assertGreater(cmd.forward_mps, 0)
+        self.assertGreater(cmd.down_mps, 0)
+        self.assertAlmostEqual(cmd.forward_mps / cmd.down_mps, (3.2 - 2.25) / 3)
+        self.assertAlmostEqual(qr_trial.guide(settings, 3, 2, 1.75, 0, 1).forward_mps, 0)
+
     def test_grid_waypoint_then_turn_and_descend(self):
         self.prepare_grid()
         self.assertTrue(self.m.enqueue_remote_command("start_mission")[0])

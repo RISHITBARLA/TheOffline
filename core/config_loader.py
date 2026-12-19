@@ -288,6 +288,9 @@ class VisionConfig:
     box_height_m: float = 0.25
 
 
+VALID_SEARCH_ALGORITHMS: tuple[str, ...] = ("lawnmower", "zigzag", "asgs")
+
+
 @dataclass(frozen=True)
 class NavigationConfig:
     """Search planning, coverage tracking, and boundary safety margin parameters."""
@@ -305,6 +308,13 @@ class NavigationConfig:
     max_revisit_passes: int
     revisit_min_unvisited_cells: int
     max_search_time_s: float | None
+    search_algorithm: str = "zigzag"
+    asgs_grid_size_m: float = 2.5
+    asgs_min_valid_views: int = 2
+    asgs_min_quality_score: float = 0.55
+    asgs_stabilize_dwell_s: float = 0.35
+    asgs_max_yaw_rate_deg_s: float = 18.0
+    asgs_min_box_pixels: float = 14.0
 
 
 @dataclass(frozen=True)
@@ -737,6 +747,26 @@ def load_settings(
     if comp_ratio > 1.0:
         raise ConfigError("'navigation.completion_coverage_ratio' must be <= 1.0.")
 
+    raw_algo = str(nav_raw.get("search_algorithm", "zigzag")).strip().lower()
+    if raw_algo not in VALID_SEARCH_ALGORITHMS:
+        raise ConfigError(
+            f"'navigation.search_algorithm' must be one of {list(VALID_SEARCH_ALGORITHMS)}, got {raw_algo!r}."
+        )
+
+    def _nav_pos_float(key: str, default: float) -> float:
+        val = nav_raw.get(key, default)
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)) or float(val) <= 0.0:
+            raise ConfigError(f"'navigation.{key}' must be a positive number.")
+        return float(val)
+
+    raw_asgs_views = nav_raw.get("asgs_min_valid_views", 2)
+    if isinstance(raw_asgs_views, bool) or not isinstance(raw_asgs_views, int) or raw_asgs_views < 1:
+        raise ConfigError("'navigation.asgs_min_valid_views' must be an integer >= 1.")
+
+    asgs_qual = _nav_pos_float("asgs_min_quality_score", 0.55)
+    if asgs_qual > 1.0:
+        raise ConfigError("'navigation.asgs_min_quality_score' must be in (0.0, 1.0].")
+
     navigation_cfg = NavigationConfig(
         boundary_margin_m=_optional_float(nav_raw, "boundary_margin_m", "navigation"),
         search_altitude_m=_optional_float(nav_raw, "search_altitude_m", "navigation"),
@@ -751,6 +781,13 @@ def load_settings(
         max_revisit_passes=_require_positive_int(nav_raw, "max_revisit_passes", "navigation"),
         revisit_min_unvisited_cells=_require_positive_int(nav_raw, "revisit_min_unvisited_cells", "navigation"),
         max_search_time_s=_optional_float(nav_raw, "max_search_time_s", "navigation"),
+        search_algorithm=raw_algo,
+        asgs_grid_size_m=_nav_pos_float("asgs_grid_size_m", 2.5),
+        asgs_min_valid_views=int(raw_asgs_views),
+        asgs_min_quality_score=asgs_qual,
+        asgs_stabilize_dwell_s=_nav_pos_float("asgs_stabilize_dwell_s", 0.35),
+        asgs_max_yaw_rate_deg_s=_nav_pos_float("asgs_max_yaw_rate_deg_s", 18.0),
+        asgs_min_box_pixels=_nav_pos_float("asgs_min_box_pixels", 14.0),
     )
 
     status_ind_enabled = mis_raw.get("status_indicator_enabled", True)

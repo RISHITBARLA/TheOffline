@@ -431,6 +431,30 @@ class PixhawkAndTelemetryTest(unittest.TestCase):
         self.assertEqual(store.get_mode(), "LOITER")
         self.assertGreaterEqual(len(master.mav.heartbeats), 1)
 
+    def test_primary_voltage_ignores_other_packs_and_does_not_refresh_on_unknown(self):
+        store = TelemetryStore(target_system=1)
+        store.handle_message(FakeMavMsg("HEARTBEAT", type=2, autopilot=3, base_mode=0,
+                                        custom_mode=4, system_status=4))
+        with mock.patch("time.monotonic", return_value=100.0) as clock:
+            store.handle_message(FakeMavMsg("SYS_STATUS", voltage_battery=12400, current_battery=50,
+                                            battery_remaining=91, load=100, drop_rate_comm=0, errors_comm=0))
+            for fields in (dict(id=1), dict(id=0, src_comp=42)):
+                store.handle_message(FakeMavMsg("BATTERY_STATUS", voltages=[10000], **fields))
+            self.assertEqual(store.get_battery().voltage_v, 12.4)
+            self.assertEqual(store.get_battery().voltage_source, "SYS_STATUS")
+            clock.return_value = 101.0
+            store.handle_message(FakeMavMsg("BATTERY_STATUS", id=0, voltages=[12395] + [65535]*9))
+            bat = store.get_battery()
+            self.assertEqual((bat.sys_voltage_v, bat.pack_voltage_v), (12.4, 12.395))
+            self.assertEqual(bat.voltage_source, "BATTERY_STATUS")
+            for t in (102, 104, 105):
+                clock.return_value = t
+                store.handle_message(FakeMavMsg("BATTERY_STATUS", id=0, voltages=[65535]*10))
+                self.assertEqual(store.get_battery().timestamp_mono, 101.0)
+            clock.return_value = 107
+            store.handle_message(FakeMavMsg("BATTERY_STATUS", id=0, voltages=[65535]*10))
+            self.assertIsNone(store.get_battery().voltage_v)
+
     def test_battery_status_vfr_hud_reconnect_and_silent_stream_rerequest(self) -> None:
         clock = DroneClock()
         store = TelemetryStore(clock=clock, target_system=1)

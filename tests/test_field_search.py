@@ -150,6 +150,19 @@ class FieldSearchTest(unittest.TestCase):
         for a, b in zip(plan.waypoints, plan.waypoints[1:]):
             self.assertTrue(fence.is_segment_safe(a.as_point(), b.as_point()))
 
+    def test_grid_entry_starts_at_nearest_midfield_neighbor_cluster(self):
+        cells = [[i, j] for i in range(6) for j in range(6)]
+        fence = BoundaryManager(grid_cells_to_boundary_definition(cells, 5, self.o), 2, self.o)
+        plan = SearchPlanner(fence, self.s.camera, self.s.navigation, self.s.safety)
+        plan.configure_camera(self.s.vision)
+        # Launch near the centre-south of the 30x30m grid (far from East=2.5 and East=27.5 corners)
+        mid_start = LocalPointNE(3.0, 15.0)
+        plan.select_grid_entry(mid_start)
+        first_wp = plan.waypoints[0]
+        self.assertLess(abs(first_wp.east_m - 15.0), plan.strip_spacing_m + 1.0)
+        for a, b in zip(plan.waypoints, plan.waypoints[1:]):
+            self.assertTrue(fence.is_segment_safe(a.as_point(), b.as_point()))
+
     def test_narrow_corridor_and_corner_views(self):
         self._fly(_make_rectangle_polygon_gps(self.o, 10, 6), "Polygon strips")
         self._fly(_make_rectangle_polygon_gps(self.o, 8, 8), "Polygon strips")

@@ -37,7 +37,7 @@ def grid_scan_levels(
     if box_range_m is None or not 0 < settings.vision.camera_pitch_deg < 90:
         return steps
 
-    # A square on the horizontal box top is foreshortened along the camera's
+    # A square on t   he horizontal box top is foreshortened along the camera's
     # vertical axis. At image centre its scale is fy*cos(pitch)^2 / height
     # in that direction and fx*cos(pitch) / height across the image.
     cam, vision = settings.camera, settings.vision
@@ -115,8 +115,13 @@ def guide(
         return Guidance("close", speed, 0.0, yaw)
     if height_error <= 0.10:
         return Guidance("scan")
-    # A box already nearer than the optical axis needs less forward travel.
-    # Never reverse toward an unseen area or drive past the box.
+    # For a near box, spread the remaining travel over the descent. A large
+    # negative centre error used to cancel forward motion until almost level.
     down = min(0.35, control.alt_kp * height_error, mission.align_max_speed_mps / slope)
-    forward = min(mission.align_max_speed_mps, max(0.0, down * slope + mission.align_kp * range_error))
+    travel = max(0.0, range_m - (scan_height_m - vision.box_height_m) * slope)
+    if range_error < 0:
+        forward = down * travel / height_error
+    else:
+        forward = down * slope + mission.align_kp * range_error
+    forward = min(mission.align_max_speed_mps, forward)
     return Guidance("descend", forward, down, yaw)

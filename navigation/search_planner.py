@@ -5,12 +5,14 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from enum import Enum
-from typing import Sequence
+from typing import Any, Sequence
 
 from core.config_loader import CameraConfig, ConfigError, NavigationConfig, SafetyConfig, VisionConfig
+from navigation.asgs_planner import ASGSGuidanceCommand, ASGSPlanner
 from navigation.boundary_manager import BoundaryManager
 from navigation.coverage_map import CameraFootprint, CoverageMap
 from navigation.geo import LocalPointNE, distance_ne_m
+from vision.box_detection import CameraCalibration
 
 
 class SearchOutcome(str, Enum):
@@ -415,16 +417,40 @@ class SearchPlanner:
 
         self.strategy = "Parallel strips"
         self._vision: VisionConfig | None = None
+        self._asgs: ASGSPlanner | None = None
+        self._calibration: CameraCalibration | None = None
         self._pending_cells: set[LocalPointNE] = set()
         self._looking_for_pose = False
+        self._grid_legs: dict[SearchWaypoint, SearchWaypoint] = {}
         self._wp_idx = 0
         self._revisit_passes_done = 0
 
-    def configure_camera(self, vision: VisionConfig, *, parallel_only: bool = False) -> None:
+    @property
+    def search_algorithm(self) -> str:
+        """Selected search algorithm: 'lawnmower' | 'zigzag' | 'asgs'."""
+        return str(getattr(self._nav_cfg, "search_algorithm", "zigzag")).strip().lower()
+
+    @property
+    def asgs_planner(self) -> ASGSPlanner | None:
+        """Active ``ASGSPlanner`` instance when ``search_algorithm == 'asgs'``."""
+        return self._asgs
+
+    def configure_camera(
+        self,
+        vision: VisionConfig,
+        *,
+        parallel_only: bool = False,
+        calibration: CameraCalibration | None = None,
+    ) -> None:
         """Bind the installed camera before launch. Keep explicit strip overrides."""
-        if self._vision == vision:
+        if self._vision == vision and self._calibration == calibration and (
+            self.search_algorithm != "asgs" or self._asgs is not None
+        ):
             return
         self._vision = vision
+        self._calibration = calibration
+        self._grid_legs.clear()
+        self._asgs = None
         nav, boundary = self._nav_cfg, self._boundary
         height = self._altitude_m - vision.box_height_m
         if height <= 0:
@@ -437,7 +463,38 @@ class SearchPlanner:
         self._yaw_offset = math.radians(vision.camera_yaw_offset_deg) + (math.pi if vision.camera_pitch_deg < 0 else 0)
         self._coverage = CoverageMap(boundary, self._camera_cfg, nav, whole_field=True,
                                      required_views=vision.confirmation_frames)
-        if not parallel_only and nav.strip_angle_deg is None and boundary.shape == "circle":
+
+        algo = "zigzag" if parallel_only else self.search_algorithm
+        if algo == "asgs":
+            self._asgs = ASGSPlanner(
+                boundary=boundary,
+                camera_cfg=self._camera_cfg,
+                vision_cfg=vision,
+                nav_cfg=nav,
+                safety_cfg=self._safety_cfg,
+                calibration=calibration,
+                start_pos=self._start_pos,
+            )
+            self.strategy = "ASGS (Multi-Grid)"
+            self._strip_spacing_m = self._asgs.corridor_spacing_m
+            self._waypoints = [
+                SearchWaypoint(pt.north_m, pt.east_m, self._altitude_m, idx, connector=is_conn)
+                for idx, (pt, is_conn) in enumerate(self._asgs.spine_waypoints)
+            ]
+        elif algo == "lawnmower":
+            self.strategy = "Lawn Mower Grid Search"
+            width = (
+                2 * (self._view.width_intercept + self._view.near_m * self._view.width_slope)
+                if self._view.near_m > 0
+                else compute_strip_spacing_m(self._altitude_m, self._camera_cfg, nav) / max(0.05, 1.0 - nav.strip_overlap_ratio)
+            )
+            spacing = max(0.5, width * (1.0 - nav.strip_overlap_ratio))
+            lanes = generate_lawnmower_waypoints(
+                boundary, self._altitude_m, spacing, self._angle_rad, self._start_pos
+            )
+            if lanes:
+                self._strip_spacing_m, self._waypoints = spacing, lanes
+        elif not parallel_only and nav.strip_angle_deg is None and boundary.shape == "circle":
             self.strategy = "Concentric rings"
             depth = self._view.far_m - self._view.near_m
             self._strip_spacing_m = max(0.5, (depth - nav.coverage_cell_size_m * math.sqrt(2))
@@ -459,18 +516,91 @@ class SearchPlanner:
         self._pending_cells.clear()
 
     def select_grid_entry(self, start: LocalPointNE) -> None:
-        """Fly the sweep from the end with the shorter safe route at handoff."""
+        """Order the remaining passes from the nearest reachable end of each lane."""
+        if self._asgs is not None:
+            self._asgs.rebuild_from_entry(start)
+            self._waypoints = [
+                SearchWaypoint(pt.north_m, pt.east_m, self._altitude_m, idx, connector=is_conn)
+                for idx, (pt, is_conn) in enumerate(self._asgs.spine_waypoints)
+            ]
+            return
         if not self._boundary.definition.grid_meta or self._wp_idx or self._revisit_passes_done:
             return
 
-        def cost(wp: SearchWaypoint) -> float:
-            route = self._boundary.safe_route(start, wp.as_point())
+        # A concave grid can have several separate passes on one scan line.
+        # Rebuild detours between passes, never reverse a connector in isolation.
+        ends = [wp for wp in self._waypoints if not wp.connector]
+        pairs = list(zip(ends[::2], ends[1::2]))
+        if len(ends) % 2 or any(a.strip_index != b.strip_index or
+                               not self._boundary.is_segment_safe(a.as_point(), b.as_point())
+                               for a, b in pairs):
+            return
+        ordered = []
+        legs = {}
+        here = start
+        while pairs:
+            choices = [(a, b) for pair in pairs for a, b in (pair, pair[::-1])]
+            choices.sort(key=lambda ab: distance_ne_m(here, ab[0].as_point()))
+            # Prefer the nearest directly reachable neighbouring pass before
+            # routing around a notch to the other side.
+            a, b = next(((a, b) for a, b in choices if self._boundary.is_segment_safe(here, a.as_point())),
+                        choices[0])
+            route = self._boundary.safe_route(here, a.as_point())
             if not route:
-                return math.inf
-            return sum(distance_ne_m(a, b) for a, b in zip([start, *route], route))
+                return
+            for p in route[:-1]:
+                ordered.append(SearchWaypoint(p.north_m, p.east_m, self._altitude_m, a.strip_index, connector=True))
+            ordered.extend((a, b))
+            legs[b] = a
+            pairs.remove((a, b) if (a, b) in pairs else (b, a))
+            here = b.as_point()
+        self._waypoints = ordered
+        if self._vision and self._view.near_m > 0 and self._vision.camera_pitch_deg > 0:
+            self._grid_legs = legs
 
-        if cost(self._waypoints[-1]) < cost(self._waypoints[0]):
-            self._waypoints.reverse()
+    def grid_scan_yaw(self, current: LocalPointNE, wp: SearchWaypoint) -> float | None:
+        """Sweep the fixed oblique camera left and right as the aircraft advances."""
+        start = self._grid_legs.get(wp)
+        if start is None:
+            return wp.view_yaw_rad
+        course = math.atan2(wp.east_m - start.east_m, wp.north_m - start.north_m)
+        if self.search_algorithm == "lawnmower":
+            return course - self._yaw_offset
+        along = ((current.north_m - start.north_m) * math.cos(course)
+                 + (current.east_m - start.east_m) * math.sin(course))
+        # Tie the zigzag yaw sweep to distance so the 45-deg camera inspects
+        # left and right neighbouring clusters as the aircraft advances.
+        period = max(1.8 * self._strip_spacing_m, 3.0 * self._cruise_speed_mps)
+        amplitude = math.radians(min(25.0, self._camera_cfg.hfov_deg * 0.45))
+        return course - self._yaw_offset + amplitude * math.sin(math.tau * along / period)
+
+    def compute_asgs_guidance(
+        self,
+        current_pos: LocalPointNE,
+        current_yaw_rad: float,
+        now_mono: float,
+    ) -> ASGSGuidanceCommand | None:
+        """Delegate per-tick stabilized multi-grid guidance when ``search_algorithm == 'asgs'``."""
+        if self._asgs is None:
+            return None
+        cmd = self._asgs.compute_guidance(current_pos, current_yaw_rad, now_mono)
+        self._wp_idx = self._asgs.current_index
+        self._revisit_passes_done = self._asgs.revisit_passes_done
+        return cmd
+
+    def _grid_pass_seen(self, current: LocalPointNE, end: SearchWaypoint) -> bool:
+        """Turn early when the entire remaining band has real image coverage."""
+        start = self._grid_legs[end]
+        course = math.atan2(end.east_m - start.east_m, end.north_m - start.north_m)
+        c, s = math.cos(course), math.sin(course)
+        remaining = (end.north_m - current.north_m) * c + (end.east_m - current.east_m) * s
+        edge = self._boundary.margin_m + self._coverage.cell_size_m
+        half_band = max(edge, self._strip_spacing_m / 2)
+        for cell in self._coverage.unvisited_centers():
+            dn, de = cell.north_m - end.north_m, cell.east_m - end.east_m
+            if abs(de * c - dn * s) <= half_band and -remaining <= dn * c + de * s <= edge:
+                return False
+        return True
 
     @property
     def strip_spacing_m(self) -> float:
@@ -534,6 +664,10 @@ class SearchPlanner:
         accept_r = self._nav_cfg.waypoint_acceptance_radius_m
         while self._wp_idx < len(self._waypoints):
             wp = self._waypoints[self._wp_idx]
+            if (wp in self._grid_legs and altitude_m > 0
+                    and self._grid_pass_seen(current_pos, wp)):
+                self._wp_idx += 1
+                continue
             if wp.look_at is not None and self._coverage.observed(wp.look_at):
                 self._wp_idx += 1
                 continue
@@ -732,6 +866,72 @@ class SearchPlanner:
                         f"{stats.unvisited_cells} cells unobserved."
                     ),
                 )
+
+        if self._asgs is not None:
+            asgs_cov = self._asgs.grid.reliable_coverage_ratio()
+            pending_cells = self._asgs.grid.pending_cells(include_yellow=True)
+            time_est = self._asgs.evaluate_time_budget(current_pos, home_pos, elapsed_search_s)
+            if time_est.must_return_now:
+                return SearchPlanStatus(
+                    outcome=SearchOutcome.BUDGET_TIME_EXHAUSTED,
+                    next_waypoint=None,
+                    coverage_ratio=asgs_cov,
+                    waypoints_completed=self._asgs.current_index,
+                    total_waypoints=len(self._waypoints),
+                    revisit_passes_done=self._asgs.revisit_passes_done,
+                    reason=(
+                        f"ASGS time reserve reached ({elapsed_search_s:.1f}s + "
+                        f"{time_est.return_reserve_s:.1f}s return >= {time_est.budget_s:.1f}s). "
+                        f"{len(pending_cells)} virtual grids pending."
+                    ),
+                )
+            if not pending_cells or asgs_cov >= self._nav_cfg.completion_coverage_ratio:
+                return SearchPlanStatus(
+                    outcome=SearchOutcome.COMPLETE_COVERAGE_REACHED,
+                    next_waypoint=None,
+                    coverage_ratio=asgs_cov,
+                    waypoints_completed=len(self._waypoints),
+                    total_waypoints=len(self._waypoints),
+                    revisit_passes_done=self._asgs.revisit_passes_done,
+                    reason=f"ASGS multi-grid reliable coverage reached {asgs_cov * 100:.1f}%.",
+                )
+            if self._asgs.current_index < len(self._waypoints):
+                next_asgs_wp = self._waypoints[self._asgs.current_index]
+            elif self._asgs._active_viewpoint is not None:
+                vp_pt = self._asgs._active_viewpoint[0]
+                next_asgs_wp = SearchWaypoint(
+                    vp_pt.north_m, vp_pt.east_m, self._altitude_m, len(self._waypoints), is_revisit=True
+                )
+            else:
+                # Probe if any safe shared viewpoint remains
+                probe = self._asgs.compute_guidance(current_pos, 0.0, elapsed_search_s)
+                if probe is not None:
+                    next_asgs_wp = SearchWaypoint(
+                        probe.target_north_m,
+                        probe.target_east_m,
+                        probe.target_alt_m,
+                        len(self._waypoints),
+                        is_revisit=True,
+                    )
+                else:
+                    return SearchPlanStatus(
+                        outcome=SearchOutcome.INCOMPLETE_COVERAGE,
+                        next_waypoint=None,
+                        coverage_ratio=asgs_cov,
+                        waypoints_completed=len(self._waypoints),
+                        total_waypoints=len(self._waypoints),
+                        revisit_passes_done=self._asgs.revisit_passes_done,
+                        reason=f"ASGS completed reachable views ({asgs_cov * 100:.1f}% reliable coverage).",
+                    )
+            return SearchPlanStatus(
+                outcome=SearchOutcome.CONTINUE,
+                next_waypoint=next_asgs_wp,
+                coverage_ratio=asgs_cov,
+                waypoints_completed=self._asgs.current_index,
+                total_waypoints=len(self._waypoints),
+                revisit_passes_done=self._asgs.revisit_passes_done,
+                reason=f"ASGS scanning ({asgs_cov * 100:.1f}% reliable coverage).",
+            )
 
         threshold = 1.0 if self._vision is not None else self._nav_cfg.completion_coverage_ratio
         if next_wp is None and self._looking_for_pose and stats.unvisited_cells:

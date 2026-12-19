@@ -31,7 +31,12 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from core.config_loader import AppSettings, ConfigError, find_pending_competition_configs
+from core.config_loader import (
+    VALID_SEARCH_ALGORITHMS,
+    AppSettings,
+    ConfigError,
+    find_pending_competition_configs,
+)
 from core.runtime_lock import acquire_mission_lock, release_mission_lock
 from flight.failsafe import FailsafeAction, FailsafeDecision, FailsafeWatchdog
 from flight.movement_controller import MovementController, validate_movement_safety_limits
@@ -80,6 +85,7 @@ from vision.box_detection import (
 from vision.box_verifier import BoxVerifier
 from vision.camera import CapturedFrame, DownwardCamera
 from vision.fast_camera import FastCamera, crop_main_y
+from vision.frame_quality import FrameQualityAssessor, FrameQualityReport
 from vision.qr_scanner import (
     QRBurstVoter,
     QRDecodeResult,
@@ -191,12 +197,24 @@ class MissionManager:
         self._sweep_progress_rad = 0.0
         self._sweep_last_yaw: float | None = None
         self._trial_scan_started: float | None = None
+        self._camera_calibration = (
+            camera_calibration
+            if camera_calibration is not None
+            else load_camera_calibration(settings.project.camera_calib_config)
+        )
+        self._frame_quality_assessor = FrameQualityAssessor(
+            settings.camera, settings.vision, calibration=self._camera_calibration
+        )
+        self._last_frame_quality: FrameQualityReport | None = None
+        self._dropped_vision_frames: int = 0
         self._telemetry = telemetry
         self._movement = movement
         self._boundary = boundary
         self._planner = search_planner
         if search_planner is not None:
-            search_planner.configure_camera(settings.vision, parallel_only=self._trial)
+            search_planner.configure_camera(
+                settings.vision, parallel_only=self._trial, calibration=self._camera_calibration
+            )
         self._camera = camera
         self._box_detector = box_detector
         self._box_tracker = box_tracker
@@ -208,11 +226,6 @@ class MissionManager:
         self._status_indicator = status_indicator
         self._recorder = recorder
         self._lock_path = lock_path if lock_path is not None else (settings.logging.log_dir / "mission_active.lock")
-        self._camera_calibration = (
-            camera_calibration
-            if camera_calibration is not None
-            else load_camera_calibration(settings.project.camera_calib_config)
-        )
         self._allow_pending_setup = bool(allow_pending_setup)
         self._allow_pending_boundary = bool(allow_pending_boundary or allow_pending_setup)
         self._preview_callback = preview_callback
@@ -292,6 +305,9 @@ class MissionManager:
         self._last_qr_preview_scan_mono: float = 0.0
         self._box_verifier = BoxVerifier(settings.vision, settings.camera, calibration=self._camera_calibration)
         self._tentative_hit_until_mono: float = 0.0
+        self._grid_hint: LocalPointNE | None = None
+        self._hint_started = -math.inf
+        self._recover_search_height = False
         self._final_check_until: float | None = None
         self._last_fp_reject_reason: str | None = None
         self._land_requested = False
@@ -598,7 +614,9 @@ class MissionManager:
         try:
             bm = BoundaryManager(definition, margin_m=margin_m, origin=chosen_origin)
             planner = SearchPlanner(bm, self._settings.camera, self._settings.navigation, self._settings.safety)
-            planner.configure_camera(self._settings.vision, parallel_only=self._trial)
+            planner.configure_camera(
+                self._settings.vision, parallel_only=self._trial, calibration=self._camera_calibration
+            )
         except (BoundaryError, ConfigError, ValueError) as exc:
             return (False, str(exc))
 
@@ -745,6 +763,15 @@ class MissionManager:
             if max_h > 15.0 or max_v > 6.0 or max_alt > 120.0:
                 raise ValueError("Sanity guard: speed/altitude values exceed safe S500 bounds (h<=15, v<=6, alt<=120).")
 
+            if "search_algorithm" in payload and payload.get("search_algorithm") not in (None, ""):
+                search_algo = str(payload.get("search_algorithm")).strip().lower()
+                if search_algo not in VALID_SEARCH_ALGORITHMS:
+                    raise ValueError(
+                        f"'search_algorithm' must be one of {list(VALID_SEARCH_ALGORITHMS)}, got {search_algo!r}."
+                    )
+            else:
+                search_algo = self._settings.navigation.search_algorithm
+
             new_safety = dataclasses.replace(
                 self._settings.safety,
                 max_horizontal_speed_mps=max_h,
@@ -758,6 +785,7 @@ class MissionManager:
                 search_altitude_m=search_alt,
                 search_speed_mps=search_spd,
                 max_search_time_s=max_search_time,
+                search_algorithm=search_algo,
             )
             new_vision = dataclasses.replace(
                 self._settings.vision,
@@ -780,7 +808,9 @@ class MissionManager:
             if cur_bm is not None:
                 rebuilt_bm = BoundaryManager(cur_bm.definition, margin_m=margin_m, origin=cur_bm.origin)
                 rebuilt_planner = SearchPlanner(rebuilt_bm, self._settings.camera, new_nav, new_safety)
-                rebuilt_planner.configure_camera(new_vision, parallel_only=self._trial)
+                rebuilt_planner.configure_camera(
+                    new_vision, parallel_only=self._trial, calibration=self._camera_calibration
+                )
         except (ValueError, ConfigError, BoundaryError, re.error) as exc:
             return (False, str(exc))
 
@@ -803,6 +833,7 @@ class MissionManager:
                     "search_altitude_m": round(search_alt, 3),
                     "search_speed_mps": round(search_spd, 3),
                     "max_search_time_s": None if max_search_time is None else round(max_search_time, 1),
+                    "search_algorithm": search_algo,
                 }
             )
             settings_raw.setdefault("vision", {})["camera_pitch_deg"] = round(cam_pitch_deg, 2)
@@ -842,6 +873,9 @@ class MissionManager:
             )
             self._qr_rule = new_rule
             self._box_verifier = BoxVerifier(new_vision, self._settings.camera, calibration=self._camera_calibration)
+            self._frame_quality_assessor = FrameQualityAssessor(
+                self._settings.camera, new_vision, calibration=self._camera_calibration
+            )
             self._movement.update_safety_limits_disarmed(new_safety)
             if rebuilt_bm is not None and rebuilt_planner is not None:
                 self._boundary = rebuilt_bm
@@ -1018,11 +1052,25 @@ class MissionManager:
                     ]
                     for r, c, vis in cov_snap.cells
                 ]
+                asgs_eng = planner.asgs_planner
+                asgs_cells_payload = asgs_eng.grid.serialize_for_gcs() if asgs_eng is not None else None
+                asgs_metrics_payload = asgs_eng.grid.get_metrics() if asgs_eng is not None else None
+                asgs_cell_size_m = asgs_eng.grid.cell_size_m if asgs_eng is not None else None
+                eff_cov_pct = (
+                    asgs_metrics_payload["reliable_coverage_pct"]
+                    if asgs_metrics_payload is not None
+                    else math.floor(cov_snap.coverage_ratio * 1000) / 10
+                )
                 planner_payload: dict[str, Any] | None = {
-                    "coverage_pct": math.floor(cov_snap.coverage_ratio * 1000) / 10,
+                    "coverage_pct": eff_cov_pct,
                     "strategy": planner.strategy,
-                    "unobserved_cells": sum(not v for _, _, v in cov_snap.cells),
-                    "total_cells": len(cov_snap.cells),
+                    "search_algorithm": planner.search_algorithm,
+                    "unobserved_cells": (
+                        len(asgs_eng.grid.pending_cells(include_yellow=True))
+                        if asgs_eng is not None
+                        else sum(not v for _, _, v in cov_snap.cells)
+                    ),
+                    "total_cells": asgs_eng.grid.total_cells if asgs_eng is not None else len(cov_snap.cells),
                     "waypoints_completed": wp_idx,
                     "total_waypoints": len(planner.waypoints),
                     "revisit_passes_done": planner.revisit_passes_done,
@@ -1030,12 +1078,15 @@ class MissionManager:
                     "strip_angle_deg": round(planner.strip_angle_deg, 1),
                     "outcome": plan_status.outcome.value if plan_status else "PLANNED",
                     "reason": plan_status.reason if plan_status else self._status_reason,
+                    "asgs_metrics": asgs_metrics_payload,
                 }
                 cell_size_m = cov_snap.cell_size_m
             else:
                 waypoints_payload = []
                 wp_idx = 0
                 cov_cells = []
+                asgs_cells_payload = None
+                asgs_cell_size_m = None
                 cell_size_m = self._settings.navigation.coverage_cell_size_m
                 planner_payload = None
 
@@ -1091,6 +1142,7 @@ class MissionManager:
         min_batt = self._settings.safety.min_battery_voltage_v
         batt_ok = bool(
             bat is not None
+            and not stale_map["battery"]
             and bat.voltage_v is not None
             and bat.voltage_v > 0.0
             and (min_batt is None or bat.voltage_v > min_batt)
@@ -1212,6 +1264,7 @@ class MissionManager:
                 "search_altitude_m": self._settings.navigation.search_altitude_m,
                 "search_speed_mps": self._settings.navigation.search_speed_mps,
                 "max_search_time_s": self._settings.navigation.max_search_time_s,
+                "search_algorithm": self._settings.navigation.search_algorithm,
                 "camera_pitch_deg": self._settings.vision.camera_pitch_deg,
                 "qr_scan_altitude_m": self._settings.mission.qr_scan_altitude_m,
                 "qr_regex": self._qr_rule.regex,
@@ -1274,6 +1327,11 @@ class MissionManager:
                 ),
                 "battery": {
                     "voltage_v": round(bat.voltage_v, 2) if (bat and bat.voltage_v is not None) else None,
+                    "source": bat.voltage_source if bat else None,
+                    "sys_voltage_v": bat.sys_voltage_v if bat else None,
+                    "pack_voltage_v": bat.pack_voltage_v if bat else None,
+                    "sys_age_s": snap.stream_age_s("SYS_STATUS"),
+                    "pack_age_s": snap.stream_age_s("BATTERY_STATUS"),
                     "current_a": round(bat.current_a, 2) if (bat and bat.current_a is not None) else None,
                     "per_cell_v": per_cell_v,
                     "cells": batt_cells,
@@ -1299,6 +1357,8 @@ class MissionManager:
                 "camera_pitch_deg": self._settings.vision.camera_pitch_deg,
                 "camera_fps": round(measured_cam_fps, 1),
                 "yolo_fps": round(self._yolo_fps, 1),
+                "dropped_vision_frames": self._dropped_vision_frames,
+                "frame_quality": self._last_frame_quality.to_dict() if self._last_frame_quality is not None else None,
                 "box_hits": box_state.hits if box_state else 0,
                 "box_window": box_state.window_size if box_state else self._settings.vision.confirmation_window,
                 "box_confidence": (
@@ -1339,6 +1399,8 @@ class MissionManager:
                 "planner": planner_payload,
                 "coverage_cells": cov_cells,
                 "cell_size_m": cell_size_m,
+                "asgs_cells": asgs_cells_payload,
+                "asgs_cell_size_m": asgs_cell_size_m,
                 "drone_ne": (
                     [round(pos.north_m, 2), round(pos.east_m, 2), round(yaw_deg, 1) if yaw_deg is not None else 0.0]
                     if (pos is not None and pos.north_m is not None and pos.east_m is not None)
@@ -1419,6 +1481,7 @@ class MissionManager:
                     self._remote_hold_active = False
                     if self._staged_approach:
                         self._vision_after = time.monotonic()
+                        self._grid_hint = None
                         self._trial_visible = False
                         self._aligned_since = self._stationary_since = None
                     self._status_reason = f"Resumed {self._state.value} from Web GCS."
@@ -1588,6 +1651,12 @@ class MissionManager:
             self._transition(MissionState.EMERGENCY, f"Aircraft disarmed in {hb.mode}. Pi control stopped.")
             return True
         if hb.mode != self._settings.safety.guided_mode_name:
+            if hb.mode == "LAND" and self._land_requested:
+                # Preserve what actually triggered LAND after GUIDED ends.
+                trigger = self._transitions[-1]
+                self._transition(MissionState.EMERGENCY,
+                                 f"Pi requested LAND from {trigger.to_state.value}. {trigger.reason} Pi control stopped.")
+                return True
             self._transition(MissionState.EMERGENCY,
                              f"Left {self._settings.safety.guided_mode_name} for {hb.mode} while armed. Pi control stopped.")
             return True
@@ -1737,6 +1806,10 @@ class MissionManager:
             and vision.camera_yaw_offset_deg == 0
         )
 
+    @property
+    def _forward_grid(self) -> bool:
+        return bool(not self._trial and self._staged_approach and self._boundary.definition.grid_meta)
+
     def _trial_pose_valid(self, snap: TelemetrySnapshot) -> bool:
         p, att = snap.position, snap.attitude
         return bool(
@@ -1821,6 +1894,11 @@ class MissionManager:
         _, _, fresh, reasons = self._evaluate_telemetry_freshness(snap)
         if not fresh:
             return ", ".join(reasons) or "Telemetry stale or missing."
+        if safety.min_battery_voltage_v is not None:
+            if snap.battery is None or snap.battery.voltage_v is None:
+                return "Waiting for primary battery voltage."
+            if snap.battery.voltage_v <= safety.min_battery_voltage_v:
+                return "Battery voltage at or below reserve."
         if not hb or not hb.armed or hb.mode != safety.guided_mode_name:
             return f"Requires armed {safety.guided_mode_name} hover."
         if snap.arming_checks_disabled:
@@ -1834,6 +1912,8 @@ class MissionManager:
             return "Altitude missing or outside flight limits."
         if self._staged_approach and not self._trial_pose_valid(snap):
             return "Waiting for current local/global position and attitude."
+        if self._forward_grid and not qr_trial.grid_scan_levels(self._settings, self._settings.navigation.search_altitude_m):
+            return "Check the search height, QR floor and box height before Start."
         if self._trial and not self._hover_ready(snap):
             return "Waiting for stable 7 m GUIDED hover and fresh detector frames."
         return None
@@ -1911,6 +1991,9 @@ class MissionManager:
         self._box_tracker.reset()
         self._box_verifier.reset()
         self._tentative_hit_until_mono = 0.0
+        self._grid_hint = None
+        self._hint_started = -math.inf
+        self._recover_search_height = False
         self._final_check_until = None
         _latest_from_queue(self._vision_queue)
         self._transition(MissionState.SEARCHING, "Start Mission accepted. Search started.")
@@ -2092,10 +2175,13 @@ class MissionManager:
         """Accept only a new, current, verified image of the original box."""
         if event is None or event.timestamp_mono <= max(self._vision_after, self._last_detection_mono):
             return False
-        if not 0 <= now - event.timestamp_mono <= qr_trial.MAX_IMAGE_AGE_S:
+        max_age = qr_trial.MAX_IMAGE_AGE_S if self._trial else max(qr_trial.MAX_IMAGE_AGE_S, 1.5)
+        if not 0 <= now - event.timestamp_mono <= max_age:
             return False
         self._last_detection_mono = event.timestamp_mono
         self._trial_visible = False
+        if self._recover_search_height:
+            return False
         state = event.box_state
         if (not state.confirmed or not state.seen_in_current_frame or state.candidate is None
                 or event.ground_offset is None or event.box_ne is None or self._boundary is None
@@ -2129,6 +2215,60 @@ class MissionManager:
         self._movement.hold_position()
         self._transition(MissionState.RETURN_OR_LAND, reason)
 
+    def _resume_grid(self, now: float, reason: str) -> None:
+        """Keep the existing coverage and route after losing a visual lock."""
+        self._movement.hold_position()
+        self._clear_box_target_lock()
+        self._vision_after = now
+        self._box_tracker.reset()
+        self._box_verifier.reset()
+        self._recover_search_height = True
+        self._grid_hint = None
+        self._tentative_hit_until_mono = 0.0
+        self._final_check_until = None
+        self._transition(MissionState.SEARCHING, reason)
+
+    def _check_grid_hint(
+        self, event: VisionDetectionEvent | None, now: float, current: LocalPointNE, yaw: float,
+    ) -> bool:
+        """Immediately yaw toward a tentative neighbouring-cluster hit, then creep closer to confirm."""
+        duration = max(3.5, self._settings.mission.box_lost_timeout_s)
+        if now - self._hint_started >= duration:
+            self._grid_hint = None
+        if (self._grid_hint is None and now - self._hint_started >= 1.5 * duration
+                and event is not None and event.tentative and event.box_state.seen_in_current_frame
+                and event.box_ne is not None and all(map(math.isfinite, event.box_ne))
+                and self._boundary.is_inside_outer(*event.box_ne)):
+            self._grid_hint = LocalPointNE(*event.box_ne)
+            self._hint_started = now
+        if self._grid_hint is None:
+            return False
+        dn = self._grid_hint.north_m - current.north_m
+        de = self._grid_hint.east_m - current.east_m
+        dist = math.hypot(dn, de)
+        error = math.remainder(math.atan2(de, dn) - yaw, math.tau)
+        limit = math.radians(max(qr_trial.TRIAL_YAW_LIMIT_DEG_S, self._settings.control.max_yaw_rate_deg_s * 0.6))
+        rate = max(-limit, min(limit, self._settings.control.yaw_kp * error))
+        elapsed = now - self._hint_started
+        # Phase 1: brake and face the tentative neighbouring cluster before creeping closer.
+        if elapsed < 0.8 or abs(error) > math.radians(12.0) or dist <= 2.5:
+            self._movement.command_velocity(0, 0, 0, rate, use_yaw_rate=True, immediate_stop=True)
+            self._status_reason = f"Checking nearby cluster box {dist:.1f} m away. Turning to confirm."
+            return True
+        creep = min(1.0, self._settings.mission.align_max_speed_mps, 0.4 * max(0.0, dist - 2.0))
+        if (self._boundary is not None and creep > 0.05
+                and self._boundary.will_motion_stay_safe(
+                    current.north_m, current.east_m,
+                    creep * math.cos(yaw), creep * math.sin(yaw),
+                    self._settings.control.boundary_lookahead_s,
+                )):
+            self._movement.command_velocity(creep, 0, 0, rate, use_yaw_rate=True)
+            self._status_reason = f"Investigating nearby cluster box {dist:.1f} m away ({creep:.2f} m/s)."
+            return True
+        self._movement.command_velocity(0, 0, 0, rate, use_yaw_rate=True, immediate_stop=True)
+        self._status_reason = f"Checking nearby box {dist:.1f} m away. Holding for confirmation."
+        return True
+
     def _step_searching(self, snap: TelemetrySnapshot, now_mono: float) -> None:
         if self._remote_hold_active:
             self._movement.hold_position()
@@ -2146,8 +2286,9 @@ class MissionManager:
         cur_pt = LocalPointNE(pos.north_m, pos.east_m)
         previous_wp = planner.current_waypoint_index
         vision_evt: VisionDetectionEvent | None = _latest_from_queue(self._vision_queue)
+        max_age = qr_trial.MAX_IMAGE_AGE_S if self._trial else max(qr_trial.MAX_IMAGE_AGE_S, 1.5)
         fresh_image = (vision_evt is not None and vision_evt.timestamp_mono >= self._vision_after
-                       and 0 <= now_mono - vision_evt.timestamp_mono <= qr_trial.MAX_IMAGE_AGE_S)
+                       and 0 <= now_mono - vision_evt.timestamp_mono <= max_age)
         new_image = (fresh_image and vision_evt is not None
                      and vision_evt.timestamp_mono > max(self._vision_after, self._last_detection_mono))
         # Only the image pose, never a telemetry-only tick, can add coverage.
@@ -2157,14 +2298,64 @@ class MissionManager:
             camera_pitch_deg=self._settings.vision.camera_pitch_deg,
             footprint_ne=vision_evt.footprint_ne if new_image else (),
         )
+        asgs_eng = planner.asgs_planner
+        if new_image and vision_evt is not None and asgs_eng is not None:
+            att_now = snap.attitude
+            gspd_now = math.hypot(pos.vn_mps or 0.0, pos.ve_mps or 0.0)
+            fqual = (
+                vision_evt.frame_quality
+                if isinstance(vision_evt.frame_quality, FrameQualityReport)
+                else self._frame_quality_assessor.evaluate(
+                    None,
+                    frame_width=vision_evt.frame_width,
+                    frame_height=vision_evt.frame_height,
+                    frame_timestamp_mono=vision_evt.timestamp_mono,
+                    now_mono=now_mono,
+                    pose_timestamp_mono=pos.local_timestamp_mono,
+                    altitude_m=alt_m,
+                    groundspeed_mps=gspd_now,
+                    rollspeed_rad_s=att_now.rollspeed_rad_s if att_now else 0.0,
+                    pitchspeed_rad_s=att_now.pitchspeed_rad_s if att_now else 0.0,
+                    yawspeed_rad_s=att_now.yawspeed_rad_s if att_now else 0.0,
+                )
+            )
+            self._last_frame_quality = fqual
+            asgs_eng.record_observation(
+                drone_north_m=cur_pt.north_m,
+                drone_east_m=cur_pt.east_m,
+                altitude_m=alt_m,
+                roll_rad=att_now.roll_rad if att_now else 0.0,
+                pitch_rad=att_now.pitch_rad if att_now else 0.0,
+                yaw_rad=yaw_rad,
+                timestamp_mono=vision_evt.timestamp_mono,
+                quality=fqual,
+                frame_width=vision_evt.frame_width,
+                frame_height=vision_evt.frame_height,
+                current_pos=cur_pt,
+            )
+            if vision_evt.tentative and vision_evt.box_ne is not None:
+                cand_conf = vision_evt.box_state.candidate.confidence if vision_evt.box_state.candidate else 0.5
+                asgs_eng.grid.mark_box_candidate(
+                    vision_evt.box_ne[0],
+                    vision_evt.box_ne[1],
+                    confidence=cand_conf,
+                    confirmed=False,
+                    timestamp_mono=vision_evt.timestamp_mono,
+                )
         if new_image and not self._staged_approach:
             self._last_detection_mono = vision_evt.timestamp_mono
         if self._staged_approach:
             if self._trial_observe(vision_evt, now_mono):
                 self._movement.hold_position()
+                self._grid_hint = None
                 box = self._target_box_ne
                 assert box is not None
                 box_range = distance_ne_m(cur_pt, box)
+                if asgs_eng is not None:
+                    cand_c = vision_evt.box_state.candidate.confidence if (vision_evt and vision_evt.box_state.candidate) else 0.9
+                    asgs_eng.grid.mark_box_candidate(
+                        box.north_m, box.east_m, confidence=cand_c, confirmed=True, timestamp_mono=now_mono
+                    )
                 self._box_detected_mono = self._target_lock_mono = self._step_move_start_mono = now_mono
                 self._box_coord_locked = True
                 if self._trial:
@@ -2175,8 +2366,14 @@ class MissionManager:
                         box_range_m=box_range if planner.boundary.definition.grid_meta else None,
                     )
                     if not self._qr_step_altitudes:
-                        self._trial_return("No valid scan height inside the configured limits.")
-                        return
+                        if not self._trial and alt_m < qr_trial.scan_floor(self._settings):
+                            self._resume_grid(now_mono, "Below the QR floor. Recovering search altitude.")
+                            return
+                        if not self._trial:
+                            self._qr_step_altitudes = [qr_trial.scan_floor(self._settings)]
+                        else:
+                            self._trial_return("No valid scan height inside the configured limits.")
+                            return
                 self._qr_step_index = 0
                 self._last_plan_status = planner.evaluate_status(cur_pt, 0.0, target_found=True)
                 self._transition(
@@ -2185,12 +2382,27 @@ class MissionManager:
                     f"braking before approach to {self._qr_step_altitudes[0]:.1f} m scan height.",
                 )
                 return
+            det_age_limit = qr_trial.MAX_IMAGE_AGE_S if self._trial else max(qr_trial.MAX_IMAGE_AGE_S, 1.5)
+            det_stall_limit = (
+                self._settings.mission.box_lost_timeout_s
+                if self._trial
+                else max(10.0, self._settings.mission.box_lost_timeout_s * 3.0)
+            )
             if (self._last_detection_mono <= self._vision_after
-                    or now_mono - self._last_detection_mono > qr_trial.MAX_IMAGE_AGE_S):
+                    or now_mono - self._last_detection_mono > det_age_limit):
                 self._movement.hold_position()
                 self._status_reason = "Waiting for fresh detector output."
-                if now_mono - max(self._last_detection_mono, self._vision_after) > self._settings.mission.box_lost_timeout_s:
+                if now_mono - max(self._last_detection_mono, self._vision_after) > det_stall_limit:
                     self._trial_return("Detector unavailable during search.")
+                return
+            if self._recover_search_height:
+                climb = self._settings.navigation.search_altitude_m - alt_m
+                if climb > 0.15:
+                    self._movement.command_velocity(0, 0, -min(0.5, self._settings.control.alt_kp * climb))
+                    self._status_reason = "Recovering search altitude before resuming the grid."
+                    return
+                self._recover_search_height = False
+                self._movement.hold_position()
                 return
         elif (fresh_image and vision_evt is not None
               and vision_evt.box_state.confirmed and vision_evt.box_state.seen_in_current_frame):
@@ -2204,6 +2416,15 @@ class MissionManager:
             if not locked and vision_evt.ground_offset is not None:
                 self._status_reason = "Rejected a box outside the geofence."
                 return
+            if locked and self._target_box_ne is not None and asgs_eng is not None:
+                cand_c = cand.confidence if cand is not None else 0.9
+                asgs_eng.grid.mark_box_candidate(
+                    self._target_box_ne.north_m,
+                    self._target_box_ne.east_m,
+                    confidence=cand_c,
+                    confirmed=True,
+                    timestamp_mono=now_mono,
+                )
             lock_note = (
                 f" Locked box NE=({self._target_box_ne.north_m:.1f}, {self._target_box_ne.east_m:.1f})m."
                 if (locked and self._target_box_ne is not None)
@@ -2214,24 +2435,29 @@ class MissionManager:
                 f"Confirmed box detection (multi-frame cluster).{lock_note}",
             )
             return
-        if fresh_image and vision_evt is not None and vision_evt.tentative:
+        if new_image and vision_evt is not None and vision_evt.tentative:
             self._tentative_hit_until_mono = now_mono + 3.0
 
         elapsed_s = now_mono - self._search_start_mono if self._search_start_mono is not None else 0.0
-        bat = snap.battery
+        # The watchdog already checks both reserves on every control tick,
+        # including during approach. Do not bypass its grace on a single dip.
+        bat = None if isinstance(self._failsafe_check, FailsafeWatchdog) else snap.battery
         status = planner.evaluate_status(
             current_pos=cur_pt,
             elapsed_search_s=elapsed_s,
             battery_voltage_v=bat.voltage_v if bat else None,
             battery_remaining_pct=bat.remaining_pct if bat else None,
             target_found=False,
-            # The budget ends when guided return begins. Travel time is separate.
-            home_pos=None,
+            # ASGS tracks home return reserve explicitly; classic modes keep travel time separate.
+            home_pos=self._home_pos if asgs_eng is not None else None,
         )
         self._last_plan_status = status
 
         if status.outcome == SearchOutcome.BUDGET_BATTERY_LOW:
             self._enter_failsafe(status.reason)
+            return
+        if (self._forward_grid and status.outcome == SearchOutcome.CONTINUE
+                and self._check_grid_hint(vision_evt if new_image else None, now_mono, cur_pt, yaw_rad)):
             return
         if status.outcome == SearchOutcome.CONTINUE and status.next_waypoint is None:
             self._movement.hold_position()
@@ -2268,6 +2494,33 @@ class MissionManager:
                 self._movement.set_yaw_rate(math.radians(speed))
                 return
             self._status_reason = "QR trial searching along parallel strips."
+        if asgs_eng is not None and not self._trial:
+            asgs_cmd = planner.compute_asgs_guidance(cur_pt, yaw_rad, now_mono)
+            if asgs_cmd is None:
+                self._movement.hold_position()
+                self._transition(MissionState.RETURN_OR_LAND, status.reason)
+                return
+            asgs_speed = (
+                min(asgs_cmd.cruise_speed_mps, 1.0)
+                if now_mono < self._tentative_hit_until_mono
+                else asgs_cmd.cruise_speed_mps
+            )
+            outcome = self._movement.fly_toward_ne(
+                target_north_m=asgs_cmd.target_north_m,
+                target_east_m=asgs_cmd.target_east_m,
+                target_alt_m=asgs_cmd.target_alt_m,
+                cruise_speed_mps=asgs_speed,
+                yaw_toward_target=False,
+                target_yaw_rad=asgs_cmd.target_yaw_rad,
+            )
+            cov_pct_now = asgs_eng.grid.get_metrics()["reliable_coverage_pct"]
+            if outcome.boundary_blocked or (not outcome.sent and not outcome.rate_limited):
+                self._status_reason = f"{asgs_cmd.note} | {cov_pct_now:.1f}% clear | Blocked: {outcome.reason}"
+            elif outcome.sent:
+                spd_out = math.hypot(outcome.vx_fwd_mps, outcome.vy_right_mps)
+                self._status_reason = f"{asgs_cmd.note} | {cov_pct_now:.1f}% clear | Commanded {spd_out:.2f} m/s"
+            return
+
         cmd_speed = (
             min(self._settings.navigation.search_speed_mps or 2.0, 1.0)
             if now_mono < self._tentative_hit_until_mono
@@ -2292,7 +2545,7 @@ class MissionManager:
             target_alt_m=wp.altitude_m,
             cruise_speed_mps=cmd_speed,
             yaw_toward_target=self._staged_approach,
-            target_yaw_rad=wp.view_yaw_rad,
+            target_yaw_rad=planner.grid_scan_yaw(cur_pt, wp) if self._forward_grid else wp.view_yaw_rad,
         )
         if outcome.boundary_blocked or (not outcome.sent and not outcome.rate_limited):
             self._status_reason = f"{progress} | Blocked: {outcome.reason}"
@@ -2358,28 +2611,57 @@ class MissionManager:
         self._trial_observe(_latest_from_queue(self._vision_queue), now)
         box, pos, att = self._target_box_ne, snap.position, snap.attitude
         if self._step_move_start_mono is None or now - self._step_move_start_mono > mission.approach_timeout_s:
-            self._trial_return("QR approach timed out.")
+            if self._trial:
+                self._trial_return("QR approach timed out.")
+            else:
+                self._resume_grid(now, "QR approach timed out; resuming search.")
             return
-        if not self._trial_visible or now - self._last_box_seen_mono > qr_trial.MAX_IMAGE_AGE_S:
-            self._movement.hold_position()
-            self._aligned_since = self._stationary_since = None
-            self._status_reason = "Holding to reacquire the same box."
-            if now - max(self._last_box_seen_mono, self._vision_after) > mission.box_lost_timeout_s:
-                self._trial_return("Box lost. Ending the approach.")
-            return
+        img_age_limit = qr_trial.MAX_IMAGE_AGE_S if self._trial else max(qr_trial.MAX_IMAGE_AGE_S, 1.5)
+        box_visible_fresh = bool(self._trial_visible and (now - self._last_box_seen_mono) <= img_age_limit)
+        use_locked_blind_close = False
+        if not box_visible_fresh:
+            if (not self._trial and box is not None and pos is not None
+                    and pos.north_m is not None and pos.east_m is not None
+                    and pos.relative_alt_m is not None and att is not None):
+                cur_dist = math.hypot(box.north_m - pos.north_m, box.east_m - pos.east_m)
+                level_now = self._qr_step_altitudes[self._qr_step_index]
+                slope_now = math.tan(math.radians(max(5.0, abs(self._settings.vision.camera_pitch_deg))))
+                standoff_now = max(0.0, (level_now - self._settings.vision.box_height_m) * slope_now)
+                # Once close to the locked box, the 45-deg camera can crop it out of YOLO's FOV;
+                # keep descending forward on the locked coordinates instead of aborting/landing!
+                if cur_dist <= max(2.8, standoff_now + 1.2) and (now - self._last_box_seen_mono) >= 0.8:
+                    use_locked_blind_close = True
+            if not use_locked_blind_close:
+                self._movement.hold_position()
+                self._aligned_since = self._stationary_since = None
+                self._status_reason = "Holding to reacquire the same box."
+                if now - max(self._last_box_seen_mono, self._vision_after) > mission.box_lost_timeout_s:
+                    if not self._trial and now - self._last_detection_mono <= max(10.0, img_age_limit):
+                        self._resume_grid(now, "Box lost with detector running. Resuming search.")
+                    else:
+                        self._trial_return("Box lost. Ending the approach.")
+                return
         assert box and pos and att and pos.north_m is not None and pos.east_m is not None
         assert pos.relative_alt_m is not None
         dn, de = box.north_m - pos.north_m, box.east_m - pos.east_m
         bearing = math.atan2(de, dn)
         error = math.remainder(bearing - att.yaw_rad, 2 * math.pi)
+        ref_mono = now if use_locked_blind_close else self._last_box_seen_mono
         if abs(error) > qr_trial.HEADING_TOLERANCE_RAD:
             self._aligned_since = None
         elif self._aligned_since is None:
-            self._aligned_since = self._last_box_seen_mono
-        # Measure alignment dwell in camera time, so one cached image cannot satisfy it.
-        dwell = self._last_box_seen_mono - self._aligned_since if self._aligned_since is not None else 0.0
+            self._aligned_since = ref_mono
+        # Measure alignment dwell in camera time when visually tracking so one cached image cannot satisfy it.
+        dwell = ref_mono - self._aligned_since if self._aligned_since is not None else 0.0
         level = self._qr_step_altitudes[self._qr_step_index]
         distance = math.hypot(dn, de)
+        floor = qr_trial.scan_floor(self._settings)
+        # In normal outdoor missions, a tiny baro dip below floor must gently climb back, never abort and land!
+        if not self._trial and pos.relative_alt_m < floor and distance > 0:
+            climb = min(0.35, self._settings.control.alt_kp * (level - pos.relative_alt_m))
+            self._movement.command_velocity(0.0, 0.0, -climb, 0.0, use_yaw_rate=False)
+            self._status_reason = f"Box {distance:.2f} m away | climbing back to {level:.1f} m scan floor."
+            return
         cmd = qr_trial.guide(self._settings, pos.relative_alt_m, level, distance, error, dwell)
         current = LocalPointNE(pos.north_m, pos.east_m)
         cmd = self._edge_guidance(cmd, current, att.yaw_rad, pos.relative_alt_m, level, distance)
@@ -2393,7 +2675,16 @@ class MissionManager:
             self._target_approach_yaw_rad = bearing
         progress = f"Box {distance:.2f} m away | scan height {level:.1f} m"
         if cmd.phase == "stop":
-            self._trial_return("QR height or range invalid.")
+            if self._trial:
+                self._trial_return("QR height or range invalid.")
+            else:
+                self._movement.hold_position()
+                self._qr_scan_in_progress = False
+                self._trial_scan_started = now
+                self._transition(
+                    MissionState.QR_SCANNING,
+                    f"At locked box pose ({pos.relative_alt_m:.2f} m, range {distance:.2f} m). Scanning QR.",
+                )
             return
         if cmd.phase == "scan":
             self._movement.hold_position()
@@ -2402,7 +2693,7 @@ class MissionManager:
                 self._stationary_since = None
             elif self._stationary_since is None:
                 self._stationary_since = now
-            elif self._last_box_seen_mono - self._stationary_since >= qr_trial.SETTLE_S:
+            elif ref_mono - self._stationary_since >= qr_trial.SETTLE_S:
                 _latest_from_queue(self._qr_queue)
                 self._qr_scan_in_progress = False
                 self._trial_scan_started = now
@@ -2415,14 +2706,25 @@ class MissionManager:
             immediate_stop=cmd.phase == "turn",
         )
         if outcome.boundary_blocked:
-            self._trial_return("QR approach blocked by geofence.")
+            if self._trial:
+                self._trial_return("QR approach blocked by geofence.")
+            else:
+                # Never abort/land when reaching the geofence edge near the box: hover & scan QR from here!
+                self._movement.hold_position()
+                self._qr_scan_in_progress = False
+                self._trial_scan_started = now
+                self._transition(
+                    MissionState.QR_SCANNING,
+                    f"Reached geofence edge near locked box ({distance:.2f} m away). Scanning QR from safe edge.",
+                )
         elif not outcome.sent and not outcome.rate_limited:
             self._status_reason = f"QR approach blocked: {outcome.reason}"
         elif cmd.phase == "turn":
             self._status_reason = f"{progress} | Aligning heading {math.degrees(error):+.1f} deg."
         else:
+            mode_tag = " (locked coords)" if use_locked_blind_close else ""
             self._status_reason = (f"{progress} | Commanded forward {outcome.vx_fwd_mps:.2f}, "
-                                   f"down {outcome.vz_down_mps:.2f} m/s")
+                                   f"down {outcome.vz_down_mps:.2f} m/s{mode_tag}")
 
     def _step_target_alignment(self, snap: TelemetrySnapshot, now_mono: float) -> None:
         if self._remote_hold_active:
@@ -2588,9 +2890,12 @@ class MissionManager:
         self._movement.hold_position()
         if self._staged_approach and self._trial_scan_started is not None:
             if now_mono - self._trial_scan_started > self._settings.mission.approach_timeout_s:
-                self._trial_return("QR capture timed out.")
+                if self._trial:
+                    self._trial_return("QR capture timed out.")
+                else:
+                    self._retry_stationary_scan(now_mono, "QR capture timed out.")
                 return
-            if not self._stationary(snap):
+            if self._trial and not self._stationary(snap):
                 self._trial_return("Lost stationary hover during QR capture.")
                 return
 
@@ -2619,17 +2924,27 @@ class MissionManager:
             return
         if qr_evt.decode_result is not None:
             if self._staged_approach and qr_evt.votes < self._settings.vision.qr_burst_min_votes:
-                self._trial_return("Insufficient QR agreement.")
+                if self._trial:
+                    self._trial_return("Insufficient QR agreement.")
+                    return
+                # On normal missions, a 1-vote read at high altitude should descend closer for consensus, not land!
+            else:
+                self._pending_qr_event = qr_evt
+                self._transition(
+                    MissionState.RESULT_VALIDATION,
+                    f"QR decoded ({qr_evt.decode_result.payload!r}); validating payload.",
+                )
                 return
-            self._pending_qr_event = qr_evt
-            self._transition(
-                MissionState.RESULT_VALIDATION,
-                f"QR decoded ({qr_evt.decode_result.payload!r}); validating payload.",
-            )
-            return
 
         # Unreadable QR is NOT a decoy: step down cleanly with closer 45-deg standoff, stopping on first valid consensus
         self._qr_attempts += 1
+        if self._planner is not None and self._planner.asgs_planner is not None and self._target_box_ne is not None:
+            self._planner.asgs_planner.grid.mark_qr_status(
+                self._target_box_ne.north_m,
+                self._target_box_ne.east_m,
+                verified=False,
+                unreadable=True,
+            )
         if self._box_coord_locked and self._target_box_ne is not None:
             if self._qr_step_index + 1 < len(self._qr_step_altitudes):
                 self._vision_after = now_mono
@@ -2711,15 +3026,30 @@ class MissionManager:
             self._enter_failsafe(f"QR rule not implemented: {exc}")
             return
         except QRPayloadParseError as exc:
-            if self._staged_approach:
+            if self._planner is not None and self._planner.asgs_planner is not None and self._target_box_ne is not None:
+                self._planner.asgs_planner.grid.clear_false_or_decoy_box(
+                    self._target_box_ne.north_m, self._target_box_ne.east_m, invalid_qr=True
+                )
+            if self._trial:
                 self._trial_return("QR consensus failed the configured payload rule.")
                 return
             LOGGER.warning("Decoded QR failed validation (%s); resuming search.", exc)
+            if self._staged_approach:
+                self._resume_grid(_now_mono, f"QR payload rejected: {exc}")
+                return
             self._clear_box_target_lock()
             self._box_tracker.reset()
             self._box_verifier.reset()
             self._transition(MissionState.SEARCHING, f"QR payload rejected: {exc}")
             return
+
+        if self._planner is not None and self._planner.asgs_planner is not None and self._target_box_ne is not None:
+            self._planner.asgs_planner.grid.mark_qr_status(
+                self._target_box_ne.north_m,
+                self._target_box_ne.east_m,
+                verified=True,
+                payload=parsed.raw_payload,
+            )
 
         offset_tuple = (
             (self._last_ground_offset.forward_m, self._last_ground_offset.right_m)
@@ -3168,7 +3498,9 @@ class MissionManager:
                         boundary=bm,
                     )
                     self._last_fp_reject_reason = vres.reject_reason
-                    if vres.lock_approved and (not self._staged_approach or self._trial_pose_valid(snap)):
+                    if (vres.accepted and (not self._staged_approach or
+                            (self._trial_pose_valid(snap)
+                             and abs(snap.captured_mono - frame.timestamp_mono) <= qr_trial.MAX_POSE_AGE_S))):
                         box_ne = vres.world_ne
                     filtered = [vres.candidate] if (vres.accepted and vres.candidate is not None) else []
                     raw_state = self._box_tracker.update(filtered)
@@ -3179,7 +3511,7 @@ class MissionManager:
                         seen_in_current_frame=raw_state.seen_in_current_frame,
                         candidate=raw_state.candidate,
                     )
-                    tentative_hit = bool(vres.tentative and not box_state.confirmed)
+                    tentative_hit = bool(vres.accepted and not box_state.confirmed)
                 else:
                     box_state = self._box_tracker.update(cands)
                     self._last_fp_reject_reason = None
@@ -3206,6 +3538,26 @@ class MissionManager:
                     except BoxDetectionError:
                         offset = None
 
+                gspd_v = (
+                    math.hypot(pos.vn_mps, pos.ve_mps)
+                    if (pos is not None and pos.vn_mps is not None and pos.ve_mps is not None)
+                    else 0.0
+                )
+                fqual = self._frame_quality_assessor.evaluate(
+                    frame.image,
+                    frame_width=frame.width,
+                    frame_height=frame.height,
+                    frame_timestamp_mono=frame.timestamp_mono,
+                    now_mono=time.monotonic(),
+                    pose_timestamp_mono=pos.local_timestamp_mono if pos is not None else None,
+                    precomputed_sharpness=getattr(frame, "sharpness", None),
+                    altitude_m=alt_m,
+                    groundspeed_mps=gspd_v,
+                    rollspeed_rad_s=att.rollspeed_rad_s if att is not None else 0.0,
+                    pitchspeed_rad_s=att.pitchspeed_rad_s if att is not None else 0.0,
+                    yawspeed_rad_s=att.yawspeed_rad_s if att is not None else 0.0,
+                )
+                self._last_frame_quality = fqual
                 evt = VisionDetectionEvent(
                     timestamp_mono=frame.timestamp_mono,
                     box_state=box_state,
@@ -3215,7 +3567,10 @@ class MissionManager:
                     tentative=tentative_hit,
                     box_ne=box_ne,
                     footprint_ne=self._frame_footprint(frame, snap) if self._state == MissionState.SEARCHING else (),
+                    frame_quality=fqual,
                 )
+                if self._vision_queue.full():
+                    self._dropped_vision_frames += 1
                 _push_drop_oldest(self._vision_queue, evt)
                 self._last_processed_frame_mono = frame.timestamp_mono
             except Exception:

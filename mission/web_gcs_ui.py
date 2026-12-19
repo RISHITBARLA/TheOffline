@@ -783,6 +783,15 @@ _INDEX_HTML = """<!doctype html>
 
             <canvas id="mapCanvas" width="660" height="390"></canvas>
             <div id="planInfo" class="status-msg mono">Plan: not configured | GPS: waiting for satellite fix...</div>
+            <div id="asgsLegend" class="status-msg mono" style="display:none;font-size:10.5px;padding-top:2px;">
+              ASGS Grid: <span style="color:#94a3b8;">■ Grey=Unscanned</span> ·
+              <span style="color:#60a5fa;">■ Blue=Scanning</span> ·
+              <span style="color:#4ade80;">■ Green=Clear</span> ·
+              <span style="color:#facc15;">■ Yellow=Re-observe</span> ·
+              <span style="color:#fb923c;">■ Orange=Possible Box</span> ·
+              <span style="color:#f87171;">■ Red=Confirmed Box</span> ·
+              <span style="color:#c084fc;">■ Purple=QR Verified</span>
+            </div>
 
             <div class="sub-tabs">
               <button id="tabGridCells" class="tab-btn active" onclick="selectTab('grid_cells')">1. Grid Cells (5m / 10m)</button>
@@ -896,6 +905,13 @@ _INDEX_HTML = """<!doctype html>
                 <label>QR minimum height (m) <input id="cfgQrAlt" type="number" step="0.5" placeholder="2.0"></label>
                 <label title="An optional shorter search limit. The Pi still enforces the mission deadline during approach and QR scanning.">Search limit (s) <input id="cfgMaxTime" type="number" step="10" placeholder="300"></label>
                 <label>Camera Pitch (deg) <input id="cfgCamPitch" type="number" step="1" placeholder="45"></label>
+                <label style="grid-column: span 2;">Search Algorithm
+                  <select id="cfgSearchAlgo">
+                    <option value="lawnmower">Lawn Mower Grid Search</option>
+                    <option value="zigzag" selected>Zigzag Search</option>
+                    <option value="asgs">Adaptive Stabilized Grid Search (ASGS)</option>
+                  </select>
+                </label>
               </div>
               <div class="form-grid" style="margin-top:4px;">
                 <label style="grid-column: span 2;">QR Pattern (Regex) <input id="cfgQrRegex" type="text" placeholder="^(\\d{2})$"></label>
@@ -938,6 +954,10 @@ _INDEX_HTML = """<!doctype html>
               <div class="diag-box">
                 <div class="diag-title">Pixhawk &amp; EKF</div>
                 <div id="diagPx" class="mono">HB Age: -- | EKF: -- | HDOP: --</div>
+              </div>
+              <div class="diag-box">
+                <div class="diag-title">Pixhawk primary battery</div>
+                <div id="diagBattery" class="mono">Waiting for voltage</div>
               </div>
             </div>
             <h3>Recent Mission Transitions &amp; Pixhawk Status</h3>
@@ -1407,6 +1427,7 @@ _INDEX_HTML = """<!doctype html>
         qr_scan_altitude_m: qrAltRaw === '' ? null : parseFloat(qrAltRaw),
         max_search_time_s: maxTimeRaw === '' ? null : parseFloat(maxTimeRaw),
         camera_pitch_deg: camPitchRaw === '' ? 45.0 : parseFloat(camPitchRaw),
+        search_algorithm: document.getElementById('cfgSearchAlgo').value || 'zigzag',
         qr_regex: qrRegex,
         qr_capture_group: parseInt(document.getElementById('cfgQrGroup').value || '1', 10),
         case_sensitive: document.getElementById('cfgQrCase').value === 'true',
@@ -1849,12 +1870,46 @@ _INDEX_HTML = """<!doctype html>
       }
 
       if (mdata) {
-        // Coverage grid cells
-        const cellPx = Math.max(2, (mdata.cell_size_m || 1.0) * scale);
-        for (const [cn, ce, vis] of (mdata.coverage_cells || [])) {
-          const [px, py] = toPx(cn, ce);
-          ctx.fillStyle = vis ? 'rgba(34,197,94,0.34)' : 'rgba(100,116,139,0.16)';
-          ctx.fillRect(px - cellPx / 2, py - cellPx / 2, cellPx, cellPx);
+        const asgsLegendEl = document.getElementById('asgsLegend');
+        if (Array.isArray(mdata.asgs_cells) && mdata.asgs_cells.length > 0) {
+          if (asgsLegendEl) asgsLegendEl.style.display = 'block';
+          const aCellPx = Math.max(3, (mdata.asgs_cell_size_m || 2.5) * scale);
+          const fillPalette = {
+            grey: 'rgba(148, 163, 184, 0.20)',
+            blue: 'rgba(59, 130, 246, 0.46)',
+            green: 'rgba(34, 197, 94, 0.38)',
+            yellow: 'rgba(234, 179, 8, 0.44)',
+            orange: 'rgba(249, 115, 22, 0.56)',
+            red: 'rgba(239, 68, 68, 0.62)',
+            purple: 'rgba(168, 85, 247, 0.66)',
+          };
+          const strokePalette = {
+            grey: 'rgba(148, 163, 184, 0.34)',
+            blue: '#60a5fa',
+            green: 'rgba(74, 222, 128, 0.55)',
+            yellow: '#facc15',
+            orange: '#fb923c',
+            red: '#f87171',
+            purple: '#c084fc',
+          };
+          for (const entry of mdata.asgs_cells) {
+            const [cn, ce, stColor] = entry;
+            const [px, py] = toPx(cn, ce);
+            ctx.fillStyle = fillPalette[stColor] || fillPalette.grey;
+            ctx.fillRect(px - aCellPx / 2, py - aCellPx / 2, aCellPx, aCellPx);
+            ctx.strokeStyle = strokePalette[stColor] || strokePalette.grey;
+            ctx.lineWidth = (stColor === 'orange' || stColor === 'red' || stColor === 'purple' || stColor === 'blue') ? 1.4 : 0.8;
+            ctx.strokeRect(px - aCellPx / 2, py - aCellPx / 2, aCellPx, aCellPx);
+          }
+        } else {
+          if (asgsLegendEl) asgsLegendEl.style.display = 'none';
+          // Classic coverage grid cells
+          const cellPx = Math.max(2, (mdata.cell_size_m || 1.0) * scale);
+          for (const [cn, ce, vis] of (mdata.coverage_cells || [])) {
+            const [px, py] = toPx(cn, ce);
+            ctx.fillStyle = vis ? 'rgba(34,197,94,0.34)' : 'rgba(100,116,139,0.16)';
+            ctx.fillRect(px - cellPx / 2, py - cellPx / 2, cellPx, cellPx);
+          }
         }
 
         // Safe inward area preview (2m inward margin)
@@ -2547,6 +2602,11 @@ _INDEX_HTML = """<!doctype html>
         const bp = bat.remaining_pct;
         const battEl = document.getElementById('instBattVal');
         const battAge = ages.battery;
+        const voltageSample = (v, age) => v == null ? '--' : `${v.toFixed(3)} V (${fmtAge(age)})`;
+        document.getElementById('diagBattery').textContent =
+          `SYS_STATUS ${voltageSample(bat.sys_voltage_v, bat.sys_age_s)} | ` +
+          `BATTERY_STATUS #0 ${voltageSample(bat.pack_voltage_v, bat.pack_age_s)} | ` +
+          `Source ${bat.source || '--'} | Pi reserve ${bat.reserve_v ?? '--'} V`;
         if (stale.battery || bv == null) {
           battEl.textContent = battAge == null ? 'NO BATT DATA' : `STALE (${fmtAge(battAge)})`;
           battEl.className = 'inst-val mono stale';
@@ -2741,6 +2801,7 @@ _INDEX_HTML = """<!doctype html>
             if (fc.qr_scan_altitude_m != null) document.getElementById('cfgQrAlt').value = fc.qr_scan_altitude_m;
             if (fc.max_search_time_s != null) document.getElementById('cfgMaxTime').value = fc.max_search_time_s;
             if (fc.camera_pitch_deg != null) document.getElementById('cfgCamPitch').value = fc.camera_pitch_deg;
+            if (fc.search_algorithm != null) document.getElementById('cfgSearchAlgo').value = fc.search_algorithm;
             if (fc.qr_regex != null) document.getElementById('cfgQrRegex').value = fc.qr_regex;
             if (fc.qr_capture_group != null) document.getElementById('cfgQrGroup').value = fc.qr_capture_group;
             document.getElementById('cfgQrCase').value = fc.qr_case_sensitive === false ? 'false' : 'true';

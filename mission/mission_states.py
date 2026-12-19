@@ -142,6 +142,8 @@ class VisionDetectionEvent:
     box_ne: tuple[float, float] | None = None
     # Calibrated corners at box-top height. Empty means invalid projection.
     footprint_ne: tuple[tuple[float, float], ...] | None = None
+    # Optional ASGS FrameQualityReport evaluated on the source frame + pose.
+    frame_quality: Any = None
 
 
 @dataclass(frozen=True)
