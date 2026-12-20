@@ -41,7 +41,7 @@ except ImportError:  # pragma: no cover - installed on Pi via pip zxing-cpp
 try:
     from pyzbar import pyzbar
     from pyzbar.pyzbar import ZBarSymbol
-except ImportError:  # pragma: no cover - installed in Pi venv + apt libzbar0
+except (ImportError, OSError):  # optional native zbar library may be missing
     pyzbar = None
     ZBarSymbol = None
 
