@@ -1,23 +1,26 @@
 """One immediate directory per flight. Edit proposals in CSV before splitting."""
+
 import argparse
 import csv
 from pathlib import Path
 
 import cv2
+
 from core.config_loader import load_settings
 from vision.qr_scanner import QRScanner
+
 from .fetch_datasets import ROOT
 
 
 def select(image, title, proposal=None):
     view = image.copy()
     if proposal:
-        x,y,w,h = proposal
-        cv2.rectangle(view, (x,y), (x+w,y+h), (0,255,0), 2)
-    scale = min(1, 1200/image.shape[1], 750/image.shape[0])
+        x, y, w, h = proposal
+        cv2.rectangle(view, (x, y), (x + w, y + h), (0, 255, 0), 2)
+    scale = min(1, 1200 / image.shape[1], 750 / image.shape[0])
     box = cv2.selectROI(title, cv2.resize(view, None, fx=scale, fy=scale))
     cv2.destroyWindow(title)
-    return [round(v/scale) for v in box] if box[2] else proposal
+    return [round(v / scale) for v in box] if box[2] else proposal
 
 
 def main():
@@ -35,9 +38,14 @@ def main():
     with target.open("a", newline="") as stream:
         writer = csv.writer(stream)
         if not target.stat().st_size:
-            writer.writerow("file,session,proposal,truth,altitude,ppm,box,qr".split(","))
+            writer.writerow(
+                ["file", "session", "proposal", "truth", "altitude", "ppm", "box", "qr"]
+            )
         for path in sorted(args.folder.resolve().rglob("*")):
-            if path.suffix.lower() not in (".png",".jpg",".jpeg") or str(path) in seen:
+            if (
+                path.suffix.lower() not in (".png", ".jpg", ".jpeg")
+                or str(path) in seen
+            ):
                 continue
             session = path.relative_to(args.folder.resolve()).parts
             if len(session) < 2:
@@ -54,8 +62,18 @@ def main():
                 truth = input("Independent two-digit truth: ")
                 altitude = input("Altitude m: ")
                 ppm = input("Measured short edge pixels / 21: ")
-            writer.writerow([path,session[0],result.payload if result else "",truth,altitude,ppm,
-                             " ".join(map(str,box or [])), " ".join(map(str,qr or []))])
+            writer.writerow(
+                [
+                    path,
+                    session[0],
+                    result.payload if result else "",
+                    truth,
+                    altitude,
+                    ppm,
+                    " ".join(map(str, box or [])),
+                    " ".join(map(str, qr or [])),
+                ]
+            )
             stream.flush()
 
 
