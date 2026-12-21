@@ -676,6 +676,7 @@ _INDEX_HTML = """<!doctype html>
             <img id="camImg" src="/stream.mjpg" alt="Waiting for downward camera stream...">
           </div>
           <div id="visionLine" class="status-msg mono">FPS: cam -- / stream -- / yolo -- | Box hits: 0 | Offset: none</div>
+          <div id="scanDiagnostics" class="status-msg mono"></div>
           <div id="qrBanner" class="banner mono">QR RESULT: Hold a QR code under the camera or wait for search...</div>
         </section>
 
@@ -2724,10 +2725,23 @@ _INDEX_HTML = """<!doctype html>
           `Pitch ${d.vision.camera_pitch_deg ?? 0}° | Offset: ${off ? `fwd=${off.forward_m}m right=${off.right_m}m` : 'none'}`;
 
         const qb = document.getElementById('qrBanner');
+        const signals = [
+          fm.stop_source, 'FC ' + tel.mode, !tel.required_fresh_ok && 'STALE TELEMETRY',
+          d.first_start_blocker && 'First start rejection ' + d.first_start_blocker.reason,
+          fm.boundary_inhibit && 'BOUNDARY INHIBIT',
+          'Fence outer ' + (fm.outer_distance_m ?? '--') + ' m / inner ' + (dFence ?? '--') + ' m',
+          'Preview frames ' + (d.qr.preview_scans ?? 0), 'Mission bursts ' + d.qr.qr_attempts,
+          d.qr.last_gate, 'Stale frames ' + (d.qr.stale_frames ?? 0),
+          d.qr.trace && 'Trace drops ' + d.qr.trace.dropped
+        ];
+        document.getElementById('scanDiagnostics').textContent = signals.filter(Boolean).join(' | ');
         if (d.qr.two_digit_code) {
           qb.className = 'banner found mono';
           const saveStatus = d.qr.save_failed ? 'SAVE FAILED' : d.qr.saved_result_id == null ? 'SAVING' : `SAVED #${d.qr.saved_result_id}`;
-          qb.innerHTML = `<span class="qr-code-chip">${d.qr.two_digit_code}</span>MISSION QR ${saveStatus} (raw=${String(d.qr.decoded_text || '').replace(/</g,'&lt;')})`;
+          const chip = document.createElement('span');
+          chip.className = 'qr-code-chip';
+          chip.textContent = d.qr.two_digit_code;
+          qb.replaceChildren(chip, 'MISSION QR ' + saveStatus + ' (raw=' + (d.qr.decoded_text || '') + ')');
         } else if (d.qr.step_altitudes_m?.length && ['BOX_DETECTED', 'TARGET_ALIGNMENT', 'QR_SCANNING', 'RESULT_VALIDATION'].includes(d.mission_state)) {
           qb.className = 'banner mono';
           const heights = d.qr.step_altitudes_m, index = d.qr.step_index;
@@ -2735,10 +2749,8 @@ _INDEX_HTML = """<!doctype html>
           const detail = last ? `Last frame at ${last.altitude_m} m · ${last.outcome} · ${last.decoder || last.stream} · ${last.ppm ?? '--'} px/module · sharpness ${last.blur}` : (readingQr ? 'Capturing box crop' : 'Waiting for scan position');
           qb.textContent = `${lockPill.textContent} · Scan ${index + 1}/${heights.length} at ${heights[index].toFixed(2)} m | ${detail}`;
         } else if (d.qr.live_qr_text) {
-          qb.className = 'banner found mono';
-          const chip = d.qr.live_qr_code ? `<span class="qr-code-chip">${String(d.qr.live_qr_code).replace(/</g,'&lt;')}</span>` : '';
-          const noteTag = d.qr.live_qr_note ? ` | ${d.qr.live_qr_note}` : '';
-          qb.innerHTML = `${chip}LIVE QR SEEN: "${String(d.qr.live_qr_text).replace(/</g,'&lt;')}" (${d.qr.live_qr_decoder || 'qr'})${String(noteTag).replace(/</g,'&lt;')}`;
+          qb.className = 'banner mono';
+          qb.textContent = 'PREVIEW ONLY | ' + d.qr.live_qr_text + ' | ' + (d.qr.live_qr_note || '');
         } else {
           qb.className = 'banner mono';
           qb.textContent = `QR RESULT: scanning camera preview... (mission attempts=${d.qr.qr_attempts})`;

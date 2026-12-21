@@ -62,6 +62,17 @@ class CapturedFrame:
     main_size: tuple[int, int] | None = None
     lores_y: Any = None
     main_y_timestamp_mono: float | None = None
+    main_metadata: dict[str, Any] | None = None
+
+
+def capture_time_mono(metadata: dict[str, Any]) -> float:
+    """Translate libcamera boot nanoseconds to the monotonic domain used by telemetry."""
+    now = time.monotonic()
+    timestamp = metadata.get("SensorTimestamp")
+    if isinstance(timestamp, int) and hasattr(time, "CLOCK_BOOTTIME"):
+        elapsed_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME) - timestamp
+        return now - elapsed_ns / 1e9
+    return now
 
 
 def _default_picamera2_factory() -> Any:
@@ -355,7 +366,7 @@ class DownwardCamera:
             )
             return CapturedFrame(
                 image=image,
-                timestamp_mono=time.monotonic(),
+                timestamp_mono=capture_time_mono(metadata),
                 width=width,
                 height=height,
                 stream_mode="lores_detection",
@@ -389,7 +400,7 @@ class DownwardCamera:
             )
             return CapturedFrame(
                 image=image,
-                timestamp_mono=time.monotonic(),
+                timestamp_mono=capture_time_mono(metadata),
                 width=width,
                 height=height,
                 stream_mode="full_still",

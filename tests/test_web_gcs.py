@@ -601,6 +601,9 @@ class WebGcsUnitAndIntegrationTest(unittest.TestCase):
                 self.assertEqual(len(rtl_cmds), 1)
                 self.assertEqual(rtl_cmds[0][3], 1.0)
                 self.assertEqual(rtl_cmds[0][4], float(ARDUPILOT_CUSTOM_MODE_RTL))
+                after = mgr.get_gcs_snapshot()
+                self.assertEqual(after["flight_metrics"]["stop_source"], "GCS_RTL")
+                self.assertEqual(after["telemetry"]["mode"], "GUIDED")
             finally:
                 gcs.stop()
 
@@ -973,6 +976,9 @@ class WebGcsUnitAndIntegrationTest(unittest.TestCase):
 
                 self.assertEqual(latest_status["qr"]["live_qr_text"], "12")
                 self.assertEqual(latest_status["qr"]["live_qr_code"], "12")
+                self.assertGreater(latest_status["qr"]["preview_scans"], 0)
+                self.assertEqual(latest_status["qr"]["qr_attempts"], 0)
+                self.assertIsNone(latest_status["qr"]["two_digit_code"])
                 self.assertEqual(latest_status["qr"]["live_qr_decoder"], "pyzbar")
                 self.assertTrue(latest_status["map"]["tiles_cached"])
 
@@ -1121,6 +1127,9 @@ class WebGcsUnitAndIntegrationTest(unittest.TestCase):
                 self.assertGreaterEqual(latest_status["vision"]["box_hits"], 1)
                 self.assertEqual(latest_status["qr"]["live_qr_text"], "12")
                 self.assertEqual(latest_status["qr"]["live_qr_code"], "12")
+                self.assertGreater(latest_status["qr"]["preview_scans"], 0)
+                self.assertEqual(latest_status["qr"]["qr_attempts"], 0)
+                self.assertIsNone(latest_status["qr"]["two_digit_code"])
                 self.assertEqual(latest_status["telemetry"]["prearm_warning"], "PreArm: Need 3D Fix")
                 self.assertEqual(latest_status["telemetry"]["rc"]["ch3_thr_us"], 960)
                 self.assertEqual(latest_status["telemetry"]["rc"]["ch5_mode_us"], 1500)

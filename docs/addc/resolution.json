@@ -1,0 +1,50 @@
+{
+  "synthetic": true,
+  "altitude_m": 5.0,
+  "slant_range_m": 6.72,
+  "main_y_crop": {
+    "resolution": [
+      2028,
+      1520
+    ],
+    "estimated_ppm": 2.7,
+    "frames_tested": 30,
+    "stale_frames": null,
+    "decoded_count": 30,
+    "decode_rate": 1.0,
+    "blur_mean": 1192.0,
+    "decode_latency": {
+      "count": 30,
+      "mean_ms": 3.41,
+      "p50_ms": 2.76,
+      "p95_ms": 4.9,
+      "max_ms": 8.71
+    },
+    "decoders": [
+      "zxingcpp"
+    ]
+  },
+  "full_still_4056": {
+    "resolution": [
+      4056,
+      3040
+    ],
+    "estimated_ppm": 5.4,
+    "stills_tested": 10,
+    "stale_frames": null,
+    "decoded_count": 10,
+    "decode_rate": 1.0,
+    "blur_mean": 171.8,
+    "capture_switch_latency": null,
+    "decode_latency": {
+      "count": 10,
+      "mean_ms": 52.16,
+      "p50_ms": 57.87,
+      "p95_ms": 60.66,
+      "max_ms": 60.66
+    },
+    "decoders": [
+      "zxingcpp"
+    ]
+  }
+}

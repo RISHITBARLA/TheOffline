@@ -54,6 +54,16 @@ class BoxCandidate:
     area_px: float = 0.0
     aspect_ratio: float = 1.0
 
+    @property
+    def top_center_px(self) -> tuple[float, float]:
+        """Prefer a measured sheet centre on this observation to the whole silhouette."""
+        if self.a3_sheet_bbox:
+            x, y, w, h = self.a3_sheet_bbox
+            bx, by, bw, bh = self.bbox
+            if min(w, h) > 0 and bx <= x+w/2 <= bx+bw and by <= y+h/2 <= by+bh:
+                return x+w/2, y+h/2
+        return self.center_px
+
 
 @dataclass(frozen=True)
 class ConfirmedBoxResult:

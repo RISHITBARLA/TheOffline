@@ -45,13 +45,14 @@ from vision.qr_scanner import (  # noqa: E402
 
 def _summarize_timings(vals_ms: list[float]) -> dict[str, float | int]:
     if not vals_ms:
-        return {"count": 0, "mean_ms": 0.0, "p50_ms": 0.0, "max_ms": 0.0}
+        return {"count": 0, "mean_ms": 0.0, "p50_ms": 0.0, "p95_ms": 0.0, "max_ms": 0.0}
     ordered = sorted(vals_ms)
     n = len(ordered)
     return {
         "count": n,
         "mean_ms": round(sum(ordered) / n, 2),
         "p50_ms": round(ordered[n // 2], 2),
+        "p95_ms": round(ordered[(95*n - 1)//100], 2),
         "max_ms": round(ordered[-1], 2),
     }
 
@@ -71,6 +72,10 @@ def _make_synthetic_qr_frames(main_w: int, main_h: int, still_w: int, still_h: i
     sx0, sy0, sx1, sy1 = still_w // 2 - 440, still_h // 2 - 440, still_w // 2 + 440, still_h // 2 + 440
     cv2.rectangle(still, (sx0, sy0), (sx1, sy1), (245, 245, 245), -1)
     cv2.rectangle(still, (sx0 + 60, sy0 + 60), (sx0 + 260, sy0 + 260), (10, 10, 10), -1)
+    if hasattr(cv2, "QRCodeEncoder_create"):
+        symbol = cv2.QRCodeEncoder_create().encode("07")
+        main_y[y0:y1, x0:x1] = cv2.resize(symbol, (440, 440), interpolation=cv2.INTER_NEAREST)
+        still[sy0:sy1, sx0:sx1] = cv2.resize(symbol, (880, 880), interpolation=cv2.INTER_NEAREST)[:, :, None]
     return (main_y, still, (220, 140, 200, 200))
 
 
@@ -86,7 +91,7 @@ def run_qr_crop_vs_still_benchmark(
     settings = load_settings(settings_path)
     scanner = QRScanner(settings.vision)
     calib = load_camera_calibration(settings.project.camera_calib_config)
-    slant_m = estimate_slant_range_m(altitude_m, camera_pitch_deg=settings.vision.camera_pitch_deg)
+    slant_m = estimate_slant_range_m(altitude_m - settings.vision.box_height_m, camera_pitch_deg=settings.vision.camera_pitch_deg)
 
     crop_decode_ms: list[float] = []
     crop_blur: list[float] = []
@@ -104,6 +109,8 @@ def run_qr_crop_vs_still_benchmark(
     still_w = settings.camera.still_width
     still_h = settings.camera.still_height
 
+    stale_main = stale_still = 0
+    previous = 0.0
     if synthetic:
         syn_main_y, syn_still, bbox_lores = _make_synthetic_qr_frames(main_w, main_h, still_w, still_h)
         for idx in range(max(1, frames)):
@@ -119,13 +126,13 @@ def run_qr_crop_vs_still_benchmark(
             crop, _ = crop_main_y(c_frame, bbox_lores, pad_ratio=0.25)
             src = crop if crop is not None else syn_main_y
             crop_blur.append(round(compute_blur_score(src), 1))
-            t0 = time.monotonic()
+            t0 = time.perf_counter()
             res = scanner.scan_frame(src) if hasattr(src, "dtype") else None
             if res is None and hasattr(src, "dtype"):
                 warped = deskew_box_top_qr(src)
                 if warped is not None:
                     res = scanner.scan_frame(warped)
-            crop_decode_ms.append((time.monotonic() - t0) * 1000.0)
+            crop_decode_ms.append((time.perf_counter() - t0) * 1000.0)
             if res is not None:
                 crop_hits += 1
                 crop_decoders.append(res.decoder)
@@ -135,9 +142,9 @@ def run_qr_crop_vs_still_benchmark(
             img = syn_still
             still_capture_ms.append((time.monotonic() - tc0) * 1000.0)
             still_blur.append(round(compute_blur_score(img), 1))
-            td0 = time.monotonic()
+            td0 = time.perf_counter()
             res = scanner.scan_frame(img) if hasattr(img, "dtype") else None
-            still_decode_ms.append((time.monotonic() - td0) * 1000.0)
+            still_decode_ms.append((time.perf_counter() - td0) * 1000.0)
             if res is not None:
                 still_hits += 1
                 still_decoders.append(res.decoder)
@@ -159,6 +166,11 @@ def run_qr_crop_vs_still_benchmark(
                 frame = cam.get_sharpest(window_s=0.15) or cam.get_latest(timeout_s=0.2)
                 if frame is None:
                     continue
+                stamp = frame.main_y_timestamp_mono
+                if stamp is None or stamp <= previous or not 0 <= time.monotonic() - stamp <= .5:
+                    stale_main += 1
+                    continue
+                previous = stamp
                 cands = detector.detect(frame.image)
                 if cands:
                     last_bbox = cands[0].a3_sheet_bbox or cands[0].bbox
@@ -169,13 +181,13 @@ def run_qr_crop_vs_still_benchmark(
                 if src is None:
                     continue
                 crop_blur.append(round(compute_blur_score(src), 1))
-                t0 = time.monotonic()
+                t0 = time.perf_counter()
                 res = scanner.scan_frame(src)
                 if res is None:
                     warped = deskew_box_top_qr(src)
                     if warped is not None:
                         res = scanner.scan_frame(warped)
-                crop_decode_ms.append((time.monotonic() - t0) * 1000.0)
+                crop_decode_ms.append((time.perf_counter() - t0) * 1000.0)
                 if res is not None:
                     crop_hits += 1
                     crop_decoders.append(res.decoder)
@@ -184,17 +196,22 @@ def run_qr_crop_vs_still_benchmark(
                 tc0 = time.monotonic()
                 still_frame = cam.capture_full_res_still()
                 still_capture_ms.append((time.monotonic() - tc0) * 1000.0)
+                if (still_frame.timestamp_mono <= previous or
+                        not 0 <= time.monotonic() - still_frame.timestamp_mono <= .5):
+                    stale_still += 1
+                    continue
+                previous = still_frame.timestamp_mono
                 still_w, still_h = still_frame.width, still_frame.height
                 still_blur.append(round(compute_blur_score(still_frame.image), 1))
                 sx = float(still_frame.width) / float(settings.camera.low_res_width)
                 sy = float(still_frame.height) / float(settings.camera.low_res_height)
                 x, y, w, h = last_bbox
                 still_roi = (int(x * sx), int(y * sy), max(1, int(w * sx)), max(1, int(h * sy)))
-                td0 = time.monotonic()
+                td0 = time.perf_counter()
                 res = scanner.scan_roi(still_frame.image, still_roi)
                 if res is None:
                     res = scanner.scan_frame(still_frame.image)
-                still_decode_ms.append((time.monotonic() - td0) * 1000.0)
+                still_decode_ms.append((time.perf_counter() - td0) * 1000.0)
                 if res is not None:
                     still_hits += 1
                     still_decoders.append(res.decoder)
@@ -221,6 +238,7 @@ def run_qr_crop_vs_still_benchmark(
             "resolution": [main_w, main_h],
             "estimated_ppm": None if crop_ppm is None else round(crop_ppm, 2),
             "frames_tested": len(crop_decode_ms),
+            "stale_frames": None if synthetic else stale_main,
             "decoded_count": crop_hits,
             "decode_rate": round(crop_hits / max(1, len(crop_decode_ms)), 3),
             "blur_mean": round(sum(crop_blur) / max(1, len(crop_blur)), 1),
@@ -231,10 +249,11 @@ def run_qr_crop_vs_still_benchmark(
             "resolution": [still_w, still_h],
             "estimated_ppm": None if still_ppm is None else round(still_ppm, 2),
             "stills_tested": len(still_decode_ms),
+            "stale_frames": None if synthetic else stale_still,
             "decoded_count": still_hits,
             "decode_rate": round(still_hits / max(1, len(still_decode_ms)), 3),
             "blur_mean": round(sum(still_blur) / max(1, len(still_blur)), 1),
-            "capture_switch_latency": _summarize_timings(still_capture_ms),
+            "capture_switch_latency": None if synthetic else _summarize_timings(still_capture_ms),
             "decode_latency": _summarize_timings(still_decode_ms),
             "decoders": sorted(set(still_decoders)),
         },

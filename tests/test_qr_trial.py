@@ -829,6 +829,38 @@ class TrialTest(unittest.TestCase):
         self.assertEqual(self.m.step(), State.RETURN_OR_LAND)
         self.assertFalse(self.m._qr_alt_heading_tried)
 
+    def test_trace_round_trip_with_decimated_metadata(self):
+        from tools.qr_replay import recorded, replay_payloads
+        from vision.qr_scanner import cv2, np
+        if cv2 is None or np is None:
+            self.skipTest("OpenCV required")
+        camera = self.m._camera = mock.MagicMock(spec=FastCamera)
+        self.m._state = State.QR_SCANNING
+        self.m._decode_crop_with_deskew = mock.Mock(return_value=DECODE)
+        camera.get_recent_frames.return_value = []
+        plane = np.random.default_rng(426).integers(0, 255, (96, 128), dtype=np.uint8)
+
+        def capture(**kw):
+            self.t += .04
+            return CapturedFrame(None, self.t, 64, 48, "fast", main_y=plane, main_size=(128, 96),
+                                 main_y_timestamp_mono=self.t, metadata={"ExposureTime": 3000},
+                                 main_metadata={"SensorTimestamp": int(self.t*1e9), "ExposureTime": 1500})
+
+        camera.get_latest_frame.side_effect = capture
+        with mock.patch.dict("os.environ", THEOFFLINE_QR_TRACE="1"):
+            self.m._qr_scan_worker((20, 14, 24, 20), 4, False)
+        writer = self.m._trace_writer
+        writer.close()
+        self.m._trace_writer = None
+        self.assertEqual(writer.stats()["written"], 2)
+        records = []
+        for row, original in recorded(writer.root):
+            self.assertEqual(row["exposure_us"], 1500)
+            self.assertEqual(row["crop"], [28, 18, 72, 60])
+            self.assertTrue(np.array_equal(original, plane))
+            records.append(dict(row, session_id="mock", now_s=row["capture_s"]+row["age_s"]))
+        self.assertEqual(list(replay_payloads(records, self.m._qr_rule))[-1]["code"], "42")
+
     def test_distinct_main_captures_only_and_no_full_frame_votes(self):
         camera = self.m._camera = mock.MagicMock(spec=FastCamera)
         self.m._state = State.QR_SCANNING

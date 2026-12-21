@@ -7,6 +7,10 @@ has best.pt, args.yaml, hashes.json, results.csv, and a qr320 or qr640 directory
 containing NCNN FP16, a float ONNX fallback and model_meta.json. Generated
 weights and raw data are local and ignored by Git.
 
+New training runs use seed 426, up to 50 epochs with patience 10 and batch 4.
+Flips and mosaic are disabled. See [the offline validation report](../../docs/addc/README.md)
+for the session-based field data workflow. The archived pilot below used older settings.
+
 ## What was measured
 
 160 synthetic crops, 128 training and 32 validation, 20 distinct background groups.
@@ -62,7 +66,7 @@ $gpu = ".\.venv-gpu\Scripts\python.exe"
 python -m tools.qr_training.fetch_datasets
 python -m tools.qr_training.make_synthetic_qr --box-cm 50 40 25 --sheet-cm 29.7 --count 160 --native-extremes
 python -m tools.qr_training.split_data
-& $gpu -m tools.qr_training.train_qr_locator --epochs 80 --sizes 320 640
+& $gpu -m tools.qr_training.train_qr_locator --epochs 50 --sizes 320 640
 $runs = "$d/$(Get-Content $d/current.txt)/runs"
 foreach ($s in 320,640) {
     $w = "$runs/pre$s/weights"

@@ -158,9 +158,9 @@ class FieldVisionToolsTest(unittest.TestCase):
 
             labels_csv = Path(tmp) / "labels.csv"
             labels_csv.write_text(
-                "filename,has_box,x,y,w,h,surface\n"
-                "g_pos_hit.jpg,1,100,100,120,100,grass\n"
-                "g_pos_miss.jpg,1,100,100,120,100,grass\n"
+                "filename,has_box,x,y,w,h,surface,distance_m\n"
+                "g_pos_hit.jpg,1,100,100,120,100,grass,3.5\n"
+                "g_pos_miss.jpg,1,100,100,120,100,grass,6\n"
                 "c_neg_ok.jpg,0,,,, ,concrete\n"
                 "c_neg_fp.jpg,0,,,, ,concrete\n"
                 "unlabeled.jpg,,,,, ,grass\n",
@@ -197,6 +197,8 @@ class FieldVisionToolsTest(unittest.TestCase):
             self.assertAlmostEqual(summary.overall.recall, 0.5, places=4)
             self.assertEqual(summary.by_surface["grass"].tp, 1)
             self.assertEqual(summary.by_surface["grass"].fn, 1)
+            self.assertEqual(summary.by_distance["[2,4) m"].recall, 1)
+            self.assertEqual(summary.by_distance["[6,8) m"].fn, 1)
             self.assertEqual(summary.by_surface["concrete"].fp, 1)
             self.assertEqual(summary.by_surface["concrete"].tn, 1)
             self.assertEqual(summary.missed_frames, ("g_pos_miss.jpg",))

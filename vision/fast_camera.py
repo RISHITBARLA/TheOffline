@@ -27,6 +27,7 @@ WP1 Architecture (Sony IMX477 on Raspberry Pi 4):
 from __future__ import annotations
 
 from collections import deque
+from vision.qr_geometry import Stream
 from dataclasses import dataclass
 import logging
 import threading
@@ -54,6 +55,7 @@ from vision.camera import (
     CameraError,
     CapturedFrame,
     _build_transform,
+    capture_time_mono,
     _default_picamera2_factory,
 )
 
@@ -253,23 +255,17 @@ def crop_main_y(
     if main_w <= 0 or main_h <= 0 or frame.width <= 0 or frame.height <= 0:
         return (None, None)
 
-    sx = float(main_w) / float(frame.width)
-    sy = float(main_h) / float(frame.height)
-    lx, ly, lw, lh = lores_bbox
-    mx = float(lx) * sx
-    my = float(ly) * sy
-    mw = max(1.0, float(lw) * sx)
-    mh = max(1.0, float(lh) * sy)
-    pad_x = mw * max(0.0, float(pad_ratio))
-    pad_y = mh * max(0.0, float(pad_ratio))
-
-    x0 = max(0, int(round(mx - pad_x)))
-    y0 = max(0, int(round(my - pad_y)))
-    x1 = min(main_w, int(round(mx + mw + pad_x)))
-    y1 = min(main_h, int(round(my + mh + pad_y)))
-    if x1 <= x0 or y1 <= y0:
-        return (None, None)
-    return (frame.main_y[y0:y1, x0:x1], (x0, y0, x1 - x0, y1 - y0))
+    # Both outputs of one ISP request share ScalerCrop. Padding bytes aren't pixels.
+    common = (0, 0, 1, 1)
+    source = Stream((frame.width, frame.height), common)
+    target = Stream((main_w, main_h), common)
+    if min(lores_bbox[2:]) <= 0:
+        return None, None
+    bounds = source.map_box(target, lores_bbox, max(0, pad_ratio))
+    if bounds is None:
+        return None, None
+    x, y, w, h = bounds
+    return frame.main_y[y:y+h, x:x+w], bounds
 
 
 class GainFirstExposureController:
@@ -444,6 +440,7 @@ class FastCamera:
         self._main_y_decimate: int = 4
         self._last_main_y: Any = None
         self._last_main_y_ts: float | None = None
+        self._main_metadata = None
         self._measured_fps: float = 0.0
         self._fps_window_ts: deque[float] = deque(maxlen=45)
         self._profile_started_mono: float = 0.0
@@ -671,6 +668,7 @@ class FastCamera:
             request = picam2.capture_request()
             try:
                 metadata = dict(request.get_metadata() or {}) if hasattr(request, "get_metadata") else {}
+                capture_mono = capture_time_mono(metadata)
                 lores_buf = request.make_array("lores")
                 # Copy 2028x1520 main_y at ~10 Hz (every 4th frame) to cut Pi RAM bandwidth by 4x at 40 FPS
                 want_main_y = (self._frame_seq % self._main_y_decimate == 0) or (self._last_main_y is None)
@@ -693,7 +691,8 @@ class FastCamera:
                             main_buf, mw, mh, prof.main_format, cv2_mod=self._cv2, np_mod=self._np
                         )
                     self._last_main_y = main_y
-                    self._last_main_y_ts = time.monotonic()
+                    self._last_main_y_ts = capture_mono
+                    self._main_metadata = metadata
                 else:
                     main_y = self._last_main_y
                 main_y_ts = self._last_main_y_ts
@@ -742,7 +741,7 @@ class FastCamera:
 
         return CapturedFrame(
             image=bgr,
-            timestamp_mono=now_m,
+            timestamp_mono=capture_mono,
             width=lw,
             height=lh,
             stream_mode=f"fast_{prof.label}",
@@ -750,6 +749,7 @@ class FastCamera:
             sharpness=sharp,
             main_y=main_y,
             main_y_timestamp_mono=main_y_ts,
+            main_metadata=self._main_metadata,
             main_size=(mw, mh),
             lores_y=lores_y,
         )
@@ -867,7 +867,7 @@ class FastCamera:
             h = int(shape[0]) if (shape is not None and len(shape) >= 2) else self._config.still_height
             return CapturedFrame(
                 image=image,
-                timestamp_mono=time.monotonic(),
+                timestamp_mono=capture_time_mono(metadata),
                 width=w,
                 height=h,
                 stream_mode="full_still",

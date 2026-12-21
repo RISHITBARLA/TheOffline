@@ -207,8 +207,8 @@ class BoxVerifier:
         for cand in candidates:
             try:
                 center_off = estimate_ground_offset_m(
-                    pixel_x=cand.center_px[0],
-                    pixel_y=cand.center_px[1],
+                    pixel_x=cand.top_center_px[0],
+                    pixel_y=cand.top_center_px[1],
                     altitude_m=altitude_m,
                     camera_cfg=self._camera,
                     image_width_px=frame_w,

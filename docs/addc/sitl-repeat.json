@@ -1,0 +1,118 @@
+{
+  "simulator_sha256": "ce13268183ba588eeb3719478f3556b1d4353f09b1859082bd33ac8a795ac637",
+  "defaults_sha256": "5e01345b45d1c6190b28bece5638bbdd4cf1cce35e05bbbf480ab24d2b51aa0e",
+  "outcomes": [
+    {
+      "scenario": "happy_path",
+      "passed": true,
+      "state": "RETURN_OR_LAND",
+      "reason": "QR validated. Returning to the Start position to land.",
+      "landed": true,
+      "landing_error_m": 0.008,
+      "bursts": 1,
+      "p95_step_ms": 1.555,
+      "over_100ms": 0,
+      "transitions": [
+        "SELF_CHECK",
+        "READY",
+        "ARMED",
+        "AWAIT_START",
+        "SEARCHING",
+        "BOX_DETECTED",
+        "TARGET_ALIGNMENT",
+        "QR_SCANNING",
+        "RESULT_VALIDATION",
+        "MISSION_COMPLETE",
+        "RETURN_OR_LAND"
+      ]
+    },
+    {
+      "scenario": "pilot_override",
+      "passed": false,
+      "error": "Timed out waiting for SITL takeoff to >= 3.6m."
+    },
+    {
+      "scenario": "gps_loss",
+      "passed": true,
+      "state": "FAILSAFE",
+      "reason": "GPS fix degraded (NO_FIX, need >= 3)."
+    },
+    {
+      "scenario": "low_battery",
+      "passed": true,
+      "state": "FAILSAFE",
+      "reason": "Battery voltage 9.00V <= reserve 10.50V."
+    },
+    {
+      "scenario": "fence_edge",
+      "passed": true,
+      "reason": "Boundary check blocked motion toward safe edge; holding zero velocity.",
+      "state": "SEARCHING"
+    },
+    {
+      "scenario": "decoy_qr",
+      "passed": true,
+      "state": "RETURN_OR_LAND",
+      "reason": "QR validated. Returning to the Start position to land.",
+      "landed": true,
+      "landing_error_m": 1.098,
+      "bursts": 2,
+      "p95_step_ms": 0.877,
+      "over_100ms": 0,
+      "transitions": [
+        "SELF_CHECK",
+        "READY",
+        "ARMED",
+        "AWAIT_START",
+        "SEARCHING",
+        "BOX_DETECTED",
+        "TARGET_ALIGNMENT",
+        "QR_SCANNING",
+        "RESULT_VALIDATION",
+        "SEARCHING",
+        "BOX_DETECTED",
+        "TARGET_ALIGNMENT",
+        "QR_SCANNING",
+        "RESULT_VALIDATION",
+        "MISSION_COMPLETE",
+        "RETURN_OR_LAND"
+      ]
+    },
+    {
+      "scenario": "unread_alt_heading",
+      "passed": true,
+      "state": "RETURN_OR_LAND",
+      "reason": "QR unreadable at the last scan height. No lower or lateral retry.",
+      "landed": true,
+      "landing_error_m": 0.594,
+      "bursts": 8,
+      "p95_step_ms": 0.659,
+      "over_100ms": 0,
+      "transitions": [
+        "SELF_CHECK",
+        "READY",
+        "ARMED",
+        "AWAIT_START",
+        "SEARCHING",
+        "BOX_DETECTED",
+        "TARGET_ALIGNMENT",
+        "QR_SCANNING",
+        "TARGET_ALIGNMENT",
+        "QR_SCANNING",
+        "TARGET_ALIGNMENT",
+        "QR_SCANNING",
+        "TARGET_ALIGNMENT",
+        "QR_SCANNING",
+        "TARGET_ALIGNMENT",
+        "QR_SCANNING",
+        "TARGET_ALIGNMENT",
+        "QR_SCANNING",
+        "TARGET_ALIGNMENT",
+        "QR_SCANNING",
+        "TARGET_ALIGNMENT",
+        "QR_SCANNING",
+        "RETURN_OR_LAND"
+      ]
+    }
+  ]
+}

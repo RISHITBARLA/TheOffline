@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import sys
 import time
 from dataclasses import dataclass, field
@@ -44,6 +45,7 @@ class LabelRow:
     has_box: bool
     gt_bbox: tuple[int, int, int, int] | None = None
     surface: str = "unspecified"
+    distance_m: float | None = None
 
 
 @dataclass
@@ -93,6 +95,7 @@ class EvalSummary:
 
     overall: CountsBucket
     by_surface: dict[str, CountsBucket] = field(default_factory=dict)
+    by_distance: dict[str, CountsBucket] = field(default_factory=dict)
     unlabeled_skipped: int = 0
     missing_images: tuple[str, ...] = ()
     missed_frames: tuple[str, ...] = ()
@@ -104,6 +107,7 @@ class EvalSummary:
         return {
             "overall": self.overall.to_dict(),
             "by_surface": {k: v.to_dict() for k, v in sorted(self.by_surface.items())},
+            "by_distance": {k: v.to_dict() for k, v in sorted(self.by_distance.items())},
             "unlabeled_skipped": self.unlabeled_skipped,
             "missing_images": list(self.missing_images),
             "missed_frames": list(self.missed_frames),
@@ -163,7 +167,11 @@ def load_labels_csv(labels_path: Path) -> tuple[list[LabelRow], int]:
                 continue
             surface = str(raw.get("surface", "")).strip() or "unspecified"
             gt_bbox = _parse_gt_bbox(raw) if has_box else None
-            rows.append(LabelRow(filename=fname, has_box=has_box, gt_bbox=gt_bbox, surface=surface))
+            distance = float(raw["distance_m"]) if raw.get("distance_m") else None
+            if distance is not None and (not math.isfinite(distance) or distance < 0):
+                raise ValueError(f"Invalid distance for {fname}")
+            rows.append(LabelRow(filename=fname, has_box=has_box, gt_bbox=gt_bbox,
+                                 surface=surface, distance_m=distance))
     return rows, skipped
 
 
@@ -229,6 +237,7 @@ def evaluate_dataset(
 
     overall = CountsBucket()
     by_surface: dict[str, CountsBucket] = {}
+    by_distance: dict[str, CountsBucket] = {}
     missing: list[str] = []
     missed: list[str] = []
     fps: list[str] = []
@@ -276,6 +285,12 @@ def evaluate_dataset(
                 surf_bucket.tn += 1
                 outcome_tag = "TN"
 
+        if row.distance_m is not None:
+            low = 2 * int(row.distance_m // 2)
+            bucket = by_distance.setdefault(f"[{low},{low+2}) m", CountsBucket())
+            key = outcome_tag.split("_")[0].lower()
+            setattr(bucket, key, getattr(bucket, key) + 1)
+
         if save_annotated_dir is not None and mod is not None:
             canvas = image.copy()
             color = (0, 210, 0) if outcome_tag in {"TP", "TN"} else (0, 0, 255)
@@ -306,6 +321,7 @@ def evaluate_dataset(
     return EvalSummary(
         overall=overall,
         by_surface=by_surface,
+        by_distance=by_distance,
         unlabeled_skipped=unlabeled_skipped,
         missing_images=tuple(missing),
         missed_frames=tuple(missed),
@@ -368,7 +384,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         description="Evaluate ClassicalBoxDetector over a labeled image folder & CSV."
     )
     parser.add_argument("--images-dir", required=True, help="Folder of images (e.g. session_0001/lores)")
-    parser.add_argument("--labels", required=True, help="Path to labels CSV (columns: filename,has_box[,x,y,w,h,surface])")
+    parser.add_argument("--labels", required=True, help="Path to labels CSV (columns: filename,has_box[,x,y,w,h,surface,distance_m])")
     parser.add_argument("--config", default="config/settings.json", help="Path to settings.json")
     parser.add_argument("--min-conf", type=float, default=0.0, help="Minimum confidence filter (default: 0.0)")
     parser.add_argument("--iou-thresh", type=float, default=0.25, help="GT bbox IoU threshold when x,y,w,h present")

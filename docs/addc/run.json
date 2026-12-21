@@ -1,0 +1,14 @@
+{
+  "opencv": "5.0.0",
+  "zxing": true,
+  "zbar": false,
+  "gallery": 199,
+  "trace": {
+    "written": 700,
+    "bytes": 43346312,
+    "queue_full": 0,
+    "disk_limit": 0,
+    "errors": 0,
+    "dropped": 0
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "simulator_sha256": "ce13268183ba588eeb3719478f3556b1d4353f09b1859082bd33ac8a795ac637",
+  "defaults_sha256": "5e01345b45d1c6190b28bece5638bbdd4cf1cce35e05bbbf480ab24d2b51aa0e",
+  "outcomes": [
+    {
+      "scenario": "pilot_override",
+      "passed": true,
+      "state": "EMERGENCY",
+      "reason": "Left GUIDED for LOITER while armed. Pi control stopped."
+    }
+  ]
+}

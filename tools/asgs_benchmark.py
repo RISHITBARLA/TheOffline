@@ -13,6 +13,7 @@ Evaluates Section 19 quantitative metrics on identical geofences and camera mode
 from __future__ import annotations
 
 import argparse
+import csv
 from dataclasses import replace
 import json
 import math
@@ -80,16 +81,9 @@ def simulate_algorithm_on_field(
     planner.select_grid_entry(bm.safe_anchor)
 
     # Independent ground-truth virtual grid evaluator (identical resolution & rules for fair comparison!)
-    eval_grid = (
-        planner.asgs_planner.grid
-        if planner.asgs_planner is not None
-        else ASGSGridManager(
-            bm,
-            base.camera,
-            base.vision,
-            nav,
-            grid_cfg=ASGSGridConfig(cell_size_m=2.5, min_valid_views=2, min_box_pixels=14.0),
-        )
+    eval_grid = ASGSGridManager(
+        bm, base.camera, base.vision, nav,
+        grid_cfg=ASGSGridConfig(cell_size_m=2.5, min_valid_views=2, min_box_pixels=14.0),
     )
     assessor = FrameQualityAssessor(base.camera, base.vision)
     w_img, h_img = 640, 480
@@ -108,7 +102,7 @@ def simulate_algorithm_on_field(
 
     target_hit_times: dict[int, int] = {idx: 0 for idx in range(len(box_targets))}
     target_found_at_dist: dict[int, float] = {}
-    false_positives = 0
+    edge = {i for i, pt in enumerate(box_targets) if not bm.is_inside_safe(pt.north_m, pt.east_m)}
     frame_idx = 0
 
     for tick in range(3000):
@@ -147,19 +141,10 @@ def simulate_algorithm_on_field(
                     frame_height=h_img,
                     current_pos=cur_pt,
                 )
-            else:
-                eval_grid.observe_frame(
-                    drone_north_m=n,
-                    drone_east_m=e,
-                    altitude_m=alt,
-                    roll_rad=0.0,
-                    pitch_rad=0.0,
-                    yaw_rad=yaw,
-                    timestamp_mono=sim_t,
-                    quality=qual,
-                    frame_width=w_img,
-                    frame_height=h_img,
-                )
+            eval_grid.observe_frame(
+                drone_north_m=n, drone_east_m=e, altitude_m=alt, roll_rad=0.0, pitch_rad=0.0,
+                yaw_rad=yaw, timestamp_mono=sim_t, quality=qual, frame_width=w_img, frame_height=h_img,
+            )
             planner.update_position(
                 cur_pt,
                 altitude_m=alt - base.vision.box_height_m,
@@ -250,7 +235,9 @@ def simulate_algorithm_on_field(
         "repeated_observations": gm["repeated_observations"],
         "targets_tested": len(box_targets),
         "missed_detections": missed,
-        "false_positives": false_positives,
+        "edge_targets": len(edge),
+        "edge_misses": len(edge.difference(target_found_at_dist)),
+        "p95_compute_ms": round(sorted(compute_times_ms)[math.ceil(.95*len(compute_times_ms))-1], 3),
         "valid_image_pct": gm["valid_image_pct"],
         "mean_compute_latency_ms": round(mean_lat_ms, 3),
         "simulated_duration_s": round(sim_t, 1),
@@ -259,7 +246,7 @@ def simulate_algorithm_on_field(
 
 def run_benchmark() -> dict[str, Any]:
     origin = GeoOrigin(17.2830574, 78.5529811)
-    rng = random.Random(2026)
+    rng = random.Random(426)
 
     fields: list[tuple[str, BoundaryDefinition]] = [
         ("Rectangle_30x22m", _make_rect_def(origin, 30.0, 22.0)),
@@ -279,6 +266,11 @@ def run_benchmark() -> dict[str, Any]:
             if bm.is_inside_outer(tn, te):
                 targets.append(LocalPointNE(round(tn, 2), round(te, 2)))
 
+        # Count blind spots between the flight inset and the outer boundary too.
+        while len(targets) < 12:
+            pt = LocalPointNE(rng.uniform(min_n, max_n), rng.uniform(min_e, max_e))
+            if -1.6 <= bm.signed_margin_distance_m(pt.north_m, pt.east_m) < 0:
+                targets.append(pt)
         field_rows: list[dict[str, Any]] = []
         for algo in ("lawnmower", "zigzag", "asgs"):
             field_rows.append(simulate_algorithm_on_field(algo, bdef, origin, box_targets=targets))
@@ -288,6 +280,7 @@ def run_benchmark() -> dict[str, Any]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Benchmark Lawnmower vs Zigzag vs ASGS in simulation.")
+    parser.add_argument("--csv", type=Path)
     parser.add_argument("--json", default=None, help="Optional JSON output path")
     args = parser.parse_args()
 
@@ -296,17 +289,24 @@ def main() -> int:
         print(f"\n=== {fname} ===")
         print(
             f"{'Algorithm':<12} {'Cov%':>6} {'SweepDist(m)':>13} {'FindBox(m)':>11} "
-            f"{'Repeats':>8} {'Missed':>7} {'FP':>4} {'ValidImg%':>10} {'Lat(ms)':>8} {'Dur(s)':>7}"
+            f"{'Repeats':>8} {'Missed':>7} {'Edge':>4} {'ValidImg%':>10} {'Lat(ms)':>8} {'Dur(s)':>7}"
         )
         print("-" * 96)
         for r in rows:
             print(
                 f"{r['algorithm']:<12} {r['reliable_coverage_pct']:>5.1f}% "
                 f"{r['full_sweep_distance_m']:>13.1f} {r['mean_distance_to_detect_box_m']:>11.1f} "
-                f"{r['repeated_observations']:>8d} {r['missed_detections']:>7d} {r['false_positives']:>4d} "
+                f"{r['repeated_observations']:>8d} {r['missed_detections']:>7d} {r['edge_misses']:>4d} "
                 f"{r['valid_image_pct']:>9.1f}% {r['mean_compute_latency_ms']:>8.3f} {r['simulated_duration_s']:>7.1f}"
             )
 
+    if args.csv:
+        args.csv.parent.mkdir(parents=True, exist_ok=True)
+        records = [dict(arena=name, **r) for name, rows in results.items() for r in rows]
+        with args.csv.open("w", newline="", encoding="utf8") as f:
+            writer = csv.DictWriter(f, fieldnames=records[0].keys())
+            writer.writeheader()
+            writer.writerows(records)
     if args.json:
         out_p = Path(args.json)
         out_p.parent.mkdir(parents=True, exist_ok=True)

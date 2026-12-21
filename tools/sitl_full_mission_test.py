@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import math
 import sys
 import tempfile
 import time
@@ -89,7 +90,11 @@ def _build_sitl_manager(
     btn = StartButtonListener(mis_cfg, simulate_only=True)
     fake_cam = mock.MagicMock()
     fake_cam.is_open = True
-    fake_cam.capture_full_res_still.return_value = CapturedFrame("sitl_still", time.monotonic(), 4056, 3040, "full_still")
+    def capture():
+        time.sleep(0.02)
+        return CapturedFrame("sitl_still", time.monotonic(), 4056, 3040, "full_still")
+
+    fake_cam.capture_full_res_still.side_effect = capture
     fake_qr = mock.MagicMock()
     idx = {"i": 0}
 
@@ -139,17 +144,21 @@ def run_sitl_scenarios(port: str, scenario: str = "all") -> dict[str, Any]:
 
     try:
         for sc in selected:
-            prepare_sitl_hover(conn, store, target_alt_m=4.5)
+            prepare_sitl_hover(conn, store, target_alt_m=4.5, gps_timeout_s=60)
             with tempfile.TemporaryDirectory() as tmp:
                 tmp_dir = Path(tmp)
                 payloads = ["42"] if sc == "happy_path" else (["BAD", "BAD", "42", "42"] if sc == "decoy_qr" else [None])
                 mgr, btn = _build_sitl_manager(conn, store, settings, payloads, tmp_dir)
-                for _ in range(5):
+                for _ in range(60):
+                    if mgr.state == MissionState.AWAIT_START and not mgr._start_blocker(store.get_snapshot()):
+                        break
                     mgr.step()
                     time.sleep(0.05)
                 btn.trigger_simulated_hold()
                 mgr.step()
 
+                if mgr.state != MissionState.SEARCHING:
+                    raise RuntimeError(f"SITL start blocked: {mgr.status_reason}")
                 if sc == "pilot_override":
                     set_sitl_mode(conn, store, "LOITER")
                     for _ in range(10):
@@ -158,7 +167,7 @@ def run_sitl_scenarios(port: str, scenario: str = "all") -> dict[str, Any]:
                         time.sleep(0.1)
                     set_sitl_mode(conn, store, "GUIDED")
                     mgr.step()
-                    outcomes.append({"scenario": sc, "passed": mgr.state == MissionState.EMERGENCY, "state": mgr.state.value})
+                    outcomes.append({"scenario": sc, "passed": mgr.state == MissionState.EMERGENCY and mgr._movement.emergency_latched, "state": mgr.state.value, "reason": mgr.status_reason})
                 elif sc == "gps_loss":
                     set_sitl_param(conn, "SIM_GPS1_ENABLE", 0)
                     set_sitl_param(conn, "SIM_GPS_DISABLE", 1)
@@ -168,7 +177,7 @@ def run_sitl_scenarios(port: str, scenario: str = "all") -> dict[str, Any]:
                         time.sleep(0.1)
                     set_sitl_param(conn, "SIM_GPS1_ENABLE", 1)
                     set_sitl_param(conn, "SIM_GPS_DISABLE", 0)
-                    outcomes.append({"scenario": sc, "passed": mgr.state == MissionState.FAILSAFE, "state": mgr.state.value})
+                    outcomes.append({"scenario": sc, "passed": mgr.state == MissionState.FAILSAFE, "state": mgr.state.value, "reason": mgr.status_reason})
                 elif sc == "low_battery":
                     set_sitl_param(conn, "SIM_BATT_VOLTAGE", 9.0)
                     deadline = time.monotonic() + 8.0
@@ -176,34 +185,60 @@ def run_sitl_scenarios(port: str, scenario: str = "all") -> dict[str, Any]:
                         mgr.step()
                         time.sleep(0.1)
                     set_sitl_param(conn, "SIM_BATT_VOLTAGE", 12.4)
-                    outcomes.append({"scenario": sc, "passed": mgr.state == MissionState.FAILSAFE, "state": mgr.state.value})
+                    outcomes.append({"scenario": sc, "passed": mgr.state == MissionState.FAILSAFE, "state": mgr.state.value, "reason": mgr.status_reason})
                 elif sc == "fence_edge":
-                    assert mgr._boundary is not None
-                    out = mgr._movement.command_velocity(3.0, 0.0, 0.0)
-                    outcomes.append({"scenario": sc, "passed": not out.emergency_latched, "state": mgr.state.value})
+                    # Probe a synthetic position near the inset without moving the simulated aircraft.
+                    bm = mgr._boundary
+                    snap = store.get_snapshot()
+                    edge = dataclasses.replace(snap.position, north_m=bm.local_center.north_m + bm.safe_radius_m - .5,
+                                               east_m=bm.local_center.east_m)
+                    probe = dataclasses.replace(snap, position=edge, attitude=dataclasses.replace(snap.attitude, yaw_rad=0))
+                    safe, why = mgr._movement._passes_boundary_check(3.0, 0.0, probe)
+                    outcomes.append({"scenario": sc, "passed": not safe, "reason": why, "state": mgr.state.value})
                 else:
-                    # Inject synthetic confirmed box detection 4m ahead while SITL hovers in GUIDED
+                    # Hold the synthetic box fixed in the local frame. Feed fresh observations at 10 Hz.
+                    origin = store.get_snapshot().position
+                    target_n, target_e = origin.north_m + 4.25, origin.east_m
                     cand = BoxCandidate((290, 210, 60, 60), (320.0, 240.0), 0.95, "sitl_synth")
-                    mgr._vision_queue.put(
-                        VisionDetectionEvent(
-                            timestamp_mono=time.monotonic(),
-                            box_state=ConfirmedBoxResult(True, 3, 5, True, cand),
-                            ground_offset=GroundOffsetEstimate(4.5, 0.0, 4.5, 4.5, north_m=4.5, east_m=0.0),
-                            frame_width=640,
-                            frame_height=480,
-                        )
-                    )
-                    deadline = time.monotonic() + 35.0
+                    deadline = time.monotonic() + 75
+                    step_ms = []
                     while time.monotonic() < deadline:
+                        if mgr.state in {MissionState.SEARCHING, MissionState.BOX_DETECTED, MissionState.TARGET_ALIGNMENT}:
+                            pos = store.get_snapshot().position
+                            if sc == "decoy_qr" and mgr.state == MissionState.SEARCHING and mgr._mission_bursts:
+                                target_n = origin.north_m + 5.5
+                            dn, de = target_n - pos.north_m, target_e - pos.east_m
+                            mgr._vision_queue.put_nowait(VisionDetectionEvent(
+                                time.monotonic(), ConfirmedBoxResult(True, 3, 5, True, cand),
+                                GroundOffsetEstimate(dn, de, math.hypot(dn, de), pos.relative_alt_m,
+                                                     north_m=dn, east_m=de), 640, 480, box_ne=(target_n, target_e),
+                            ))
+                        start = time.perf_counter()
                         st = mgr.step()
-                        if st == MissionState.RETURN_OR_LAND and mgr._land_requested:
+                        step_ms.append((time.perf_counter() - start)*1000)
+                        if mgr._land_requested or st in (MissionState.FAILSAFE, MissionState.EMERGENCY):
                             break
-                        time.sleep(0.1)
-                    passed = mgr.state == MissionState.RETURN_OR_LAND
-                    if sc == "happy_path":
-                        saved = mgr.wait_for_evidence()
-                        passed = passed and saved is not None and saved.two_digit_code == "42"
-                    outcomes.append({"scenario": sc, "passed": passed, "state": mgr.state.value})
+                        time.sleep(max(0, .1 - step_ms[-1]/1000))
+                    saved = mgr.wait_for_evidence()
+                    recovery = mgr.state == MissionState.RETURN_OR_LAND and mgr._land_requested
+                    if recovery:
+                        end = time.monotonic() + 25
+                        while time.monotonic() < end and store.get_snapshot().heartbeat.armed:
+                            time.sleep(.2)
+                    final = store.get_snapshot()
+                    error = math.hypot(final.position.north_m-origin.north_m, final.position.east_m-origin.east_m)
+                    landed = recovery and not final.heartbeat.armed and error <= settings.navigation.waypoint_acceptance_radius_m
+                    if sc == "unread_alt_heading":
+                        passed = landed and not saved and "unreadable" in mgr.status_reason.lower()
+                    else:
+                        passed = landed and saved is not None and saved.two_digit_code == "42"
+                        if sc == "decoy_qr":
+                            passed = passed and any("payload rejected" in t.reason for t in mgr.transitions)
+                    outcomes.append(dict(scenario=sc, passed=passed, state=mgr.state.value, reason=mgr.status_reason,
+                                         landed=landed, landing_error_m=round(error, 3), bursts=mgr._mission_bursts,
+                                         p95_step_ms=round(sorted(step_ms)[math.ceil(.95*len(step_ms))-1], 3),
+                                         over_100ms=sum(ms > 100 for ms in step_ms),
+                                         transitions=[t.to_state.value for t in mgr.transitions]))
     finally:
         svc.stop()
         conn.close()

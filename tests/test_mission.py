@@ -211,13 +211,11 @@ class MissionManagerStateMachineTest(unittest.TestCase):
         self.fake_cam = mock.MagicMock()
         self.fake_cam.is_open = True
         self.fake_cam.is_streaming = False
-        self.fake_cam.capture_full_res_still.return_value = CapturedFrame(
-            image="fake_still_image",
-            timestamp_mono=10.0,
-            width=4056,
-            height=3040,
-            stream_mode="full_still",
-        )
+        def capture():
+            time.sleep(0.02)  # Each exposure advances even a 15.6 ms Windows monotonic clock.
+            return CapturedFrame("fake_still_image", time.monotonic(), 4056, 3040, "full_still")
+
+        self.fake_cam.capture_full_res_still.side_effect = capture
         self.fake_qr_scanner = mock.MagicMock()
         self.fake_qr_scanner.scan_roi.return_value = QRDecodeResult(
             payload="COMP:42",
@@ -371,6 +369,7 @@ class MissionManagerStateMachineTest(unittest.TestCase):
             self._push_telem(mode="LOITER", armed=True, alt_m=5.0)
             self.assertEqual(mgr.step(), MissionState.EMERGENCY)
 
+            self.assertEqual(mgr.get_gcs_snapshot()["flight_metrics"]["stop_source"], "MODE_CHANGE_OR_PILOT_TAKEOVER")
             # Switching back to GUIDED must NOT resume autonomous flight
             self._push_telem(mode="GUIDED", armed=True, alt_m=5.0)
             self.assertEqual(mgr.step(), MissionState.EMERGENCY)
@@ -504,11 +503,15 @@ class MissionManagerStateMachineTest(unittest.TestCase):
             time.sleep(0.08)
             self.assertEqual(mgr.step(), MissionState.TARGET_ALIGNMENT)
 
-            # Live preview decodes valid competition QR while approaching -> immediate QR_SCANNING -> RESULT_VALIDATION
-            mgr._live_preview_qr = QRDecodeResult(payload="COMP:42", decoder="pyzbar", variant="gray", bbox=(10, 10, 40, 40))
-            mgr._live_preview_qr_code = "42"
+            # A different preview hint starts a scan, but mission captures alone decide the code.
+            mgr._live_preview_qr = QRDecodeResult(payload="COMP:07", decoder="pyzbar", variant="gray", bbox=(10, 10, 40, 40))
+            mgr._live_preview_qr_code = "07"
             mgr._live_preview_qr_mono = time.monotonic()
             self.assertEqual(mgr.step(), MissionState.QR_SCANNING)
+            self.assertTrue(mgr._qr_queue.empty())
+            self.assertEqual(mgr.step(), MissionState.QR_SCANNING)
+            mgr._qr_thread.join(timeout=2)
+            self.assertEqual(self.fake_cam.capture_full_res_still.call_count, 2)
             self.assertEqual(mgr.step(), MissionState.RESULT_VALIDATION)
             self.assertEqual(mgr.step(), MissionState.MISSION_COMPLETE)
             mgr.wait_for_evidence()
@@ -551,12 +554,12 @@ class MissionManagerStateMachineTest(unittest.TestCase):
                 mission=dataclasses.replace(mgr._settings.mission, qr_scan_altitude_m=None),
             )
             # First two step hovers (5.0m & 4.0m) are unreadable (None), 3.0m decodes COMP:42
-            # (Each unreadable frame invokes scan_roi + scan_frame = 2 calls -> 4 calls per 2-frame hover)
+            # Each capture is scoped to the box, so two misses per hover.
             scan_calls = {"n": 0}
 
             def _step_decode(*_args, **_kwargs):
                 scan_calls["n"] += 1
-                if scan_calls["n"] <= 8:
+                if scan_calls["n"] <= 4:
                     return None
                 return QRDecodeResult(
                     payload="COMP:42",

@@ -20,8 +20,10 @@ import logging
 import math
 import time
 from collections import Counter, deque
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Sequence, Iterator
 
 try:
     import cv2
@@ -48,6 +50,35 @@ except (ImportError, OSError):  # optional native zbar library may be missing
 from core.config_loader import CameraConfig, VisionConfig
 
 LOGGER = logging.getLogger(__name__)
+
+
+@dataclass
+class DecodeTrace:
+    """Per-call budget shared by nested ROI fallbacks, isolated from preview threads."""
+
+    deadline: float
+    attempts: list[dict] = field(default_factory=list)
+    conflict: bool = False
+    expired: bool = False
+    warped: Any = None
+    quad: Any = None
+
+    def stopped(self) -> bool:
+        self.expired |= time.perf_counter() >= self.deadline
+        return self.expired or self.conflict
+
+
+_trace: ContextVar[DecodeTrace | None] = ContextVar("qr_trace", default=None)
+
+
+@contextmanager
+def trace_decode(budget_ms: float = 350):
+    trace = DecodeTrace(time.perf_counter() + budget_ms / 1000)
+    token = _trace.set(trace)
+    try:
+        yield trace
+    finally:
+        _trace.reset(token)
 
 
 class QRScannerError(Exception):
@@ -236,6 +267,9 @@ def deskew_box_top_qr(image: Any, out_size: int = 360) -> Any | None:
         borderMode=cv2.BORDER_CONSTANT,
         borderValue=255,
     )
+    trace = _trace.get()
+    if trace is not None:
+        trace.warped, trace.quad = warped, ordered.tolist()
     return warped
 
 
@@ -352,24 +386,28 @@ def build_image_variants(
     config: VisionConfig,
 ) -> list[tuple[str, Any, float]]:
     """Build ordered ``(variant_name, gray_image, scale_factor)`` candidates for QR decoding."""
+    return list(_iter_variants(image, config))
+
+
+def _iter_variants(image: Any, config: VisionConfig) -> Iterator[tuple[str, Any, float]]:
+    """Defer expensive preprocessing until the original grayscale actually fails."""
     gray = _to_grayscale(image)
-    variants: list[tuple[str, Any, float]] = [("gray", gray, 1.0)]
+    yield "gray", gray, 1.0
 
     clahe = cv2.createCLAHE(
         clipLimit=float(config.qr_clahe_clip_limit),
         tileGridSize=tuple(config.qr_clahe_tile_grid_size),
     )
-    variants.append(("clahe", clahe.apply(gray), 1.0))
+    yield "clahe", clahe.apply(gray), 1.0
 
     h, w = int(gray.shape[0]), int(gray.shape[1])
     scale = float(config.qr_upscale_factor)
     if scale > 1.0 and max(h, w) <= int(config.qr_max_upscale_dim):
         upscaled = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
-        variants.append(("upscale", upscaled, scale))
+        yield "upscale", upscaled, scale
 
     _, otsu = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    variants.append(("otsu", otsu, 1.0))
-    return variants
+    yield "otsu", otsu, 1.0
 
 
 def _scale_bbox(
@@ -415,8 +453,9 @@ class QRScanner:
         zxing_decoder: Callable[[Any], list[tuple[str, tuple[int, int, int, int] | None, list[tuple[int, int]]]]] | None = None,
     ) -> None:
         self._config = config
-        self._variant_builder = variant_builder or build_image_variants
+        self._variant_builder = variant_builder or _iter_variants
         self._has_custom_zxing = zxing_decoder is not None
+        self._has_zbar = pyzbar is not None or pyzbar_decoder is not None
         self._zxing_decoder = zxing_decoder or self._default_zxing_decode
         self._pyzbar_decoder = pyzbar_decoder or self._default_pyzbar_decode
         self._opencv_decoder = opencv_decoder or self._default_opencv_decode
@@ -443,7 +482,7 @@ class QRScanner:
 
         results: list[tuple[str, tuple[int, int, int, int] | None, list[tuple[int, int]]]] = []
         for item in items:
-            text = str(getattr(item, "text", "") or "").strip()
+            text = str(getattr(item, "text", "") or "")
             if not text:
                 continue
             pos = getattr(item, "position", None)
@@ -469,7 +508,7 @@ class QRScanner:
         results: list[tuple[str, tuple[int, int, int, int] | None, list[tuple[int, int]]]] = []
         for item in decoded_items:
             raw_bytes = getattr(item, "data", b"")
-            text = raw_bytes.decode("utf-8", errors="replace").strip() if isinstance(raw_bytes, bytes) else str(raw_bytes).strip()
+            text = raw_bytes.decode("utf-8", errors="replace") if isinstance(raw_bytes, bytes) else str(raw_bytes)
             if not text:
                 continue
             rect = getattr(item, "rect", None)
@@ -507,10 +546,7 @@ class QRScanner:
                 cv_img = cv2.resize(img, None, fx=cv_scale, fy=cv_scale, interpolation=cv2.INTER_AREA)
 
         text, pts, _ = detector.detectAndDecode(cv_img)
-        cleaned = str(text).strip() if text else ""
-        if not cleaned:
-            return []
-
+        cleaned = str(text) if text else ""
         poly: list[tuple[int, int]] = []
         if pts is not None and len(pts) > 0:
             pts_2d = pts[0] if getattr(pts, "ndim", 2) == 3 else pts
@@ -518,6 +554,11 @@ class QRScanner:
                 (int(round(pt[0] / cv_scale)), int(round(pt[1] / cv_scale)))
                 for pt in pts_2d
             ]
+        if not cleaned:
+            trace = _trace.get()
+            if trace is not None and poly:
+                trace.quad = poly
+            return []
         return [(cleaned, _polygon_to_bbox(poly), poly)]
 
     def _recover_crop(self, crop: Any) -> QRDecodeResult | None:
@@ -576,10 +617,15 @@ class QRScanner:
             if compute_blur_score(crop) < float(min_sharpness):
                 return None
 
+        trace = _trace.get()
         res = self.scan_frame(crop, fast_preview=fast_preview)
+        if trace and trace.stopped():
+            return None
         if res is None and not fast_preview and cv2 is not None and hasattr(crop, "dtype"):
             res = self._recover_crop(crop)
         if res is None and not fast_preview and cv2 is not None and hasattr(crop, "dtype"):
+            if trace and trace.stopped():
+                return None
             warped = deskew_box_top_qr(crop)
             if warped is not None:
                 w_res = self.scan_frame(warped)
@@ -597,6 +643,8 @@ class QRScanner:
             crop_h, crop_w = int(crop.shape[0]), int(crop.shape[1])
             if 16 <= crop_h <= 1200 and 16 <= crop_w <= 1200:
                 for fx, fy, tag in ((1.0, 2.0, "stretch_y"), (1.7, 1.0, "stretch_x")):
+                    if trace and trace.stopped():
+                        return None
                     stretched = cv2.resize(crop, None, fx=fx, fy=fy, interpolation=cv2.INTER_CUBIC)
                     s_res = self.scan_frame(stretched)
                     if s_res is not None:
@@ -644,12 +692,15 @@ class QRScanner:
         When ``fast_preview=True``, decodes raw grayscale only to keep Raspberry Pi CPU low (~10 ms).
         """
         started = time.monotonic()
+        trace = _trace.get()
+        if trace and trace.stopped():
+            return None
         if fast_preview:
             variants = [("gray", _to_grayscale(image), 1.0)]
             fast_list: list[tuple[str, Callable[[Any], list[tuple[str, tuple[int, int, int, int] | None, list[tuple[int, int]]]]]]] = []
             if zxingcpp is not None or self._has_custom_zxing:
                 fast_list.append(("zxingcpp", self._zxing_decoder))
-            if pyzbar is not None:
+            if self._has_zbar:
                 fast_list.append(("pyzbar", self._pyzbar_decoder))
             if not fast_list or max(variants[0][1].shape[:2]) <= 640:
                 fast_list.append(("opencv", self._opencv_decoder))
@@ -664,11 +715,32 @@ class QRScanner:
 
         for variant_name, variant_img, scale in variants:
             for decoder_name, decoder_fn in decoders:
+                if trace and trace.stopped():
+                    return None
+                if decoder_name == "pyzbar" and not self._has_zbar:
+                    continue
+                if decoder_name == "zxingcpp" and zxingcpp is None and not self._has_custom_zxing:
+                    continue
+                then = time.perf_counter()
+                error = None
                 try:
                     candidates = decoder_fn(variant_img)
                 except Exception as exc:
                     LOGGER.debug("Decoder %s failed on variant %s: %s", decoder_name, variant_name, exc)
-                    continue
+                    error, candidates = type(exc).__name__, []
+
+                if trace is not None:
+                    trace.attempts.append(dict(
+                        decoder=decoder_name, variant=variant_name, error=error,
+                        ms=round((time.perf_counter() - then) * 1000, 3),
+                        texts=[item[0] for item in candidates],
+                        corners=[_scale_polygon(item[2], scale) for item in candidates],
+                    ))
+                    trace.conflict |= len({item[0] for item in candidates}) > 1
+                    if trace.stopped():
+                        return None
+                elif len({item[0] for item in candidates}) > 1:
+                    return None
 
                 if candidates:
                     payload, bbox, poly = candidates[0]

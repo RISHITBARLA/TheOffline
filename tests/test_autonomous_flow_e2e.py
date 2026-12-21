@@ -136,7 +136,11 @@ class AutonomousFlowE2ETest(unittest.TestCase):
         btn = StartButtonListener(self.mis_cfg, simulate_only=True)
         fake_cam = mock.MagicMock()
         fake_cam.is_open = True
-        fake_cam.capture_full_res_still.return_value = CapturedFrame("e2e_still", 10.0, 4056, 3040, "full_still")
+        def capture():
+            time.sleep(0.02)
+            return CapturedFrame("e2e_still", time.monotonic(), 4056, 3040, "full_still")
+
+        fake_cam.capture_full_res_still.side_effect = capture
         fake_qr = mock.MagicMock()
         if scan_fn is not None:
             fake_qr.scan_roi.side_effect = scan_fn
