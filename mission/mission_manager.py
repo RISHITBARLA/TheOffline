@@ -60,8 +60,9 @@ from mission.qr_payload_parser import (
     extract_two_digit_code,
 )
 from mission import qr_trial
-from mission.qr_evidence import Burst, MAX_BURST_S, TraceWriter
-from vision.qr_geometry import Stream, short_edge
+from mission.qr_evidence import Burst, MAX_BURST_S, TraceWriter, pixel_fingerprint
+from core.camera_geometry import axis_range, effective_depression
+from vision.qr_geometry import short_edge, stream_pair
 from mission.result_logger import ResultLogger, SavedMissionResult, atomic_write_bytes
 from mission.start_button import StartButtonListener
 from mission.status_indicator import StatusIndicator
@@ -276,6 +277,7 @@ class MissionManager:
         self._last_box_seen_mono: float = 0.0
         self._last_ground_offset: GroundOffsetEstimate | None = None
         self._last_box_bbox: tuple[int, int, int, int] | None = None
+        self._last_box_sensor_crop = None
         self._last_box_state: Any = None
         self._last_plan_status: SearchPlanStatus | None = None
         self._target_box_ne: LocalPointNE | None = None
@@ -303,6 +305,7 @@ class MissionManager:
         self._qr_alt_heading_tried: bool = False
         self._step_move_start_mono: float | None = None
         self._qr_attempt_log: deque[dict[str, Any]] = deque(maxlen=60)
+        self._qr_image_info = None
         self._pending_qr_event: QrScanCompletedEvent | None = None
         self._saved_result: SavedMissionResult | None = None
         self._result_thread: threading.Thread | None = None
@@ -375,6 +378,7 @@ class MissionManager:
             self._state = target
         if target == MissionState.QR_SCANNING:
             self._scan_epoch += 1
+            self._qr_image_info = None
             self._pending_qr_event = None
             _latest_from_queue(self._qr_queue)
         if target == MissionState.EMERGENCY:
@@ -867,7 +871,12 @@ class MissionManager:
                     "search_algorithm": search_algo,
                 }
             )
-            settings_raw.setdefault("vision", {})["camera_pitch_deg"] = round(cam_pitch_deg, 2)
+            mount_config = settings_raw.setdefault("vision", {})
+            if "camera_depression_deg" in mount_config and cam_pitch_deg >= 0:
+                mount_config["camera_depression_deg"] = round(90 - cam_pitch_deg, 2)
+            else:
+                mount_config.pop("camera_depression_deg", None)
+                mount_config["camera_pitch_deg"] = round(cam_pitch_deg, 2)
             settings_raw.setdefault("mission", {})["qr_scan_altitude_m"] = (
                 None if qr_alt is None else round(qr_alt, 3)
             )
@@ -1217,6 +1226,22 @@ class MissionManager:
         )
 
         launch = self._launch.status(snap)
+        vision = self._settings.vision
+        tilt = vision.camera_pitch_deg
+        effective = None
+        if att and 0 <= snap.captured_mono - att.timestamp_mono <= qr_trial.MAX_POSE_AGE_S:
+            angles = (att.roll_rad, att.pitch_rad, att.yaw_rad)
+            if all(map(math.isfinite, angles)):
+                effective = round(effective_depression(tilt, vision.camera_yaw_offset_deg, angles), 2)
+        last_image = self._last_processed_frame_mono
+        image_info = self._qr_image_info
+        if self._state == MissionState.QR_SCANNING and image_info:
+            last_image = image_info["capture_s"]
+        attempts = self._settings.mission.qr_max_scan_attempts
+        if self._staged_approach:
+            remaining = (1 if self._trial else attempts) - self._level_retries
+        else:
+            remaining = attempts - self._qr_attempts
         return {
             "timestamp_mono": snap.captured_mono,
             "launch": launch,
@@ -1382,6 +1407,12 @@ class MissionManager:
                 "statustext_recent": list(statustexts),
             },
             "vision": {
+                "depression_deg": vision.camera_depression_deg,
+                "tilt_from_nadir_deg": tilt,
+                "effective_depression_deg": effective,
+                "calibration_id": self._calibration_id,
+                "image_age_s": round(snap.captured_mono-last_image, 3) if last_image is not None else None,
+                "distance_uncertainty_m": None,
                 "box_confirmed": bool(box_state and box_state.confirmed),
                 "box_coord_locked": box_coord_locked,
                 "target_visible": bool(box_coord_locked and
@@ -1412,6 +1443,9 @@ class MissionManager:
                 ),
             },
             "qr": {
+                "image": image_info,
+                "candidate_confidence": None,  # current decoders do not supply a probability
+                "remaining_here": max(0, remaining - int(self._qr_scan_in_progress)) if box_coord_locked else 0,
                 "decoded_text": self._decoded_qr_text,
                 "two_digit_code": self._decoded_two_digit,
                 "saved_result_id": self._saved_result.result_id if self._saved_result else None,
@@ -2102,13 +2136,13 @@ class MissionManager:
         approach_yaw_rad: float,
         target_alt_m: float,
     ) -> LocalPointNE:
-        """Compute close QR viewing coordinate accounting for fixed forward camera pitch (e.g. 45 deg)."""
+        """Compute close QR viewing coordinate accounting for fixed forward camera pitch from nadir."""
         pitch_deg = self._settings.vision.camera_pitch_deg
         if abs(pitch_deg) <= 1.0:
             return box_ne
         if self._staged_approach:
             target_alt_m -= self._settings.vision.box_height_m
-        standoff_m = max(0.0, min(12.0, target_alt_m * math.tan(math.radians(abs(pitch_deg)))))
+        standoff_m = min(12.0, axis_range(target_alt_m, abs(pitch_deg))) if target_alt_m > 0 else 0.0
         sign = -1.0 if pitch_deg > 0.0 else 1.0
         cos_y = math.cos(approach_yaw_rad)
         sin_y = math.sin(approach_yaw_rad)
@@ -2223,6 +2257,7 @@ class MissionManager:
         self._last_box_seen_mono = event.timestamp_mono
         self._last_ground_offset = event.ground_offset
         self._last_box_bbox = state.candidate.a3_sheet_bbox or state.candidate.bbox
+        self._last_box_sensor_crop = event.sensor_crop
         with self._nav_lock:
             if not self._trial and self._target_box_ne is not None:
                 # Smooth only fresh observations of the original stationary box.
@@ -2438,6 +2473,7 @@ class MissionManager:
             self._last_ground_offset = vision_evt.ground_offset
             cand = vision_evt.box_state.candidate
             self._last_box_bbox = (cand.a3_sheet_bbox or cand.bbox) if cand else None
+            self._last_box_sensor_crop = vision_evt.sensor_crop
             locked = self._lock_or_refine_box_target(snap, vision_evt.ground_offset, now_mono, initial_lock=True)
             self._movement.hold_position()
             if not locked and vision_evt.ground_offset is not None:
@@ -2593,6 +2629,7 @@ class MissionManager:
             self._last_ground_offset = vision_evt.ground_offset
             cand = vision_evt.box_state.candidate
             self._last_box_bbox = (cand.a3_sheet_bbox or cand.bbox) if cand else self._last_box_bbox
+            self._last_box_sensor_crop = vision_evt.sensor_crop
             self._lock_or_refine_box_target(snap, vision_evt.ground_offset, now_mono, initial_lock=not self._box_coord_locked)
 
         if not self._box_coord_locked and (now_mono - self._last_box_seen_mono) > self._settings.mission.box_lost_timeout_s:
@@ -2759,6 +2796,7 @@ class MissionManager:
             self._last_ground_offset = vision_evt.ground_offset
             cand = vision_evt.box_state.candidate
             self._last_box_bbox = (cand.a3_sheet_bbox or cand.bbox) if cand else self._last_box_bbox
+            self._last_box_sensor_crop = vision_evt.sensor_crop
             self._lock_or_refine_box_target(snap, vision_evt.ground_offset, now_mono, initial_lock=not self._box_coord_locked)
 
         if isinstance(self._camera, FastCamera) and self._last_box_bbox is not None:
@@ -2842,7 +2880,7 @@ class MissionManager:
             vx = vn * cos_y + ve * sin_y
             vy = -vn * sin_y + ve * cos_y
 
-            # Keep forward-pitched (45 deg) camera aimed straight at the locked box during approach
+            # Keep forward-pitched camera aimed straight at the locked box during approach
             yaw_rate = 0.0
             use_yaw = False
             if abs(self._settings.vision.camera_pitch_deg) > 1.0:
@@ -2950,7 +2988,7 @@ class MissionManager:
             self._trial_return("Insufficient QR agreement.")
             return
 
-        # Unreadable QR is NOT a decoy: step down cleanly with closer 45-deg standoff, stopping on first valid consensus
+        # Unreadable QR is NOT a decoy: step down cleanly with closer standoff, stopping on first valid consensus
         self._qr_attempts += 1
         if self._planner is not None and self._planner.asgs_planner is not None and self._target_box_ne is not None:
             self._planner.asgs_planner.grid.mark_qr_status(
@@ -3401,6 +3439,9 @@ class MissionManager:
                         if offset is not None
                         else None
                     )
+                    principal = None
+                    if self._camera_calibration:
+                        principal = self._camera_calibration.scaled_intrinsics(frame.width, frame.height)[2:]
                     frame_pkt = RecordedFrameData(
                         image=frame.image,
                         timestamp_mono=frame.timestamp_mono,
@@ -3409,7 +3450,10 @@ class MissionManager:
                         battery_v=bat.voltage_v if bat else None,
                         battery_pct=bat.remaining_pct if bat else None,
                         box_state=self._last_box_state,
-                        qr_result=self._live_preview_qr,
+                        qr_result=(self._live_preview_qr if 0 <= now_m-self._live_preview_qr_mono
+                                   <= qr_trial.MAX_IMAGE_AGE_S else None),
+                        optical_center=principal,
+                        usable_ratio=self._settings.navigation.footprint_usable_ratio,
                         decoded_qr_text=self._decoded_qr_text,
                         two_digit_code=self._decoded_two_digit,
                         coverage=self._cached_cov_snap,
@@ -3587,6 +3631,7 @@ class MissionManager:
                     box_ne=box_ne,
                     footprint_ne=self._frame_footprint(frame, snap) if self._state == MissionState.SEARCHING else (),
                     frame_quality=fqual,
+                    sensor_crop=frame.metadata.get("ScalerCrop"),
                 )
                 if self._vision_queue.full():
                     self._dropped_vision_frames += 1
@@ -3636,6 +3681,7 @@ class MissionManager:
                 self._last_qr_preview_scan_mono = now_m
                 self._preview_scans += 1
                 live_qr: Any = None
+                preview_time = frame.timestamp_mono
                 box_state = self._last_box_state
                 if box_state is not None and box_state.candidate is not None:
                     roi_box = box_state.candidate.a3_sheet_bbox or box_state.candidate.bbox
@@ -3649,23 +3695,20 @@ class MissionManager:
                                     else self._qr_scanner.scan_frame(main_crop)
                                 )
                                 if isinstance(cand_qr, QRDecodeResult):
-                                    sx = float(frame.width) / float(frame.main_size[0])
-                                    sy = float(frame.height) / float(frame.main_size[1])
+                                    src, dst = stream_pair(
+                                        frame.main_size, (frame.width, frame.height),
+                                        (frame.main_metadata or {}).get("ScalerCrop"),
+                                        frame.metadata.get("ScalerCrop"))
                                     mx, my, _, _ = main_xywh
-                                    shifted_bbox = (
-                                        (
-                                            int(round((cand_qr.bbox[0] + mx) * sx)),
-                                            int(round((cand_qr.bbox[1] + my) * sy)),
-                                            max(1, int(round(cand_qr.bbox[2] * sx))),
-                                            max(1, int(round(cand_qr.bbox[3] * sy))),
-                                        )
-                                        if cand_qr.bbox is not None
-                                        else None
-                                    )
+                                    shifted_bbox = None
+                                    if cand_qr.bbox:
+                                        x, y, w, h = cand_qr.bbox
+                                        shifted_bbox = src.map_box(dst, (x+mx, y+my, w, h))
                                     shifted_poly = [
-                                        (int(round((px + mx) * sx)), int(round((py + my) * sy)))
-                                        for px, py in cand_qr.polygon
+                                        tuple(map(round, src.map_point(dst, x+mx, y+my)))
+                                        for x, y in cand_qr.polygon
                                     ]
+                                    preview_time = frame.main_y_timestamp_mono or preview_time
                                     live_qr = QRDecodeResult(
                                         payload=cand_qr.payload,
                                         decoder=cand_qr.decoder,
@@ -3695,11 +3738,20 @@ class MissionManager:
                         if is_real_scanner
                         else self._qr_scanner.scan_frame(scan_src)
                     )
+                    if isinstance(live_qr, QRDecodeResult) and scan_src is not frame.image and frame.main_size:
+                        # Unlike the ROI path, full Y preview coordinates were still in main pixels.
+                        preview_time = frame.main_y_timestamp_mono or preview_time
+                        src, dst = stream_pair(frame.main_size, (frame.width, frame.height),
+                                               (frame.main_metadata or {}).get("ScalerCrop"),
+                                               frame.metadata.get("ScalerCrop"))
+                        live_qr = dataclasses.replace(live_qr,
+                            bbox=src.map_box(dst, live_qr.bbox) if live_qr.bbox else None,
+                            polygon=[tuple(map(round, src.map_point(dst, *p))) for p in live_qr.polygon])
 
                 if isinstance(live_qr, QRDecodeResult):
                     self._live_preview_qr = live_qr
                     self._live_preview_qr_image = frame.image
-                    self._live_preview_qr_mono = frame.timestamp_mono
+                    self._live_preview_qr_mono = preview_time
                     rule_now = self._qr_rule
                     if rule_now.regex:
                         try:
@@ -3779,7 +3831,7 @@ class MissionManager:
                     or not 0 <= now - ts <= qr_trial.MAX_IMAGE_AGE_S):
                 continue
             seen.add(ts)
-            crop, bounds = crop_main_y(frame, bbox, pad_ratio=.25)
+            crop, bounds = crop_main_y(frame, bbox, pad_ratio=.25, source_crop=self._last_box_sensor_crop)
             if crop is None:
                 self._qr_reason = "ROI_CLIPPED"
                 continue
@@ -3871,8 +3923,7 @@ class MissionManager:
                             self._qr_reason = "STALE_FRAME"
                             continue
                         last = ts
-                        source = Stream(low, (0, 0, 1, 1))
-                        target = Stream(size, source.crop)
+                        source, target = stream_pair(low, size, self._last_box_sensor_crop, metadata.get("ScalerCrop"))
                         box = source.map_box(target, box_bbox_lores)
                         if not box:
                             self._qr_reason = "ROI_CLIPPED"
@@ -3904,9 +3955,20 @@ class MissionManager:
                         else:
                             miss = ("NO_CONSENSUS" if trace.conflict else
                                     "DECODE_FAILED" if trace.quad or trace.expired else "NO_QR_CORNERS")
-                            burst.vote(res, miss)
+                            burst.vote(res, miss, fingerprint=pixel_fingerprint(image) if res else None)
                             self._qr_reason = burst.reason
+                            if self._qr_reason == "STALE_FRAME":
+                                self._stale_frames += 1
                         ppm = compute_effective_ppm(slant, cfg.qr_size_m, cfg.qr_default_modules, size[0], cam.hfov_deg)
+                        if bounds:
+                            x0, y0, cw, ch = bounds
+                        self._qr_image_info = dict(
+                            capture_s=ts, size=size, crop_size=(cw, ch) if bounds else None,
+                            crop_sharpness=round(sharp, 1),
+                            symbol_size=res.bbox[2:] if res and res.bbox and res.polygon else None,
+                            decoder=res.decoder if res else None, stream=stream,
+                            touches_edge=bool(bounds and (
+                                x0 <= 0 or y0 <= 0 or x0+cw >= size[0] or y0+ch >= size[1])))
                         self._record_qr_attempt(
                             alt_m=scan_alt_m, slant_m=slant, ppm=ppm, blur_score=sharp, stream_label=stream,
                             res=res, outcome="blurred" if blurred else "decoded" if res else "unreadable",
@@ -3923,6 +3985,7 @@ class MissionManager:
                                 captured_alt_m=self._current_alt_m(capture_pose),
                                 sensor_timestamp_ns=metadata.get("SensorTimestamp"),
                                 stream=stream, size=size, lores_size=low, sensor_crop=metadata.get("ScalerCrop"),
+                                lores_crop=self._last_box_sensor_crop, lores_box=box_bbox_lores,
                                 calibration_id=self._calibration_id, exposure_us=metadata.get("ExposureTime"),
                                 gain=metadata.get("AnalogueGain"), switch_ms=switch_ms, box=box, crop=bounds,
                                 attitude_rad=[att.roll_rad, att.pitch_rad, att.yaw_rad] if att else None,

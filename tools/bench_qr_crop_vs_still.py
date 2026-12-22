@@ -30,6 +30,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from core.camera_geometry import top_scale  # noqa: E402
 from core.config_loader import load_settings  # noqa: E402
 from vision.box_detection import create_box_detector, load_camera_calibration  # noqa: E402
 from vision.camera import CapturedFrame  # noqa: E402
@@ -230,13 +231,23 @@ def run_qr_crop_vs_still_benchmark(
         slant_m, settings.vision.qr_size_m, settings.vision.qr_default_modules, still_w, settings.camera.hfov_deg
     )
 
+    def short_ppm(w, h):
+        cam, vision = settings.camera, settings.vision
+        height = altitude_m - vision.box_height_m
+        if height <= 0:
+            return None
+        scale = top_scale(w, h, cam.hfov_deg, cam.vfov_deg, vision.camera_pitch_deg)
+        return round(scale*vision.qr_size_m/(height*vision.qr_default_modules), 2)
+
     return {
         "synthetic": synthetic,
+        "depression_deg": settings.vision.camera_depression_deg,
         "altitude_m": altitude_m,
         "slant_range_m": None if slant_m is None else round(slant_m, 2),
         "main_y_crop": {
             "resolution": [main_w, main_h],
             "estimated_ppm": None if crop_ppm is None else round(crop_ppm, 2),
+            "nominal_short_axis_ppm": short_ppm(main_w, main_h),
             "frames_tested": len(crop_decode_ms),
             "stale_frames": None if synthetic else stale_main,
             "decoded_count": crop_hits,
@@ -248,6 +259,7 @@ def run_qr_crop_vs_still_benchmark(
         "full_still_4056": {
             "resolution": [still_w, still_h],
             "estimated_ppm": None if still_ppm is None else round(still_ppm, 2),
+            "nominal_short_axis_ppm": short_ppm(still_w, still_h),
             "stills_tested": len(still_decode_ms),
             "stale_frames": None if synthetic else stale_still,
             "decoded_count": still_hits,

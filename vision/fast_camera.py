@@ -27,7 +27,7 @@ WP1 Architecture (Sony IMX477 on Raspberry Pi 4):
 from __future__ import annotations
 
 from collections import deque
-from vision.qr_geometry import Stream
+from vision.qr_geometry import stream_pair
 from dataclasses import dataclass
 import logging
 import threading
@@ -247,6 +247,7 @@ def crop_main_y(
     frame: CapturedFrame,
     lores_bbox: tuple[int, int, int, int],
     pad_ratio: float = 0.25,
+    source_crop: tuple | None = None,
 ) -> tuple[Any | None, tuple[int, int, int, int] | None]:
     """Map a lores ``(x, y, w, h)`` bbox onto ``frame.main_y`` with padding and return ``(crop, main_xywh)``."""
     if frame.main_y is None or frame.main_size is None:
@@ -255,10 +256,11 @@ def crop_main_y(
     if main_w <= 0 or main_h <= 0 or frame.width <= 0 or frame.height <= 0:
         return (None, None)
 
-    # Both outputs of one ISP request share ScalerCrop. Padding bytes aren't pixels.
-    common = (0, 0, 1, 1)
-    source = Stream((frame.width, frame.height), common)
-    target = Stream((main_w, main_h), common)
+    # The retained main plane can belong to an older request than the lores frame.
+    metadata = frame.main_metadata if frame.main_metadata is not None else frame.metadata
+    source, target = stream_pair((frame.width, frame.height), (main_w, main_h),
+                                 source_crop if source_crop is not None else frame.metadata.get("ScalerCrop"),
+                                 metadata.get("ScalerCrop"))
     if min(lores_bbox[2:]) <= 0:
         return None, None
     bounds = source.map_box(target, lores_bbox, max(0, pad_ratio))

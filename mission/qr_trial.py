@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, replace
 
+from core.camera_geometry import axis_range, top_scale
 from core.config_loader import AppSettings, ConfigError
 
 
@@ -37,17 +38,15 @@ def grid_scan_levels(
     if box_range_m is None or not 0 < settings.vision.camera_pitch_deg < 90:
         return steps
 
-    # A square on t   he horizontal box top is foreshortened along the camera's
+    # A square on the horizontal box top is foreshortened along the camera's
     # vertical axis. At image centre its scale is fy*cos(pitch)^2 / height
     # in that direction and fx*cos(pitch) / height across the image.
     cam, vision = settings.camera, settings.vision
     width, height = ((cam.fast_main_width, cam.fast_main_height) if cam.backend == "fast"
                      else (cam.still_width, cam.still_height))
-    fx = width / (2 * math.tan(math.radians(cam.hfov_deg / 2)))
-    fy = height / (2 * math.tan(math.radians(cam.vfov_deg / 2)))
+    scale = top_scale(width, height, cam.hfov_deg, cam.vfov_deg, vision.camera_pitch_deg)
     pitch = math.radians(vision.camera_pitch_deg)
-    cos_p = math.cos(pitch)
-    resolution_height = (min(fx * cos_p, fy * cos_p**2) * vision.qr_size_m
+    resolution_height = (scale * vision.qr_size_m
                          / (vision.qr_default_modules * vision.qr_min_pixels_per_module))
     # If already near the optical axis, select a closer viewing point rather
     # than spending a burst at the detection pose. Never reverse to reach it.
@@ -106,7 +105,7 @@ def guide(
 
     # For the level camera, distance to the optical axis on the box top is
     # (height - box height) * tan(mount). Stay near that axis during descent.
-    slope = math.tan(math.radians(vision.camera_pitch_deg))
+    slope = axis_range(1.0, vision.camera_pitch_deg)
     range_error = range_m - (height_m - vision.box_height_m) * slope
     height_error = height_m - scan_height_m
     tolerance = min(0.25, mission.align_tolerance_m)

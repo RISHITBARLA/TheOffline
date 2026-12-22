@@ -33,6 +33,7 @@ try:
 except ImportError:  # pragma: no cover - installed in Pi venv
     np = None
 
+from core.camera_geometry import body_to_world, camera_to_body
 from core.config_loader import CameraConfig, VisionConfig
 
 LOGGER = logging.getLogger(__name__)
@@ -1342,48 +1343,12 @@ def estimate_ground_offset_m(
         dx_px = pixel_x - (0.5 * width)
         dy_px = pixel_y - (0.5 * height)
 
-    # Camera-frame forward/right normalized slopes before mount pitch/yaw & attitude tilt
-    cam_fwd = -dy_px / fy
-    cam_right = dx_px / fx
-    cam_down = 1.0
-
-    # Rotate camera ray by fixed forward mount pitch (0 deg = nadir, +45 deg = tilted forward)
-    if camera_pitch_deg != 0.0:
-        mp = math.radians(camera_pitch_deg)
-        cmp, smp = math.cos(mp), math.sin(mp)
-        pitched_x = cmp * cam_fwd + smp * cam_down
-        pitched_y = cam_right
-        pitched_z = -smp * cam_fwd + cmp * cam_down
-    else:
-        pitched_x, pitched_y, pitched_z = cam_fwd, cam_right, cam_down
-
-    if camera_yaw_offset_deg != 0.0:
-        theta = math.radians(camera_yaw_offset_deg)
-        c_t, s_t = math.cos(theta), math.sin(theta)
-        body_x = pitched_x * c_t - pitched_y * s_t
-        body_y = pitched_x * s_t + pitched_y * c_t
-    else:
-        body_x, body_y = pitched_x, pitched_y
-
-    # Rotate ray from body FRD frame into level horizon frame using roll & pitch
-    body_z = pitched_z
-    if roll_rad != 0.0 or pitch_rad != 0.0:
-        cr, sr = math.cos(roll_rad), math.sin(roll_rad)
-        cp, sp = math.cos(pitch_rad), math.sin(pitch_rad)
-        # Apply roll around X, then pitch around Y
-        y1 = cr * body_y - sr * body_z
-        z1 = sr * body_y + cr * body_z
-        x2 = cp * body_x + sp * z1
-        z2 = -sp * body_x + cp * z1
-        if z2 <= 0.05:
-            raise BoxDetectionError("Camera ray points above horizon due to mount pitch or aircraft tilt.")
-        forward_m = altitude_m * (x2 / z2)
-        right_m = altitude_m * (y1 / z2)
-    else:
-        if body_z <= 0.05:
-            raise BoxDetectionError("Camera ray points above horizon due to mount pitch.")
-        forward_m = altitude_m * (body_x / body_z)
-        right_m = altitude_m * (body_y / body_z)
+    ray = camera_to_body((dx_px / fx, dy_px / fy, 1.), camera_pitch_deg, camera_yaw_offset_deg)
+    f, r, down = body_to_world(ray, (roll_rad, pitch_rad, 0.))
+    if (not all(map(math.isfinite, (f, r, down, altitude_m, yaw_rad or 0.)))
+            or down <= 0.05 * math.hypot(f, r, down)):
+        raise BoxDetectionError("Invalid camera ray or too close to horizon.")
+    forward_m, right_m = altitude_m * f / down, altitude_m * r / down
 
     horiz_dist = math.hypot(forward_m, right_m)
     north_m: float | None = None

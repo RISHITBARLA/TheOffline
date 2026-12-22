@@ -144,6 +144,7 @@ class VisionDetectionEvent:
     footprint_ne: tuple[tuple[float, float], ...] | None = None
     # Optional ASGS FrameQualityReport evaluated on the source frame + pose.
     frame_quality: Any = None
+    sensor_crop: tuple[float, float, float, float] | None = None
 
 
 @dataclass(frozen=True)

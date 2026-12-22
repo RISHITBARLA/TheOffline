@@ -663,7 +663,7 @@ _INDEX_HTML = """<!doctype html>
         <section class="card">
           <div class="card-head">
             <h3>
-              <span>Downward Camera &amp; Detections</span>
+              <span>Forward camera &amp; detections</span>
               <span id="lockPill" class="pill good" style="display:none;">COORD LOCKED</span>
             </h3>
             <div class="btn-row">
@@ -673,9 +673,17 @@ _INDEX_HTML = """<!doctype html>
           </div>
           <div id="camWrap" class="cam-wrap">
             <button class="btn-rtl btn-sm cam-close-btn" onclick="toggleCamFullscreen()">Close Fullscreen (Esc)</button>
-            <img id="camImg" src="/stream.mjpg" alt="Waiting for downward camera stream...">
+            <img id="camImg" src="/stream.mjpg" alt="Waiting for camera stream...">
+            <canvas id="refOverlay" style="position:absolute;pointer-events:none" hidden></canvas>
           </div>
           <div id="visionLine" class="status-msg mono">FPS: cam -- / stream -- / yolo -- | Box hits: 0 | Offset: none</div>
+          <div id="geometryLine" class="status-msg mono"></div>
+          <div id="readabilityLine" class="status-msg mono"></div>
+          <details class="status-msg"><summary>Compare a saved reference</summary>
+            <input type="file" id="refFile" accept=".json">
+            <select id="refFrame" aria-label="Reference frame"><option value="">Off</option></select>
+            <span id="refInfo"></span>
+          </details>
           <div id="scanDiagnostics" class="status-msg mono"></div>
           <div id="qrBanner" class="banner mono">QR RESULT: Hold a QR code under the camera or wait for search...</div>
         </section>
@@ -905,7 +913,7 @@ _INDEX_HTML = """<!doctype html>
                 <label>Max Alt (m) <input id="cfgMaxAlt" type="number" step="0.5" placeholder="20.0"></label>
                 <label>QR minimum height (m) <input id="cfgQrAlt" type="number" step="0.5" placeholder="2.0"></label>
                 <label title="An optional shorter search limit. The Pi still enforces the mission deadline during approach and QR scanning.">Search limit (s) <input id="cfgMaxTime" type="number" step="10" placeholder="300"></label>
-                <label>Camera Pitch (deg) <input id="cfgCamPitch" type="number" step="1" placeholder="45"></label>
+                <label>Mount tilt from nadir (° forward) <input id="cfgCamPitch" type="number" min="-60" max="80" step="0.1"></label>
                 <label style="grid-column: span 2;">Search Algorithm
                   <select id="cfgSearchAlgo">
                     <option value="lawnmower">Lawn Mower Grid Search</option>
@@ -1028,6 +1036,55 @@ _INDEX_HTML = """<!doctype html>
       });
       drawMap();
     }
+
+    // Local file only. Reference overlays never feed a mission vote or control request.
+    const refSelect = document.getElementById('refFrame');
+    const refCanvas = document.getElementById('refOverlay');
+    const refInfo = document.getElementById('refInfo');
+    const refImage = document.getElementById('camImg');
+    let references = [];
+    function drawReference() {
+      const r = references[refSelect.value];
+      refCanvas.hidden = true;
+      refInfo.textContent = '';
+      if (!r || !refImage.naturalWidth) return;
+      const scale = Math.min(refImage.clientWidth/refImage.naturalWidth, refImage.clientHeight/refImage.naturalHeight);
+      refCanvas.width = Math.round(refImage.naturalWidth*scale);
+      refCanvas.height = Math.round(refImage.naturalHeight*scale);
+      const ctx = refCanvas.getContext('2d');
+      const [w,h] = r.size;
+      ctx.strokeStyle = '#f472b6';
+      ctx.setLineDash([6,4]);
+      ctx.lineWidth = 2;
+      for (const points of [r.top, r.qr]) {
+        if (!points || points.length !== 4) continue;
+        ctx.beginPath();
+        for (const [x,y] of points) ctx.lineTo(x*refCanvas.width/w,y*refCanvas.height/h);
+        ctx.closePath();
+        ctx.stroke();
+      }
+      refCanvas.hidden = false;
+      refInfo.textContent = 'Pink reference · short edge ' + Math.round(r.short_edge_px) +
+        ' px at ' + w + '×' + h + ' · crop sharpness ' + Math.round(r.qr_sharpness);
+    }
+    document.getElementById('refFile').onchange = async e => {
+      refSelect.replaceChildren(new Option('Off',''));
+      references = [];
+      drawReference();
+      try {
+        const profile = JSON.parse(await e.target.files[0].text());
+        references = profile.references.filter(r => r.qr && r.size && r.short_edge_px);
+        if (!references.length) throw Error();
+        references.forEach((r,i) => refSelect.add(new Option('Frame ' + (i+1),String(i))));
+        refSelect.value = '0';
+        drawReference();
+      } catch {
+        refCanvas.hidden = true;
+        refInfo.textContent = 'No measured reference frames in this file';
+      }
+    };
+    refSelect.onchange = drawReference;
+    if (window.ResizeObserver) new ResizeObserver(drawReference).observe(refImage);
 
     function toggleCamFullscreen() {
       document.getElementById('camWrap').classList.toggle('expanded');
@@ -1427,7 +1484,7 @@ _INDEX_HTML = """<!doctype html>
         max_altitude_m: maxAlt,
         qr_scan_altitude_m: qrAltRaw === '' ? null : parseFloat(qrAltRaw),
         max_search_time_s: maxTimeRaw === '' ? null : parseFloat(maxTimeRaw),
-        camera_pitch_deg: camPitchRaw === '' ? 45.0 : parseFloat(camPitchRaw),
+        camera_pitch_deg: camPitchRaw === '' ? undefined : parseFloat(camPitchRaw),
         search_algorithm: document.getElementById('cfgSearchAlgo').value || 'zigzag',
         qr_regex: qrRegex,
         qr_capture_group: parseInt(document.getElementById('cfgQrGroup').value || '1', 10),
@@ -1995,7 +2052,7 @@ _INDEX_HTML = """<!doctype html>
           ctx.fillText('H', hx - 3, hy + 3.5);
         }
 
-        // Locked Target Box + 45-deg QR viewing standoff point
+        // Locked target and QR viewing point
         if (mdata.target_box_ne && latestState.vision.box_coord_locked) {
           const [tx, ty] = toPx(mdata.target_box_ne[0], mdata.target_box_ne[1]);
           if (mdata.target_approach_ne) {
@@ -2681,7 +2738,7 @@ _INDEX_HTML = """<!doctype html>
             mkPill(`Mode ${rd.mode}`, rd.indoor_mode_ok || rd.mode === 'GUIDED', true),
             mkPill('RC TX', rd.rc_ok),
             mkPill('Battery', rd.battery_ok),
-            mkPill(`Cam/${rd.detector_backend} ${rd.camera_pitch_deg}°`, rd.camera_ok),
+            mkPill(`Cam/${rd.detector_backend} tilt ${rd.camera_pitch_deg}° from nadir`, rd.camera_ok),
             mkPill('GPS/EKF (Outdoors)', rd.gps_ok && rd.ekf_ok, true),
             mkPill('Geofence+QR', rd.geofence_ok && rd.qr_rule_ok, true),
           ].join('');
@@ -2722,11 +2779,29 @@ _INDEX_HTML = """<!doctype html>
         const sharpTag = camInfo.sharpness_last != null ? ` | Sharp ${Math.round(camInfo.sharpness_last)}` : '';
         document.getElementById('visionLine').textContent =
           `FPS: cam ${cFps} / stream ${sFps} / yolo ${yFps}${expTag}${sharpTag} | Box: ${d.vision.box_hits}/${d.vision.box_window} (${d.vision.box_confidence ?? '--'}) | ` +
-          `Pitch ${d.vision.camera_pitch_deg ?? 0}° | Offset: ${off ? `fwd=${off.forward_m}m right=${off.right_m}m` : 'none'}`;
+          `Offset ${off ? `fwd=${off.forward_m}m right=${off.right_m}m` : 'none'}`;
+        const geo = d.vision, qi = d.qr.image;
+        document.getElementById('geometryLine').textContent = [
+          'Provisional ' + geo.depression_deg + '° below horizontal',
+          geo.tilt_from_nadir_deg + '° from nadir', 'Effective ' + (geo.effective_depression_deg ?? '--') + '° down',
+          geo.calibration_id ? 'Intrinsics ' + geo.calibration_id : 'Uncalibrated · nominal FOV',
+          'Image age ' + (geo.image_age_s ?? '--') + ' s',
+          'Target ' + (fm.distance_to_box_m ?? '--') + ' m ± ' + (geo.distance_uncertainty_m ?? 'unknown')
+        ].join(' | ');
+        document.getElementById('readabilityLine').textContent = [
+          d.mission_state, d.status_reason, 'QR confidence ' + (d.qr.candidate_confidence ?? 'unavailable'),
+          qi && ('Source ' + qi.size.join('×') + ' · crop ' + (qi.crop_size?.join('×') ?? '--') +
+                 ' · sharpness ' + qi.crop_sharpness + ' · QR ' + (qi.symbol_size?.join('×') ?? '--')),
+          qi?.touches_edge && 'CHECK CROP EDGE', qi?.decoder || d.qr.last_gate,
+          'Bursts left here ' + d.qr.remaining_here
+        ].filter(Boolean).join(' | ');
 
         const qb = document.getElementById('qrBanner');
         const signals = [
-          fm.stop_source, 'FC ' + tel.mode, !tel.required_fresh_ok && 'STALE TELEMETRY',
+          ({GCS_RTL:'Commanded RTL', MODE_CHANGE_OR_PILOT_TAKEOVER:'Mode change / possible pilot override',
+            REQUESTED_LAND:'Requested LAND', CONTROL_STOP:'Unexpected emergency'})[fm.stop_source] || fm.stop_source,
+          sys.under_voltage_now && 'PI POWER WARNING', d.remote_hold_active && 'OPERATOR HOLD',
+          'FC ' + tel.mode, !tel.required_fresh_ok && 'STALE TELEMETRY',
           d.first_start_blocker && 'First start rejection ' + d.first_start_blocker.reason,
           fm.boundary_inhibit && 'BOUNDARY INHIBIT',
           'Fence outer ' + (fm.outer_distance_m ?? '--') + ' m / inner ' + (dFence ?? '--') + ' m',

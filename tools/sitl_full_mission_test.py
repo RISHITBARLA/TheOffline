@@ -62,6 +62,8 @@ ALL_SCENARIOS = (
     "fence_edge",
     "decoy_qr",
     "unread_alt_heading",
+    "visual_early",
+    "visual_unreadable",
 )
 
 
@@ -159,7 +161,10 @@ def run_sitl_scenarios(port: str, scenario: str = "all") -> dict[str, Any]:
 
                 if mgr.state != MissionState.SEARCHING:
                     raise RuntimeError(f"SITL start blocked: {mgr.status_reason}")
-                if sc == "pilot_override":
+                if sc in {"visual_early", "visual_unreadable"}:
+                    from tools.sim_only.visual_sitl import run_visual
+                    outcomes.append(run_visual(sc, mgr, store, settings))
+                elif sc == "pilot_override":
                     set_sitl_mode(conn, store, "LOITER")
                     for _ in range(10):
                         if mgr.step() == MissionState.EMERGENCY:

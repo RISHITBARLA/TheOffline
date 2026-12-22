@@ -1,5 +1,7 @@
 # Circular search and QR approach trial
 
+> **Historical 45-degree evaluation.** The provisional mount is now 28 degrees below horizontal, equivalent to 62 degrees forward from nadir. Earlier ranges, scan schedules and coverage figures below describe the old assumptions. See the [updated analysis](camera/README.md).
+
 **16 December 2026 · Software tests only.** The trial profile is opt-in. Keep it in simulation and bench testing until the camera geometry, height reference and flight controller behavior have been verified. The saved boundary is unset and both calibration arrays are empty. No aircraft parameters, coordinates, saved flight settings or detector thresholds were changed.
 
 ## Recommendation

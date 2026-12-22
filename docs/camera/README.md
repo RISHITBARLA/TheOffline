@@ -1,0 +1,70 @@
+# TheOffline camera geometry and autonomous QR review
+
+**22 December 2026 · Offline and simulated validation only · Base revision `8c79648`**
+
+The camera estimate is **28° below horizontal**, equivalent to **62° forward from nadir**. It remains provisional. The existing geometry consumers now receive 62° when using the checked-in settings. The experimental visual controller lives under `tools/sim_only` and has no application import, launch flag or physical transport. No live aircraft, parameter changes, camera access or field deployment were involved. **Independent review and physical measurements are outstanding.**
+
+## Why the aircraft can stop without a readable QR
+
+The old model places the target too close on the center ray if the mount is actually 28° below horizontal. It also overestimates the short side of a horizontal QR at that ray. The staged approach decides when to stop from range and altitude tolerances, heading, hover stability and boundary checks. None establishes optical readability.
+
+For a level camera above a level top, let `h` be optical-center height above that top. Nominal horizontal distance is `h / tan(28°) = h × tan(62°) ≈ 1.881 h`. At 45° the multiplier was 1. A smaller depression **increases** center-ray standoff. Merely correcting the angle cannot guarantee a closer or sharper view.
+
+| Illustrative assumption | Previous 45° | Provisional 28° depression |
+|---|---:|---:|
+| Height above top, assuming optical center at 2.07 m AGL and top at 0.25 m | 1.82 m | 1.82 m |
+| Horizontal distance to principal ray intersection | 1.82 m | 3.42 m |
+| Slant on that ray | 2.57 m | 3.88 m |
+| Horizontal distance at the configured 2 m scan height, same assumptions | 1.75 m | 3.29 m |
+| Main Y short-side scale, 27 cm symbol and 29 modules | 4.69 px/module | 2.07 px/module |
+
+With 1.82 m assumed vertical separation **and** a measured 1.60 m horizontal offset, slant would instead be 2.42 m, independent of mount. The reported 3.44 m slant would imply about 2.92 m horizontal at that height. Establishing the cause requires the same capture, distance reference, telemetry, attitude and crop. No synchronized evidence ties the reported values together.
+
+The reported handheld read of `12` with Pyzbar establishes that a decode was possible. The 1.41 m display is relative altitude. Its sharpness value of 316 lacks a known common ROI with the failed 19.5–41.3 measurements. The existing 40-point gate can skip early blurry main crops, followed by a lower-contrast retry. A scene can have a sharp background and an unreadable QR. Other plausible factors include focus, motion, foreshortening, clipping and weak crop registration. The attachment contained text only. [The reference profile](../../config/qr_reference.json) retains the reported observations separately and contains zero measured handheld frames.
+
+## Calculation and control audit
+
+The canonical internal angle is signed forward tilt from nadir. Vehicle roll, pitch and yaw are radians. Image x points right and y down. For a nadir mount a camera ray `(u,v,1)` maps to body forward/right/down `(-v,u,1)`. Optical roll, mount tilt and yaw precede the vehicle FRD to local north/east/down rotation. The camera lever arm rotates with the body. A valid downward ray intersects the horizontal box top. Inverse projection reverses the transforms, then applies calibrated distortion. The nominal FOV model and exact calibrated replay are distinguished below.
+
+| Location | Calculation and effect |
+|---|---|
+| `core/config_loader.py`, `core/camera_geometry.py`, `config/settings.json` | Convert depression once, preserve signed legacy mounts, rotate both ways and compute effective depression, center distance and first-order short-side scale. The 45° vertical FOV stays unchanged. |
+| `vision/box_detection.py`, `box_verifier.py`, `detector_process.py` | Infer rays from intrinsics with distortion correction or nominal FOV. Reject near-horizontal or invalid rays. The verifier checks projected physical size, pixel floor, outer fence and repeated world agreement. A valid sheet center takes priority, with whole-box center as a fallback. A silhouette center can bias an oblique top projection. The legacy altitude pixel bounds are a nadir approximation. |
+| `vision/qr_geometry.py`, `camera.py`, `fast_camera.py` | Map sensor crop, resizing, content rectangle and stride. Retained Y planes keep their own sensor time and metadata. The calibrated offline lens requires known coverage, lever arm, independent AGL and synchronized pose. The runtime still scales detector intrinsics and falls back to shared fields of view where crop metadata is missing. |
+| `navigation/coverage_map.py`, `search_planner.py` | Oblique footprint uses tilt plus/minus usable vertical half-angle, and changing lateral width. The nominal strip-width helpers retain the nadir approximation. Search strategy remains zigzag. Direction, yaw offsets, edge visibility and coverage change with tilt. |
+| `navigation/asgs_grid.py`, `asgs_planner.py`, `vision/frame_quality.py` | ASGS uses the common inverse rotation, focal length, top-plane height, slant-limited range and projected footprint to score views and gaps. Its ideal pinhole planner and frame-quality smear estimate are approximations. Time and quality gates still apply. |
+| `mission/qr_trial.py`, `mission_manager.py` | For level flight the centered short-axis scale is the smaller of `fx cos(tilt)/h` and `fy cos²(tilt)/h`. The schedule filters levels by range, scale and floor. At 4.05 m and 3.8 m indicated range, the old [3, 2.5, 2] m example becomes [2] m. Selecting the floor does not imply readability. |
+| `mission/mission_manager.py` | Staged detection subtracts top height and projects usable corners using the pose sampled before inference. The first world lock anchors association within 1 m. Fresh confirmed observations update the working position with weight 0.25 in normal staged missions. The separate legacy path can freeze near the target, refine further away and limit the map standoff to 12 m. Its non-staged altitude convention is retained for compatibility. |
+| `vision/qr_scanner.py`, `qr_locator.py`, `tools/bench_qr_crop_vs_still.py` | Slant uses measured horizontal distance when supplied, otherwise explicit tilt. Width-based PPM is optimistic for an oblique top. The report and benchmark expose the short-axis estimate. The optional locator and deskew work in crop coordinates. Warped corners cannot be treated as original-image measurements. |
+| `mission/web_gcs.py`, `web_gcs_ui.py`, `vision/recorder.py` | The existing MJPEG endpoint uses the annotated frame. Both full Y and cropped preview polygons map back to preview pixels. The overlay shows optical center (image center fallback), usable region, box, A3 top proxy, QR and edge warning. Optional measured references are drawn separately in pink. |
+| `tools/qr_trial_benchmark.py`, `asgs_benchmark.py`, `sitl_full_mission_test.py` | The first two consume configured tilt. The seven historical SITL scenarios intentionally retain their synthetic 45° pose. The new visual driver uses the corrected model. Prior 45° unit fixtures are explicit, with independent corrected-angle regressions. |
+| Training utilities | `fetch_and_build_box_dataset.py` samples a range of depression angles from horizontal. `yolo_pipeline.py` uses the historical oblique augmentation name. Neither sets the mount. Training data, thresholds, colors, weights and unrelated 45-valued constants were preserved. |
+
+### Existing mission behavior
+
+- The application entry point, movement limits, failsafe watchdog, telemetry store and boundary manager remain in place. Control checks include GUIDED mode, watchdogs, telemetry and flight limits, guarded motion, slew and boundary lookahead. Pilot takeover or a mode change still latches control off. The response to a GCS RTL request is shown separately. Mode alone cannot identify the pilot. Power warnings remain independent.
+- A fresh staged target is required during alignment. At over 0.5 s image age the controller holds. On prolonged loss normal staged missions may resume the grid with a healthy detector. Otherwise the approach ends in return. A fresh miss can invalidate visibility sooner. The non-staged path can still hold the last valid offset briefly and has different reacquisition semantics. During stationary QR capture the normal detector pauses and the burst uses the last crop. The new controller does not replace these paths.
+- Heading alignment uses a 4° tolerance and 0.4 s dwell. Staged guidance closes when the positive center error exceeds the smaller of 0.25 m and alignment tolerance. Descent targets the selected level, with a scan possible within 0.10 m of it. A near target may require zero forward travel. Edge guidance can slow or inhibit forward motion, allow vertical motion or scan from the safe edge. The 1.5 m safety minimum and 2.0 m normal scan floor are unchanged. The opt-in trial keeps its higher minimum. No log establishes a fence intervention or a floor violation in the reported incident.
+- The current runtime tries retained main Y crops before full still fallback. Main and still votes remain separate. Unreadable staged results can step down to another configured level, retry while stationary at the last level, then return. Invalid text follows the existing decoy handling. The live stepped routine still lacks the experimental cause-specific motion policy.
+- The two-digit parser preserves ASCII leading zeros. A preview may prompt a new burst in the legacy path and has no vote. One admission allows one vote. Identical decoded input pixels under different IDs cannot add evidence. Independent reads and the rule are required before asynchronous image and metadata saving, GCS display and return. Storage failure remains visible and cannot block recovery.
+- The 14 production states remain intact. The tracker represents a candidate before `BOX_DETECTED`. Alignment and reacquisition use `TARGET_ALIGNMENT`. Capture and proof use `QR_SCANNING` and `RESULT_VALIDATION`. A valid result reaches `MISSION_COMPLETE` then `RETURN_OR_LAND`. Failsafe and emergency rules retain priority. The existing 300 s runtime timer starts at search handoff. The experimental controller consumes the supplied shared round origin, including elapsed time before lock. The competition signal and ground team's deadline still need independent synchronization.
+
+### Experimental behavior and boundaries
+
+`tools/sim_only/visual.py` accepts a confirmed target identity, fresh sensor capture, measured pose, independently supplied horizontal range, uncertainties, image metrics and fence. It prefers QR diagonal intersection, checks that the center belongs to the observed top, and keeps a fixed association anchor while reprojecting each capture. It holds on weak evidence, preview, unknown scale, blur, clipping or an unconfirmed vote. A valid early pair terminates movement. Only an isolated scale deficiency permits a simulated correction. An unreadable image at adequate scale exhausts bounded attempts without demanding a closer view.
+
+The independent stopping check projects current and requested speed through lookahead and braking, tests a safe disk against the inset fence, checks altitude and predicted visibility of the surface, and subtracts box radius plus a 0.75 m experimental buffer and uncertainty. Angle and height perturbations are evaluated at their extremes. Navigation drift, a range mismatch, camera failure, stale data, target loss, timeout, low reserve and pilot override inhibit approach. The numerical margins, nominal deceleration, flat terrain, full-surface visibility model and independent range source are simulation assumptions. The installed equipment has no demonstrated independent range or AGL feed. No experimental control output is routed to the physical aircraft.
+
+The GCS reports both angles, current attitude-adjusted depression, calibration ID or missing calibration, confidence and hits, capture age, crop and source sizes, decoder, sharpness, scan budget at the current level, current state, hold and stop reasons. Decoders do not expose calibrated candidate confidence and no measured range covariance is available. These fields explicitly show unknown values. The image age is the latest processed detector or QR exposure age, not a measured browser delay. An A3 rectangle is a proxy. True top-face corners require independent annotation or a verified detector.
+
+## Reproduction and release checks
+
+See [the measurements and reproduction commands](VALIDATION.md) and the [IMX477 procedure](CALIBRATION.md). The current calibration matrix and distortion in `config/camera_calib.json` are null. The checked-in boundary has no arena. The two-digit rule in `config/qr_rule.json` remains intact. The final physical angle, lever arm, crop registration, independent AGL, printed size, optics, field performance, geofence, recovery and competition timing are unresolved.
+
+### Migration and rollback
+
+For the forward mount set only `vision.camera_depression_deg` to 28 provisionally. An existing `vision.camera_pitch_deg` value remains a signed tilt from nadir, so 62 is equivalent and a legacy 45 stays 45 until deliberately migrated. Supplying both keys is rejected. The GCS editor/API continues to use signed tilt from nadir and saves forward values back to the canonical file key when present. Negative legacy tilt denotes a rearward mount. Preserve the original field settings before editing. Recheck coverage and stop points after any mount change.
+
+For a geometry-only comparison, replace the depression key with `"camera_pitch_deg": 45.0` **in an offline copy**. For complete rollback before committing, preserve the current diff and any local changes, then use a separate clean checkout of `8c79648` to reproduce the original software. If the patch has been committed separately, revert that commit on the development branch. No firmware or parameter rollback is needed. Keep evidence outside the checkout and never substitute a synthetic calibration for a measured fit.
+
+[Changed files](FILES.md)

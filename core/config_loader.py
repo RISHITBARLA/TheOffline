@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import math
+from core.camera_geometry import depression_from_tilt, tilt_from_depression
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -277,7 +278,7 @@ class VisionConfig:
     box_hsv_upper: tuple[int, int, int] | None
     box_track_max_jump_px: float
     camera_yaw_offset_deg: float
-    camera_pitch_deg: float = 0.0
+    camera_pitch_deg: float = 0.0  # legacy name, signed tilt from nadir
     detector_multiprocess: bool = False
     detector_cpu_cores: tuple[int, ...] = (1, 2, 3)
     qr_step_down_altitudes_m: tuple[float, ...] = (9.0, 7.0, 5.0, 4.0, 3.0, 2.0)
@@ -286,6 +287,10 @@ class VisionConfig:
     box_length_m: float = 0.40
     box_width_m: float = 0.30
     box_height_m: float = 0.25
+
+    @property
+    def camera_depression_deg(self) -> float:
+        return depression_from_tilt(self.camera_pitch_deg)
 
 
 VALID_SEARCH_ALGORITHMS: tuple[str, ...] = ("lawnmower", "zigzag", "asgs")
@@ -644,8 +649,15 @@ def load_settings(
         raise ConfigError("'vision.camera_yaw_offset_deg' must be a number.")
 
     cam_pitch_deg = vis_raw.get("camera_pitch_deg", 0.0)
+    if "camera_depression_deg" in vis_raw:
+        if "camera_pitch_deg" in vis_raw:
+            raise ConfigError("Specify only one camera angle, depression or legacy tilt from nadir.")
+        try:
+            cam_pitch_deg = tilt_from_depression(vis_raw["camera_depression_deg"])
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from exc
     if isinstance(cam_pitch_deg, bool) or not isinstance(cam_pitch_deg, (int, float)) or not (-60.0 <= float(cam_pitch_deg) <= 80.0):
-        raise ConfigError("'vision.camera_pitch_deg' must be a number between -60 and 80 degrees (0=nadir, 45=45 deg forward).")
+        raise ConfigError("Signed camera tilt from nadir must be between -60 and 80 degrees.")
 
     det_mp = vis_raw.get("detector_multiprocess", False)
     if not isinstance(det_mp, bool):

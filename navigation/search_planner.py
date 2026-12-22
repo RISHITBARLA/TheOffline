@@ -568,7 +568,7 @@ class SearchPlanner:
             return course - self._yaw_offset
         along = ((current.north_m - start.north_m) * math.cos(course)
                  + (current.east_m - start.east_m) * math.sin(course))
-        # Tie the zigzag yaw sweep to distance so the 45-deg camera inspects
+        # Tie the zigzag yaw sweep to distance so the oblique camera inspects
         # left and right neighbouring clusters as the aircraft advances.
         period = max(1.8 * self._strip_spacing_m, 3.0 * self._cruise_speed_mps)
         amplitude = math.radians(min(25.0, self._camera_cfg.hfov_deg * 0.45))

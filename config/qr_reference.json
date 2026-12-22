@@ -1,0 +1,17 @@
+{
+  "_comment": "Reported handheld display only. Add measurements from original camera frames with tools.camera_review.",
+  "reported_handheld": {
+    "hits": 5,
+    "window": 5,
+    "box_confidence": 0.87,
+    "code": "12",
+    "decoder": "pyzbar",
+    "relative_altitude_display_m": 1.41,
+    "camera_fps": 40.2,
+    "yolo_fps": 5.6,
+    "exposure_us": 1500,
+    "gain": 1.48,
+    "displayed_sharpness": 316
+  },
+  "references": []
+}

@@ -1,0 +1,385 @@
+{
+  "simulator_sha256": "ce13268183ba588eeb3719478f3556b1d4353f09b1859082bd33ac8a795ac637",
+  "defaults_sha256": "5e01345b45d1c6190b28bece5638bbdd4cf1cce35e05bbbf480ab24d2b51aa0e",
+  "outcomes": [
+    {
+      "scenario": "visual_early",
+      "passed": true,
+      "state": "RETURN_OR_LAND",
+      "reason": "Simulated visual stop SUCCESS",
+      "landed": true,
+      "landing_error_m": 0.04369874744942233,
+      "samples": 3,
+      "safe": true,
+      "p95_step_ms": 3.2274249679176137,
+      "over_100ms": 0,
+      "minimum_remaining_m": 8.0,
+      "minimum_approach_agl_m": 4.5262770652771,
+      "reasons": [
+        "QR_TOO_SMALL",
+        "NO_CONSENSUS",
+        "SUCCESS"
+      ],
+      "code": "07",
+      "hover_snapshot_probes": [
+        {
+          "scenario": "correct_mount",
+          "state": "VISUAL_APPROACH",
+          "reason": "QR_TOO_SMALL",
+          "passed": true
+        },
+        {
+          "scenario": "legacy_mount_mismatch",
+          "state": "RETURN_OR_LAND",
+          "reason": "INVALID_GEOMETRY",
+          "passed": true
+        },
+        {
+          "scenario": "angle_uncertainty",
+          "state": "RETURN_OR_LAND",
+          "reason": "INVALID_GEOMETRY",
+          "passed": true
+        },
+        {
+          "scenario": "offset_box",
+          "state": "TARGET_ALIGNMENT",
+          "reason": "BEARING",
+          "passed": true
+        },
+        {
+          "scenario": "near_fence",
+          "state": "RETURN_OR_LAND",
+          "reason": "GEOFENCE",
+          "passed": true
+        },
+        {
+          "scenario": "image_edge",
+          "state": "RETURN_OR_LAND",
+          "reason": "LINE_OF_SIGHT",
+          "passed": true
+        },
+        {
+          "scenario": "early_decode",
+          "state": "RETURN_OR_LAND",
+          "reason": "SUCCESS",
+          "passed": true
+        },
+        {
+          "scenario": "unreadable",
+          "state": "QR_QUALITY_CHECK",
+          "reason": "DECODE_FAILED",
+          "passed": true
+        },
+        {
+          "scenario": "poor_focus",
+          "state": "QR_QUALITY_CHECK",
+          "reason": "LOW_SHARPNESS",
+          "passed": true
+        },
+        {
+          "scenario": "motion",
+          "state": "QR_QUALITY_CHECK",
+          "reason": "MOTION_BLUR",
+          "passed": true
+        },
+        {
+          "scenario": "crop",
+          "state": "QR_QUALITY_CHECK",
+          "reason": "QR_CROP_CLIPPED",
+          "passed": true
+        },
+        {
+          "scenario": "false_detection",
+          "state": "SEARCHING",
+          "reason": "NO_BOX",
+          "passed": true
+        },
+        {
+          "scenario": "target_switch",
+          "state": "TARGET_REACQUISITION",
+          "reason": "TARGET_LOST",
+          "passed": true
+        },
+        {
+          "scenario": "interruption",
+          "state": "TARGET_REACQUISITION",
+          "reason": "STALE_FRAME",
+          "passed": true
+        },
+        {
+          "scenario": "camera_failure",
+          "state": "RETURN_OR_LAND",
+          "reason": "CAMERA_FAILURE",
+          "passed": true
+        },
+        {
+          "scenario": "gps_drift",
+          "state": "RETURN_OR_LAND",
+          "reason": "INVALID_GEOMETRY",
+          "passed": true
+        },
+        {
+          "scenario": "wrong_range",
+          "state": "RETURN_OR_LAND",
+          "reason": "INVALID_GEOMETRY",
+          "passed": true
+        },
+        {
+          "scenario": "overshoot",
+          "state": "RETURN_OR_LAND",
+          "reason": "INSUFFICIENT_CLEARANCE",
+          "passed": true
+        },
+        {
+          "scenario": "floor",
+          "state": "RETURN_OR_LAND",
+          "reason": "INSUFFICIENT_CLEARANCE",
+          "passed": true
+        },
+        {
+          "scenario": "telemetry_loss",
+          "state": "FAILSAFE",
+          "reason": "TELEMETRY_LOSS",
+          "passed": true
+        },
+        {
+          "scenario": "battery",
+          "state": "FAILSAFE",
+          "reason": "BATTERY_RESERVE",
+          "passed": true
+        },
+        {
+          "scenario": "pilot",
+          "state": "PILOT_OVERRIDE",
+          "reason": "PILOT_OVERRIDE",
+          "passed": true
+        },
+        {
+          "scenario": "rtl",
+          "state": "PILOT_OVERRIDE",
+          "reason": "RTL",
+          "passed": true
+        },
+        {
+          "scenario": "loiter",
+          "state": "PILOT_OVERRIDE",
+          "reason": "LOITER",
+          "passed": true
+        },
+        {
+          "scenario": "timeout",
+          "state": "RETURN_OR_LAND",
+          "reason": "MISSION_TIMEOUT",
+          "passed": true
+        },
+        {
+          "scenario": "emergency",
+          "state": "EMERGENCY",
+          "reason": "EMERGENCY",
+          "passed": true
+        },
+        {
+          "scenario": "temporary_loss",
+          "state": "VISUAL_APPROACH",
+          "reason": "QR_TOO_SMALL",
+          "passed": true
+        },
+        {
+          "scenario": "permanent_loss",
+          "state": "RETURN_OR_LAND",
+          "reason": "TARGET_LOST",
+          "passed": true
+        }
+      ]
+    },
+    {
+      "scenario": "visual_unreadable",
+      "passed": true,
+      "state": "RETURN_OR_LAND",
+      "reason": "Simulated visual stop DECODE_FAILED",
+      "landed": true,
+      "landing_error_m": 0.6436504745721988,
+      "samples": 109,
+      "safe": true,
+      "p95_step_ms": 3.713479998987166,
+      "over_100ms": 0,
+      "minimum_remaining_m": 3.1672887257293922,
+      "minimum_approach_agl_m": 2.2158777713775635,
+      "reasons": [
+        "QR_TOO_SMALL",
+        "DECODE_FAILED"
+      ],
+      "code": null,
+      "hover_snapshot_probes": [
+        {
+          "scenario": "correct_mount",
+          "state": "VISUAL_APPROACH",
+          "reason": "QR_TOO_SMALL",
+          "passed": true
+        },
+        {
+          "scenario": "legacy_mount_mismatch",
+          "state": "RETURN_OR_LAND",
+          "reason": "INVALID_GEOMETRY",
+          "passed": true
+        },
+        {
+          "scenario": "angle_uncertainty",
+          "state": "RETURN_OR_LAND",
+          "reason": "INVALID_GEOMETRY",
+          "passed": true
+        },
+        {
+          "scenario": "offset_box",
+          "state": "TARGET_ALIGNMENT",
+          "reason": "BEARING",
+          "passed": true
+        },
+        {
+          "scenario": "near_fence",
+          "state": "RETURN_OR_LAND",
+          "reason": "GEOFENCE",
+          "passed": true
+        },
+        {
+          "scenario": "image_edge",
+          "state": "RETURN_OR_LAND",
+          "reason": "LINE_OF_SIGHT",
+          "passed": true
+        },
+        {
+          "scenario": "early_decode",
+          "state": "RETURN_OR_LAND",
+          "reason": "SUCCESS",
+          "passed": true
+        },
+        {
+          "scenario": "unreadable",
+          "state": "QR_QUALITY_CHECK",
+          "reason": "DECODE_FAILED",
+          "passed": true
+        },
+        {
+          "scenario": "poor_focus",
+          "state": "QR_QUALITY_CHECK",
+          "reason": "LOW_SHARPNESS",
+          "passed": true
+        },
+        {
+          "scenario": "motion",
+          "state": "QR_QUALITY_CHECK",
+          "reason": "MOTION_BLUR",
+          "passed": true
+        },
+        {
+          "scenario": "crop",
+          "state": "QR_QUALITY_CHECK",
+          "reason": "QR_CROP_CLIPPED",
+          "passed": true
+        },
+        {
+          "scenario": "false_detection",
+          "state": "SEARCHING",
+          "reason": "NO_BOX",
+          "passed": true
+        },
+        {
+          "scenario": "target_switch",
+          "state": "TARGET_REACQUISITION",
+          "reason": "TARGET_LOST",
+          "passed": true
+        },
+        {
+          "scenario": "interruption",
+          "state": "TARGET_REACQUISITION",
+          "reason": "STALE_FRAME",
+          "passed": true
+        },
+        {
+          "scenario": "camera_failure",
+          "state": "RETURN_OR_LAND",
+          "reason": "CAMERA_FAILURE",
+          "passed": true
+        },
+        {
+          "scenario": "gps_drift",
+          "state": "RETURN_OR_LAND",
+          "reason": "INVALID_GEOMETRY",
+          "passed": true
+        },
+        {
+          "scenario": "wrong_range",
+          "state": "RETURN_OR_LAND",
+          "reason": "INVALID_GEOMETRY",
+          "passed": true
+        },
+        {
+          "scenario": "overshoot",
+          "state": "RETURN_OR_LAND",
+          "reason": "INSUFFICIENT_CLEARANCE",
+          "passed": true
+        },
+        {
+          "scenario": "floor",
+          "state": "RETURN_OR_LAND",
+          "reason": "INSUFFICIENT_CLEARANCE",
+          "passed": true
+        },
+        {
+          "scenario": "telemetry_loss",
+          "state": "FAILSAFE",
+          "reason": "TELEMETRY_LOSS",
+          "passed": true
+        },
+        {
+          "scenario": "battery",
+          "state": "FAILSAFE",
+          "reason": "BATTERY_RESERVE",
+          "passed": true
+        },
+        {
+          "scenario": "pilot",
+          "state": "PILOT_OVERRIDE",
+          "reason": "PILOT_OVERRIDE",
+          "passed": true
+        },
+        {
+          "scenario": "rtl",
+          "state": "PILOT_OVERRIDE",
+          "reason": "RTL",
+          "passed": true
+        },
+        {
+          "scenario": "loiter",
+          "state": "PILOT_OVERRIDE",
+          "reason": "LOITER",
+          "passed": true
+        },
+        {
+          "scenario": "timeout",
+          "state": "RETURN_OR_LAND",
+          "reason": "MISSION_TIMEOUT",
+          "passed": true
+        },
+        {
+          "scenario": "emergency",
+          "state": "EMERGENCY",
+          "reason": "EMERGENCY",
+          "passed": true
+        },
+        {
+          "scenario": "temporary_loss",
+          "state": "VISUAL_APPROACH",
+          "reason": "QR_TOO_SMALL",
+          "passed": true
+        },
+        {
+          "scenario": "permanent_loss",
+          "state": "RETURN_OR_LAND",
+          "reason": "TARGET_LOST",
+          "passed": true
+        }
+      ]
+    }
+  ]
+}

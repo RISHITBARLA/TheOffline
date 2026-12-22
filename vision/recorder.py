@@ -52,6 +52,8 @@ class RecordedFrameData:
     two_digit_code: str | None = None
     coverage: CoverageGridSnapshot | None = None
     ground_offset_label: str | None = None
+    optical_center: tuple[float, float] | None = None
+    usable_ratio: float | None = None
 
 
 def allocate_run_dir(runs_root: Path, run_id: str | None = None) -> tuple[str, Path]:
@@ -142,7 +144,10 @@ def annotate_mission_frame(
 
     canvas = packet.image.copy()
     h, w = int(canvas.shape[0]), int(canvas.shape[1])
-    cx, cy = w // 2, h // 2
+    cx, cy = map(round, packet.optical_center or (w/2, h/2))
+    if packet.usable_ratio:
+        dx, dy = round(w*(1-packet.usable_ratio)/2), round(h*(1-packet.usable_ratio)/2)
+        mod.rectangle(canvas, (dx, dy), (w-dx-1, h-dy-1), (155, 140, 82), 1)
 
     # Center crosshair
     mod.line(canvas, (cx - 14, cy), (cx + 14, cy), (200, 200, 200), 1)
@@ -158,6 +163,7 @@ def annotate_mission_frame(
         if cand.a3_sheet_bbox is not None:
             ax, ay, aw, ah = cand.a3_sheet_bbox
             mod.rectangle(canvas, (ax, ay), (ax + aw, ay + ah), (255, 255, 0), 2)
+            mod.putText(canvas, "TOP / A3", (ax, ay+12), mod.FONT_HERSHEY_SIMPLEX, .36, (255, 255, 0), 1)
         tag = "CONFIRMED" if packet.box_state.confirmed else "CAND"
         box_summary = f"BOX: {tag} {packet.box_state.hits}/{packet.box_state.window_size} conf={cand.confidence:.2f}"
         lbl = box_summary if not packet.ground_offset_label else f"{box_summary} {packet.ground_offset_label}"
@@ -174,6 +180,8 @@ def annotate_mission_frame(
     # QR bounding polygon + decoded label
     if packet.qr_result is not None:
         qr = packet.qr_result
+        if any(px < 1 or py < 1 or px >= w-1 or py >= h-1 for px, py in qr.polygon):
+            mod.putText(canvas, "QR AT EDGE", (10, h-14), mod.FONT_HERSHEY_SIMPLEX, .55, (0, 80, 255), 2)
         if len(qr.polygon) >= 4:
             for idx in range(len(qr.polygon)):
                 mod.line(canvas, qr.polygon[idx], qr.polygon[(idx + 1) % len(qr.polygon)], (0, 255, 0), 3)

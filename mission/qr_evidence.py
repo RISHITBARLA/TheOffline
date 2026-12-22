@@ -1,6 +1,7 @@
 """Capture identity, independent votes and bounded evidence storage. No hardware imports."""
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import queue
@@ -16,6 +17,14 @@ from vision.qr_scanner import QRBurstVoter, cv2
 MAX_BURST_S = 2.0
 
 
+def pixel_fingerprint(image):
+    """Check original active pixels, never a decoder variant or browser overlay."""
+    if not hasattr(image, "dtype"):
+        return None
+    data = image if image.flags.c_contiguous else image.tobytes()
+    return hashlib.sha256(data).hexdigest()
+
+
 class Burst:
     """Only one vote per distinct sensor capture, independent of decoder and crop count."""
 
@@ -26,11 +35,14 @@ class Burst:
         self.rejected = None
         self.first = self.last = None
         self.ids = set()
+        self.pixels = set()
+        self._can_vote = False
         self.outcome = None
         self.reason = "NO_FRAME"
 
     def admit(self, frame_id, capture, now):
-        if (not math.isfinite(capture) or not 0 <= now - capture <= MAX_IMAGE_AGE_S
+        self._can_vote = False
+        if (frame_id is None or not math.isfinite(capture) or not 0 <= now - capture <= MAX_IMAGE_AGE_S
                 or (self.last is not None and capture <= self.last) or frame_id in self.ids):
             self.reason = "STALE_FRAME"
             return False
@@ -38,12 +50,22 @@ class Burst:
             self.voter.reset()
             self.invalid.reset()
             self.outcome = None
+            self.rejected = None
             self.first = capture
         self.last = capture
         self.ids.add(frame_id)
+        self._can_vote = True
         return True
 
-    def vote(self, result, miss="DECODE_FAILED"):
+    def vote(self, result, miss="DECODE_FAILED", fingerprint=None):
+        if not self._can_vote:
+            raise ValueError("A new admitted sensor capture is required for each QR vote")
+        self._can_vote = False
+        if result is not None and fingerprint is not None:
+            if fingerprint in self.pixels:
+                self.reason = "STALE_FRAME"
+                return self.outcome
+            self.pixels.add(fingerprint)
         rejected = None
         self.reason = miss
         if result is not None:

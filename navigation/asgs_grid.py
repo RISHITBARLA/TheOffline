@@ -25,6 +25,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import Enum
 import math
+from core.camera_geometry import body_to_camera, world_to_body
 import threading
 from typing import Any, Sequence
 
@@ -330,46 +331,13 @@ def project_ground_point_to_camera(
     """
     if height_above_plane_m <= 0.05:
         return None
-    cy_w, sy_w = math.cos(yaw_rad), math.sin(yaw_rad)
-    # Level horizon frame (forward, right, down)
-    x2 = dn_m * cy_w + de_m * sy_w
-    y1 = -dn_m * sy_w + de_m * cy_w
-    z2 = height_above_plane_m
-
-    # Undo aircraft pitch & roll
-    cp, sp = math.cos(pitch_rad), math.sin(pitch_rad)
-    cr, sr = math.cos(roll_rad), math.sin(roll_rad)
-    body_x = cp * x2 - sp * z2
-    z1 = sp * x2 + cp * z2
-    body_y = cr * y1 + sr * z1
-    body_z = -sr * y1 + cr * z1
-
-    # Undo camera mount yaw offset
-    if camera_yaw_offset_deg != 0.0:
-        th = math.radians(camera_yaw_offset_deg)
-        ct, st = math.cos(th), math.sin(th)
-        pitched_x = body_x * ct + body_y * st
-        pitched_y = -body_x * st + body_y * ct
-    else:
-        pitched_x, pitched_y = body_x, body_y
-    pitched_z = body_z
-
-    # Undo camera mount pitch (0 = nadir, +45 = tilted forward from nadir)
-    if camera_pitch_deg != 0.0:
-        mp = math.radians(camera_pitch_deg)
-        cmp, smp = math.cos(mp), math.sin(mp)
-        cam_fwd = cmp * pitched_x - smp * pitched_z
-        cam_down = smp * pitched_x + cmp * pitched_z
-    else:
-        cam_fwd = pitched_x
-        cam_down = pitched_z
-    cam_right = pitched_y
-
-    if cam_down <= 0.08:
+    world = (dn_m, de_m, height_above_plane_m)
+    x2, y1, _ = world_to_body(world, (0., 0., yaw_rad))
+    body = world_to_body(world, (roll_rad, pitch_rad, yaw_rad))
+    u, v, depth = body_to_camera(body, camera_pitch_deg, camera_yaw_offset_deg)
+    if depth <= 0.08 or not all(map(math.isfinite, (u, v, depth))):
         return None
-
-    px = cx + (cam_right / cam_down) * fx
-    py = cy - (cam_fwd / cam_down) * fy
+    px, py = cx + u * fx / depth, cy + v * fy / depth
     slant_m = math.sqrt(dn_m * dn_m + de_m * de_m + height_above_plane_m * height_above_plane_m)
     return (px, py, slant_m, x2, y1)
 

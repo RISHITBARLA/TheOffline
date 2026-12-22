@@ -15,7 +15,7 @@ import cv2
 import numpy as np
 
 from core.config_loader import load_settings
-from mission.qr_evidence import Burst, TraceWriter
+from mission.qr_evidence import Burst, TraceWriter, pixel_fingerprint
 from mission.qr_trial import MAX_IMAGE_AGE_S
 from mission.qr_payload_parser import QRPayloadParseError, extract_two_digit_code, load_qr_rule
 from vision.qr_geometry import Stream, short_edge
@@ -53,7 +53,7 @@ def recorded(directory):
         if name and Path(name).name != name:
             raise ValueError("Trace images must be siblings of the record")
         image = cv2.imread(str(path.parent / name), cv2.IMREAD_UNCHANGED) if name else None
-        yield dict(row, source="recorded"), image
+        yield dict(row, source="recorded", fingerprint=pixel_fingerprint(image)), image
 
 
 def roi_views(image, row):
@@ -79,6 +79,11 @@ def roi_views(image, row):
         crop = image[y:y+h, x:x+w]
         bounds = row["crop"]
     yield "mission", crop, bounds
+    if row.get("manual_crop"):
+        x, y, w, h = row["manual_crop"]
+        if min(x, y) < 0 or min(w, h) <= 0 or x+w > image.shape[1] or y+h > image.shape[0]:
+            raise ValueError("Verified crop outside frame")
+        yield "manual", image[y:y+h, x:x+w], (x, y, w, h)
 
 
 def evaluate(scanner, rule, record, image, budget_ms, min_sharpness):
@@ -92,7 +97,8 @@ def evaluate(scanner, rule, record, image, budget_ms, min_sharpness):
     elif record.get("source") == "recorded" and capture_age is None:
         skip = "STALE_FRAME"
     if skip:
-        views = ((name, None, None) for name in ("full", "original", "expanded", "rectified", "mission"))
+        names = ["full", "original", "expanded", "rectified", "mission"]
+        views = ((name, None, None) for name in names + (["manual"] if record.get("manual_crop") else []))
     else:
         views = roi_views(image, record)
     for view, crop, bounds in views:
@@ -146,7 +152,7 @@ def evaluate(scanner, rule, record, image, budget_ms, min_sharpness):
                             raw=result.payload if result else None, decoder=result.decoder if result else None,
                             reason=reason, sharpness=round(sharp, 2) if sharp is not None else None,
                             below_gate=sharp is not None and sharp < min_sharpness,
-                            contains_label=contains, short_edge_px=round(edge, 2) if edge else None,
+                            contains_label=contains, corners_found=bool(edge), short_edge_px=round(edge, 2) if edge else None,
                             ppm=round(edge/(17+4*version), 3) if edge and version and result else None,
                             expired=detail.expired, ms=round(ms, 3), diagnosis=""))
     for r in results:
@@ -186,6 +192,9 @@ def summary(rows):
                    below_gate_hits=sum(r["below_gate"] for r in hits),
                    contained=sum(r["contains_label"] is True for r in group),
                    containment_samples=sum(r["contains_label"] is not None for r in group),
+                   with_corners=sum(r["corners_found"] for r in scanned),
+                   sharpness_p10_p50_p90=[round(float(x), 2) for x in np.percentile(
+                       [r["sharpness"] for r in scanned], [10, 50, 90])] if scanned else None,
                    deadline_misses=sum(r["expired"] for r in group),
                    p95_ms=round(float(np.percentile([r["ms"] for r in scanned], 95)), 3) if scanned else None)
 
@@ -204,13 +213,14 @@ def replay_payloads(records, rule):
             raise ValueError("Payload must be text or null")
         if r.get("preview"):
             reason = "PREVIEW_ONLY"
-        elif not burst.admit(r["frame_id"], r["capture_s"], r["now_s"]):
+        elif not burst.admit(r.get("sensor_timestamp_ns") or r["frame_id"], r["capture_s"], r["now_s"]):
             reason = burst.reason
         else:
             if r.get("reason") == "LOW_SHARPNESS":
                 reason = "LOW_SHARPNESS"
             else:
-                burst.vote(QRDecodeResult(raw, "replay", "raw", None) if raw is not None else None)
+                burst.vote(QRDecodeResult(raw, "replay", "raw", None) if raw is not None else None,
+                           fingerprint=r.get("fingerprint"))
                 reason = burst.reason
         confirmed = burst.outcome.confirmed_payload if burst.outcome and reason == "SUCCESS" else None
         code = extract_two_digit_code(confirmed, rule).two_digit_code if confirmed else None
@@ -271,7 +281,8 @@ def main():
             results, details, crops = evaluate(scanner, rule, record, image, args.budget_ms,
                                               settings.vision.qr_min_sharpness)
             rows.extend(results)
-            if args.recorded and "burst_id" in record:
+            if (args.recorded and "burst_id" in record and record.get("capture_s") is not None
+                    and record.get("age_s") is not None):
                 mission = next(r for r in results if r["view"] == "mission")
                 recorded_reads.append(dict(record, session_id=record.get("session_id", "trace"),
                                            raw=mission["raw"] if record.get("reason") != "LOW_SHARPNESS" else None,

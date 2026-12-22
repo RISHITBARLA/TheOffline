@@ -1,4 +1,4 @@
-"""Multi-gate false-positive filter for downward/45-degree box detections (Task 5).
+"""Multi-gate false-positive filter for downward/oblique box detections (Task 5).
 
 Before locking a candidate target in autonomous flight, enforces:
 1. Slant-range minimum pixel floor (drops distant pixel noise).
@@ -199,7 +199,7 @@ class BoxVerifier:
         box_w = float(self._vision.box_width_m)
         box_h = float(self._vision.box_height_m)
         min_dim_m = min(box_l, box_w) * self._size_min_factor
-        # Oblique 45 deg view sees top + front vertical face, so projected depth can span L + H
+        # Oblique view sees top + front vertical face, so projected depth can span L + H
         max_dim_m = (math.hypot(box_l, box_w) + box_h) * self._size_max_factor
         f_avg = self._focal_px(frame_w, frame_h)
 

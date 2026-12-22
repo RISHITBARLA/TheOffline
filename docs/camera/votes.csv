@@ -1,0 +1,6 @@
+session_id,burst_id,expected,code,correct_pair,first_correct_s,false_accept,missed
+fixture,0,00,00,True,0.33,False,False
+fixture,1,07,07,True,0.33,False,False
+fixture,2,,,False,,False,False
+fixture,3,,,False,,False,False
+fixture,4,,,False,,False,False

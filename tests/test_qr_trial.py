@@ -28,6 +28,12 @@ CALIB = CameraCalibration(640, 480, ((600, 0, 320), (0, 600, 240), (0, 0, 1)), (
 DECODE = QRDecodeResult("COMP:42", "test", "gray", None)
 
 
+def legacy_mount():
+    """These recorded fixture distances and expected scan schedules assume 45 degrees."""
+    settings = load_settings()
+    return replace(settings, vision=replace(settings.vision, camera_pitch_deg=45.0))
+
+
 class TrialTest(unittest.TestCase):
     def setUp(self):
         f = self.f = fixture.AutonomousFlowE2ETest()
@@ -80,6 +86,19 @@ class TrialTest(unittest.TestCase):
             self.m.step()
         self.assertEqual(self.m.state, State.AWAIT_START)
         self.assertFalse(f.master.velocity_targets)
+
+    def test_camera_diagnostics_and_unknowns(self):
+        self.base = replace(self.base, vision=load_settings().vision)
+        self.prepare_grid()
+        status = self.m.get_gcs_snapshot()
+        camera = status["vision"]
+        self.assertEqual(camera["depression_deg"], 28)
+        self.assertEqual(camera["tilt_from_nadir_deg"], 62)
+        self.assertAlmostEqual(camera["effective_depression_deg"], 28)
+        self.assertIsNotNone(camera["calibration_id"])
+        self.assertIsNone(camera["distance_uncertainty_m"])
+        self.assertIsNone(status["qr"]["candidate_confidence"])
+        self.assertEqual(status["qr"]["remaining_here"], 0)
 
     def test_web_start_rechecked_and_no_delayed_start(self):
         self.prepare_grid()
@@ -169,7 +188,7 @@ class TrialTest(unittest.TestCase):
         self.assertFalse(self.m._land_requested)
 
     def test_normal_grid_does_not_land_on_baro_dip_wind_or_single_qr_vote(self):
-        defaults = load_settings()
+        defaults = legacy_mount()
         self.base = replace(self.base, mission=defaults.mission, control=defaults.control,
                             vision=defaults.vision)
         self.prepare_grid()
@@ -236,7 +255,7 @@ class TrialTest(unittest.TestCase):
         self.assertEqual(self.observe(x=5, height=5.5), State.BOX_DETECTED)
 
     def test_near_box_uses_forward_descent_from_first_aligned_command(self):
-        settings = load_settings()
+        settings = legacy_mount()
         cmd = qr_trial.guide(settings, 5.5, 2.5, 3.2, 0, 1)
         self.assertGreater(cmd.forward_mps, 0)
         self.assertGreater(cmd.down_mps, 0)
@@ -307,7 +326,7 @@ class TrialTest(unittest.TestCase):
         self.assertGreater(self.f.planner.coverage_map.get_stats().visited_cells, 0)
 
     def test_grid_scan_height_depends_on_qr_resolution_range_and_floor(self):
-        s = load_settings()
+        s = legacy_mount()
         self.assertEqual(qr_trial.grid_scan_levels(s, 4.05, box_range_m=3.8), [3, 2.5, 2])
         self.assertEqual(qr_trial.grid_scan_levels(s, 4.05, box_range_m=2.85), [2.5, 2])
         small = replace(s, vision=replace(s.vision, qr_size_m=0.12))
@@ -319,7 +338,7 @@ class TrialTest(unittest.TestCase):
     def test_grid_early_lock_noisy_bearings_approach_then_decode(self):
         # Simulated 4.05 m handoff. Alternate the measurement across the
         # heading tolerance at 5 Hz while the control loop runs at 10 Hz.
-        defaults = load_settings()
+        defaults = legacy_mount()
         self.base = replace(self.base, mission=defaults.mission, control=defaults.control,
                             vision=defaults.vision)
         self.prepare_grid()
@@ -388,7 +407,7 @@ class TrialTest(unittest.TestCase):
         from vision.qr_scanner import QRScanner, cv2, np
         if not hasattr(cv2, "QRCodeEncoder_create"):
             self.skipTest("Requires OpenCV QR encoder")
-        s = load_settings()
+        s = legacy_mount()
         self.base = replace(self.base, mission=s.mission, control=s.control, vision=s.vision)
         self.prepare_grid()
         m = self.m
@@ -407,7 +426,11 @@ class TrialTest(unittest.TestCase):
 
         def capture(**kwargs):
             self.t += .04
-            return CapturedFrame(None, self.t, 640, 480, "fast", main_y=plane,
+            exposure = plane.copy()
+            # Independent simulated background sensor noise on each exposure.
+            exposure[:12] = np.random.default_rng(int(self.t*100)).integers(
+                70, 80, size=exposure[:12].shape, dtype=np.uint8)
+            return CapturedFrame(None, self.t, 640, 480, "fast", main_y=exposure,
                                  main_y_timestamp_mono=self.t, main_size=(2028, 1520))
 
         camera.get_latest_frame.side_effect = capture
@@ -808,7 +831,11 @@ class TrialTest(unittest.TestCase):
         plane[708:813, 962:1067] = cv2.GaussianBlur((label/18 + 100).astype(np.uint8), (5, 5), .8)
         def capture(**_kw):
             self.t += .05
-            return CapturedFrame(None, self.t, 640, 480, "fast", main_y=plane,
+            exposure = plane.copy()
+            # Independent simulated background sensor noise on each exposure.
+            exposure[:12] = np.random.default_rng(int(self.t*100)).integers(
+                70, 80, size=exposure[:12].shape, dtype=np.uint8)
+            return CapturedFrame(None, self.t, 640, 480, "fast", main_y=exposure,
                                  main_y_timestamp_mono=self.t, main_size=(2028, 1520))
         camera.get_latest_frame.side_effect = capture
         self.m._qr_scan_worker((300, 220, 40, 40), 4, False)
@@ -839,10 +866,13 @@ class TrialTest(unittest.TestCase):
         self.m._decode_crop_with_deskew = mock.Mock(return_value=DECODE)
         camera.get_recent_frames.return_value = []
         plane = np.random.default_rng(426).integers(0, 255, (96, 128), dtype=np.uint8)
+        originals = []
 
         def capture(**kw):
             self.t += .04
-            return CapturedFrame(None, self.t, 64, 48, "fast", main_y=plane, main_size=(128, 96),
+            exposure = np.random.default_rng(426 + len(originals)).integers(0, 255, plane.shape, dtype=np.uint8)
+            originals.append(exposure)
+            return CapturedFrame(None, self.t, 64, 48, "fast", main_y=exposure, main_size=(128, 96),
                                  main_y_timestamp_mono=self.t, metadata={"ExposureTime": 3000},
                                  main_metadata={"SensorTimestamp": int(self.t*1e9), "ExposureTime": 1500})
 
@@ -857,7 +887,7 @@ class TrialTest(unittest.TestCase):
         for row, original in recorded(writer.root):
             self.assertEqual(row["exposure_us"], 1500)
             self.assertEqual(row["crop"], [28, 18, 72, 60])
-            self.assertTrue(np.array_equal(original, plane))
+            self.assertTrue(np.array_equal(original, originals[len(records)]))
             records.append(dict(row, session_id="mock", now_s=row["capture_s"]+row["age_s"]))
         self.assertEqual(list(replay_payloads(records, self.m._qr_rule))[-1]["code"], "42")
 

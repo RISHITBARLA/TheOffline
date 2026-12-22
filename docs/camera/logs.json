@@ -1,0 +1,32 @@
+{
+  "logs": [
+    {
+      "file": "mission_run_0099_start_checks.csv",
+      "rows": 7,
+      "modes": [
+        "LOITER"
+      ],
+      "rejected": 7,
+      "sources": [
+        "Approximate - recovered from pasted text, matched to Pi log"
+      ],
+      "projection_samples": null
+    },
+    {
+      "file": "mission_run_0005.log",
+      "rows": 6,
+      "transitions": [],
+      "qr_attempts": [],
+      "timestamps": 6
+    },
+    {
+      "file": "mission_run_0029.log",
+      "rows": 6,
+      "transitions": [],
+      "qr_attempts": [],
+      "timestamps": 6
+    }
+  ],
+  "new_references": 0,
+  "views": []
+}

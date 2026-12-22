@@ -47,6 +47,7 @@ except (ImportError, OSError):  # optional native zbar library may be missing
     pyzbar = None
     ZBarSymbol = None
 
+from core.camera_geometry import top_scale
 from core.config_loader import CameraConfig, VisionConfig
 
 LOGGER = logging.getLogger(__name__)
@@ -173,15 +174,19 @@ def compute_blur_score(image: Any) -> float:
 
 def estimate_slant_range_m(
     altitude_m: float | None,
-    camera_pitch_deg: float = 45.0,
+    camera_pitch_deg: float | None = None,
     horiz_offset_m: float | None = None,
 ) -> float | None:
-    """Estimate slant range (m) from camera to box along the pitched sightline."""
-    if altitude_m is None or altitude_m <= 0.0:
+    """Height over target and measured horizontal range, or explicit tilt from nadir."""
+    if altitude_m is None or not math.isfinite(altitude_m) or altitude_m <= 0.0:
         return None
-    if horiz_offset_m is not None and horiz_offset_m >= 0.0:
+    if horiz_offset_m is not None:
+        if not math.isfinite(horiz_offset_m) or horiz_offset_m < 0:
+            return None
         return math.hypot(float(altitude_m), float(horiz_offset_m))
-    cos_p = max(0.15, math.cos(math.radians(abs(float(camera_pitch_deg)))))
+    if camera_pitch_deg is None or not -90 < camera_pitch_deg < 90:
+        return None
+    cos_p = math.cos(math.radians(camera_pitch_deg))
     return float(altitude_m) / cos_p
 
 
@@ -325,41 +330,23 @@ def format_qr_resolution_report(
     qr_size_m: float | None = None,
     qr_modules: int | None = None,
 ) -> str:
-    """Format a readable table comparing 640x480 stream vs 4056x3040 still at ``altitude_m``."""
+    """Nominal level-platform estimate. Caller supplies estimated height above ground."""
     size_m = qr_size_m if qr_size_m is not None else vision_cfg.qr_size_m
     modules = qr_modules if qr_modules is not None else vision_cfg.qr_default_modules
-    min_ppm = vision_cfg.qr_min_pixels_per_module
-
-    lores = estimate_qr_pixels_per_module(
-        altitude_m=altitude_m,
-        qr_size_m=size_m,
-        qr_modules=modules,
-        image_width_px=camera_cfg.low_res_width,
-        image_height_px=camera_cfg.low_res_height,
-        hfov_deg=camera_cfg.hfov_deg,
-        min_pixels_per_module=min_ppm,
-    )
-    still = estimate_qr_pixels_per_module(
-        altitude_m=altitude_m,
-        qr_size_m=size_m,
-        qr_modules=modules,
-        image_width_px=camera_cfg.still_width,
-        image_height_px=camera_cfg.still_height,
-        hfov_deg=camera_cfg.hfov_deg,
-        min_pixels_per_module=min_ppm,
-    )
-
-    lines = [
-        f"QR Resolution Estimate @ altitude={altitude_m:.2f}m, "
-        f"QR={size_m * 100:.1f}cm ({modules}x{modules} modules), HFOV={camera_cfg.hfov_deg:.1f}deg:",
-        f"  Ground width : {lores.ground_width_m:.2f} m",
-    ]
-    for label, est in (("Detection 640x480 ", lores), ("Full Still 4056x3040", still)):
-        status = f"OK (>= {min_ppm:.1f} px/mod)" if est.meets_min_ppm else f"TOO SMALL (< {min_ppm:.1f} px/mod)"
-        lines.append(
-            f"  {label}: GSD={est.gsd_m_per_px * 1000:.2f} mm/px | "
-            f"QR={est.qr_width_px:.1f} px | {est.pixels_per_module:.2f} px/module -> {status}"
-        )
+    clearance = altitude_m - vision_cfg.box_height_m
+    if clearance <= 0 or size_m <= 0 or modules <= 0:
+        raise ValueError("Check box height, QR size and module count")
+    cam = camera_cfg
+    lines = [f"Nominal box top at {clearance:.2f}m below level camera, "
+             f"depression {vision_cfg.camera_depression_deg:.1f} deg, QR {size_m:.3f}m / {modules} modules"]
+    for label, w, h in [("Detection", cam.low_res_width, cam.low_res_height),
+                        ("Main Y", cam.fast_main_width, cam.fast_main_height),
+                        ("Full Still", cam.still_width, cam.still_height)]:
+        scale = top_scale(w, h, cam.hfov_deg, cam.vfov_deg, vision_cfg.camera_pitch_deg)
+        pixels = scale*size_m/clearance
+        ppm = pixels/modules
+        gate = "OK" if ppm >= vision_cfg.qr_min_pixels_per_module else "TOO SMALL"
+        lines.append(f"  {label} {w}x{h}: short side ~{pixels:.1f} px | {ppm:.2f} px/module -> {gate}")
     return "\n".join(lines)
 
 

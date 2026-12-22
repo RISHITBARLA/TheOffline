@@ -1,5 +1,7 @@
 # Adaptive Stabilized Grid Search (ASGS) — Implementation, Configuration & Validation Guide
 
+> **Historical 45-degree evaluation.** The provisional mount is now 28 degrees below horizontal, equivalent to 62 degrees forward from nadir. Earlier ranges, scan schedules and coverage figures below describe the old assumptions. See the [updated analysis](camera/README.md).
+
 > **Hardware Validation Status:** ASGS has been verified in offline closed-loop simulation and automated unit/regression tests (`tests/test_asgs.py`, `tools/asgs_benchmark.py`). **Real-world Raspberry Pi 4 + Pixhawk flight testing of ASGS has NOT yet been performed** and must follow the supervised Hardware-Testing & Safety-Validation Checklist in Section 6 before competition use.
 
 ---

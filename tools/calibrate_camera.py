@@ -281,11 +281,13 @@ def write_calibration_json(outcome: CalibrationOutcome, output_path: Path) -> Pa
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse CLI options for camera calibration."""
     parser = argparse.ArgumentParser(
-        description="Calibrate downward IMX477 camera at detector resolution using a checkerboard."
+        description="Calibrate an IMX477 stream using checkerboard images."
     )
     parser.add_argument("--config", default="config/settings.json", help="Path to settings.json")
     parser.add_argument("--output", default=None, help="Output JSON (default: settings.project.camera_calib_config)")
     parser.add_argument("--images-dir", default=None, help="Load existing checkerboard images instead of capturing live")
+    parser.add_argument("--native-size", action="store_true",
+                        help="Fit saved images at their original resolution. Requires --images-dir and --output")
     parser.add_argument("--capture-dir", default="logs/calib_images", help="Where live captured frames are saved")
     parser.add_argument("--cols", type=int, default=9, help="Checkerboard inner corners horizontally (default: 9)")
     parser.add_argument("--rows", type=int, default=6, help="Checkerboard inner corners vertically (default: 6)")
@@ -309,15 +311,23 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Configuration error: {exc}", file=sys.stderr)
         return 2
 
+    if args.native_size and not (args.images_dir and args.output):
+        print("Use --native-size only with --images-dir and a separate --output.", file=sys.stderr)
+        return 2
     out_path = Path(args.output) if args.output else settings.project.camera_calib_config
     run_log = setup_logging(settings.logging, run_tag="calibrate_camera")
     target_w = settings.camera.low_res_width
     target_h = settings.camera.low_res_height
-    print(f"Camera calibration starting ({target_w}x{target_h}, pattern={args.cols}x{args.rows}, log={run_log.name})")
+    print(f"Camera calibration starting (pattern={args.cols}x{args.rows}, log={run_log.name})")
 
     try:
         if args.images_dir:
             images = load_images_from_dir(Path(args.images_dir))
+            if args.native_size:
+                sizes = {im.shape[1::-1] for im in images if im is not None}
+                if len(sizes) != 1:
+                    raise ValueError("Native calibration needs one nonempty stream mode per directory.")
+                target_w, target_h = sizes.pop()
             print(f"Loaded {len(images)} image(s) from {args.images_dir}")
         else:
             cam = DownwardCamera(settings.camera)
