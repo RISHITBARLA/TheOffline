@@ -1,0 +1,20 @@
+{
+  "tools/qr_training/data/qr/research/boof.zip": "a136c676448e9bafbe5c2fe9487728b0da3c823aeace6bc74d1c7fb2f86fe7be",
+  "tools/qr_training/data/qr/research/deb-license.txt": "7ef0a89019bc6803cb90b40b785ca2529b0af926e05159580371166415728e26",
+  "tools/qr_training/data/qr/research/deb.csv": "de1ea4d30098e94ffb376b74eafc0f465b99de5f371ea57393851f0425ad76bc",
+  "tools/qr_training/data/qr/research/s01_free_001_observation.jpg": "ff171e157122e086342e4b395a1fc87295995c92bb1881f88cebb43e8422b8bd",
+  "tools/qr_training/data/qr/research/s01_free_001_reference.jpg": "24cf06a8d65cd46fba4889a8467b73e9de49c368337725f9b7289f8fbf7d1b48",
+  "tools/qr_training/data/qr/research/s01_rotation_001_observation.jpg": "b604f009cd8b75e8dd557a708c26cbbf06dc6b492f6d739c0c9e69c4aaa2fda6",
+  "tools/qr_training/data/qr/research/s01_rotation_001_reference.jpg": "7e692573ceb8bd3ef6895d2eb0c38590bbc27e3de316e6c82fa62feb56e87e43",
+  "tools/qr_training/data/qr/research/s01_translation_001_observation.jpg": "cb0df67b8d386bfd28df24732962c061ec988833db105e5bc649f8573a8a4cd1",
+  "tools/qr_training/data/qr/research/s01_translation_001_reference.jpg": "cbe23b7127b8bc36195691c4bc571248d9f1fc3b0e6cbd266b53f952bce60996",
+  "tools/qr_training/data/qr/research/s01_zoom_001_observation.jpg": "bc4b0581ffc80ee88f8e57f73b9f0ef7560d90e875c662b68708e352d8717b1b",
+  "tools/qr_training/data/qr/research/s01_zoom_001_reference.jpg": "2a0a03931a32b31404084adc65a0d208071cb8d2fd5df9a05bf0365ef1643c09",
+  "tools/qr_training/data/qr/research/zenodo": "3fc28ae4c81b83ecd9e59f211bfd2bb7560bd9cd5d3f4eeeb6e460e9f058cf20",
+  "tools/qr_training/data/qr/horizontal/hashes.json": "30bf2e8c685f5bb1374b0be958829bc444dfa4d98f1537fc6207e896d2887ab1",
+  "tools/qr_training/data/qr/horizontal/truth.json": "149aad22bbb2d2995cf75c5c008bfce3273c9e4f2b1f7efef93bb084407740dd",
+  "models/qr_detector/qr.bin": "f06d8ff9130a7b878f1787060a9da9da93ac1e2b3ae6c39107652f5afac48339",
+  "models/qr_detector/qr.onnx": "ca54e0633fe0cae098da7e3cffdf6816c37e67312e76942535d8c80685eae660",
+  "models/qr_detector/qr.param": "d1480f2528669bfac3dcae22249e56002e64856577e6cfd6fdb0b902439539cd",
+  "models/qr_detector/best.pt": "03edadf2b20f81b43409834bf4b3d29c7f760259615602f1024a64fcf6760bb2"
+}

@@ -49,10 +49,15 @@ class CameraFootprint:
     def project(cls, camera: CameraConfig, height_m: float, usable: float, pitch_deg: float) -> "CameraFootprint":
         pitch = math.radians(pitch_deg)
         half_angle = math.atan(usable * math.tan(math.radians(camera.vfov_deg / 2)))
-        if abs(pitch) + half_angle >= math.pi / 2:
-            raise ValueError("Camera footprint intersects the horizon.")
+        # For a forward camera only use the lower half of the below-horizon
+        # image band. The upper corners have no finite ground intersection.
+        far_angle = pitch + half_angle
+        if far_angle >= math.pi / 2:
+            far_angle = (pitch - half_angle + math.pi / 2) / 2
+        if pitch - half_angle <= -math.pi / 2 or far_angle >= math.pi / 2:
+            raise ValueError("Camera footprint misses the ground.")
         half_width = usable * math.tan(math.radians(camera.hfov_deg / 2))
-        return cls(height_m * math.tan(pitch - half_angle), height_m * math.tan(pitch + half_angle),
+        return cls(height_m * math.tan(pitch - half_angle), height_m * math.tan(far_angle),
                    half_width * height_m * math.cos(pitch), half_width * math.sin(pitch))
 
     def contains(self, forward: float, right: float) -> bool:

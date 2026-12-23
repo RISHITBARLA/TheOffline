@@ -214,7 +214,7 @@ class Stage10ConfigAndMainTest(unittest.TestCase):
     def test_web_launch_startup_requests_landed_state_without_commanding_flight(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            settings = load_settings(_write_ready_temp_configs(root), project_root=root)
+            settings = dataclasses.replace(load_settings(_write_ready_temp_configs(root), project_root=root), inspection=None)
             master = _ReadyTelemetryMaster()
             cam = mock.MagicMock(is_open=True, is_streaming=True)
             cam.get_latest_frame.return_value = None

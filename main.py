@@ -183,6 +183,8 @@ def run_mission_app(
     """Run the mission, with optional supervised Web GCS launch."""
     web_gcs_on = settings.mission.web_gcs_enabled if enable_web_gcs is None else bool(enable_web_gcs)
     if web_launch:
+        if settings.inspection:
+            raise ConfigError("Inspection requires RC arming and takeoff.")
         if not web_gcs_on or settings.mission.qr_trial:
             raise ConfigError("--web-launch requires Web GCS and is separate from the 7 m QR trial.")
     # Ground verification also applies to RC launches.
@@ -391,6 +393,8 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         settings = load_settings(args.config)
+        if args.web_launch and settings.inspection:
+            raise ConfigError("Inspection requires RC arming and takeoff.")
         if args.qr_trial:
             if args.gcs_setup or args.standby_geofence:
                 raise ConfigError("Save the trial circle separately before selecting --qr-trial.")

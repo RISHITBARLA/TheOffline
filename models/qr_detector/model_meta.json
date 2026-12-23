@@ -1,0 +1,9 @@
+{
+  "input_size": 320,
+  "box_class_ids": [
+    0
+  ],
+  "ncnn_threads": 3,
+  "ncnn_fp16": true,
+  "conf_threshold": 0.25
+}

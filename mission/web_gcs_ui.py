@@ -905,7 +905,7 @@ _INDEX_HTML = """<!doctype html>
                 <label>Max Alt (m) <input id="cfgMaxAlt" type="number" step="0.5" placeholder="20.0"></label>
                 <label>QR minimum height (m) <input id="cfgQrAlt" type="number" step="0.5" placeholder="2.0"></label>
                 <label title="An optional shorter search limit. The Pi still enforces the mission deadline during approach and QR scanning.">Search limit (s) <input id="cfgMaxTime" type="number" step="10" placeholder="300"></label>
-                <label>Camera Pitch (deg) <input id="cfgCamPitch" type="number" step="1" placeholder="45"></label>
+                <label>Mount from nadir (90 = horizontal) <input id="cfgCamPitch" type="number" step="1" max="90" placeholder="90"></label>
                 <label style="grid-column: span 2;">Search Algorithm
                   <select id="cfgSearchAlgo">
                     <option value="lawnmower">Lawn Mower Grid Search</option>
@@ -1427,7 +1427,7 @@ _INDEX_HTML = """<!doctype html>
         max_altitude_m: maxAlt,
         qr_scan_altitude_m: qrAltRaw === '' ? null : parseFloat(qrAltRaw),
         max_search_time_s: maxTimeRaw === '' ? null : parseFloat(maxTimeRaw),
-        camera_pitch_deg: camPitchRaw === '' ? 45.0 : parseFloat(camPitchRaw),
+        camera_pitch_deg: camPitchRaw === '' ? 90.0 : parseFloat(camPitchRaw),
         search_algorithm: document.getElementById('cfgSearchAlgo').value || 'zigzag',
         qr_regex: qrRegex,
         qr_capture_group: parseInt(document.getElementById('cfgQrGroup').value || '1', 10),
@@ -2725,13 +2725,23 @@ _INDEX_HTML = """<!doctype html>
           `Pitch ${d.vision.camera_pitch_deg ?? 0}° | Offset: ${off ? `fwd=${off.forward_m}m right=${off.right_m}m` : 'none'}`;
 
         const qb = document.getElementById('qrBanner');
+        const inspection = d.inspection;
+        const center = d.map?.target_box_ne;
         const signals = [
+          center && ('Box N ' + center[0] + ' E ' + center[1] + ' m'),
+          center && ('Range ' + (fm.distance_to_box_m ?? '--') + ' m'),
+          center && inspection && ('Orbit ' + inspection.orbit_deg + ' / 720 deg'),
+          inspection?.depression_deg != null && ('QR depression ' + inspection.depression_deg.toFixed(1)
+             + ' deg / ' + inspection.projected_px.toFixed(0) + ' px'),
+          inspection && ('RTL ' + inspection.rtl), inspection?.rtl_check,
           fm.stop_source, 'FC ' + tel.mode, !tel.required_fresh_ok && 'STALE TELEMETRY',
           d.first_start_blocker && 'First start rejection ' + d.first_start_blocker.reason,
           fm.boundary_inhibit && 'BOUNDARY INHIBIT',
           'Fence outer ' + (fm.outer_distance_m ?? '--') + ' m / inner ' + (dFence ?? '--') + ' m',
           'Preview frames ' + (d.qr.preview_scans ?? 0), 'Mission bursts ' + d.qr.qr_attempts,
           d.qr.last_gate, 'Stale frames ' + (d.qr.stale_frames ?? 0),
+          ...Object.entries(d.qr.vision || {}).filter(([k,v]) => v != null)
+            .map(([k,v]) => k.replaceAll('_',' ') + ' ' + JSON.stringify(v)),
           d.qr.trace && 'Trace drops ' + d.qr.trace.dropped
         ];
         document.getElementById('scanDiagnostics').textContent = signals.filter(Boolean).join(' | ');
@@ -2742,6 +2752,9 @@ _INDEX_HTML = """<!doctype html>
           chip.className = 'qr-code-chip';
           chip.textContent = d.qr.two_digit_code;
           qb.replaceChildren(chip, 'MISSION QR ' + saveStatus + ' (raw=' + (d.qr.decoded_text || '') + ')');
+        } else if (center && inspection?.depression_deg != null) {
+          qb.className = 'banner mono';
+          qb.textContent = d.status_reason + ' | Mission bursts ' + d.qr.qr_attempts;
         } else if (d.qr.step_altitudes_m?.length && ['BOX_DETECTED', 'TARGET_ALIGNMENT', 'QR_SCANNING', 'RESULT_VALIDATION'].includes(d.mission_state)) {
           qb.className = 'banner mono';
           const heights = d.qr.step_altitudes_m, index = d.qr.step_index;

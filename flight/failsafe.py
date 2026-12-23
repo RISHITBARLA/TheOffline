@@ -115,7 +115,7 @@ class FailsafeWatchdog:
             )
 
         # 3. Position / Attitude staleness during active GUIDED flight
-        if current_state in ACTIVE_GUIDED_STATES:
+        if current_state in ACTIVE_GUIDED_STATES or current_state == MissionState.RTL:
             stale_limit = self._safety.telemetry_stale_timeout_s
             pos = snap.position
             pos_age = (now - pos.local_timestamp_mono) if (pos and pos.local_timestamp_mono is not None) else None
@@ -129,7 +129,7 @@ class FailsafeWatchdog:
                 )
 
         # 4. GPS quality + EKF check (debounced over gps_loss_grace_s)
-        if current_state in ACTIVE_GUIDED_STATES or current_state in {MissionState.ARMED, MissionState.AWAIT_START}:
+        if current_state in ACTIVE_GUIDED_STATES or current_state in {MissionState.ARMED, MissionState.AWAIT_START, MissionState.RTL}:
             gps_err = self._check_gps_and_ekf(snap, now)
             if gps_err is not None:
                 if self._gps_bad_since is None:

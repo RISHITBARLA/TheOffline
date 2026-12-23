@@ -1,0 +1,113 @@
+{
+  "backend": "yolo_ncnn",
+  "counts": {
+    "oracle_roi": {
+      "images": 1232,
+      "pred": 960,
+      "truth": 1232,
+      "tp": 325
+    },
+    "all": {
+      "images": 536,
+      "pred": 428,
+      "truth": 1232,
+      "tp": 153
+    },
+    "blurred": {
+      "images": 45,
+      "pred": 43,
+      "truth": 65,
+      "tp": 9
+    },
+    "bright_spots": {
+      "images": 32,
+      "pred": 22,
+      "truth": 97,
+      "tp": 0
+    },
+    "brightness": {
+      "images": 28,
+      "pred": 31,
+      "truth": 85,
+      "tp": 0
+    },
+    "close": {
+      "images": 40,
+      "pred": 30,
+      "truth": 40,
+      "tp": 28
+    },
+    "curved": {
+      "images": 50,
+      "pred": 33,
+      "truth": 60,
+      "tp": 6
+    },
+    "damaged": {
+      "images": 37,
+      "pred": 32,
+      "truth": 43,
+      "tp": 8
+    },
+    "glare": {
+      "images": 50,
+      "pred": 39,
+      "truth": 53,
+      "tp": 5
+    },
+    "high_version": {
+      "images": 33,
+      "pred": 35,
+      "truth": 37,
+      "tp": 33
+    },
+    "lots": {
+      "images": 7,
+      "pred": 6,
+      "truth": 420,
+      "tp": 0
+    },
+    "monitor": {
+      "images": 17,
+      "pred": 13,
+      "truth": 17,
+      "tp": 13
+    },
+    "nominal": {
+      "images": 65,
+      "pred": 48,
+      "truth": 78,
+      "tp": 9
+    },
+    "noncompliant": {
+      "images": 16,
+      "pred": 10,
+      "truth": 26,
+      "tp": 1
+    },
+    "pathological": {
+      "images": 23,
+      "pred": 20,
+      "truth": 23,
+      "tp": 20
+    },
+    "perspective": {
+      "images": 35,
+      "pred": 24,
+      "truth": 35,
+      "tp": 7
+    },
+    "rotations": {
+      "images": 44,
+      "pred": 34,
+      "truth": 133,
+      "tp": 14
+    },
+    "shadows": {
+      "images": 14,
+      "pred": 8,
+      "truth": 20,
+      "tp": 0
+    }
+  }
+}

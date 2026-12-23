@@ -7,7 +7,7 @@ import unittest
 from unittest import mock
 
 import main
-from core.config_loader import load_settings
+from tests import legacy_settings as load_settings
 from flight.movement_controller import MovementController
 from flight.pixhawk_connection import MAV_CMD_NAV_LAND
 from mission import qr_trial

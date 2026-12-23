@@ -25,7 +25,7 @@ except ImportError:  # pragma: no cover - installed via apt python3-gpiozero on 
     LED = None
 
 from core.config_loader import MissionConfig
-from mission.mission_states import MissionState
+from mission.mission_states import INSPECTION_STAGES, MissionState
 
 LOGGER = logging.getLogger(__name__)
 
@@ -127,6 +127,11 @@ STATE_PATTERNS: dict[MissionState, SignalPattern] = {
         buzzer_steps=((True, 0.08), (False, 0.08)),
     ),
 }
+
+
+for index, stage in enumerate(INSPECTION_STAGES):
+    STATE_PATTERNS[stage] = SignalPattern(stage.value.lower(), ((True, .20 + .05*index), (False, .20)), _SILENT_STEPS)
+STATE_PATTERNS[MissionState.RTL] = SignalPattern("rtl", ((True, .75), (False, .25)), _SILENT_STEPS)
 
 
 def _default_led_factory(pin: int) -> Any:

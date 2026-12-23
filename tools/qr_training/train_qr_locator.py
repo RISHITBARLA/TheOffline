@@ -98,6 +98,7 @@ def main():
     parser.add_argument("--epochs", type=int, choices=range(1, 51), default=50)
     parser.add_argument("--device", default="0")
     parser.add_argument("--batch", type=int, default=4)
+    parser.add_argument("--weights", type=Path, default=Path("yolo11n.pt"), help="Initial field checkpoint")
     parser.add_argument("--field", type=Path, help="Validated qr.yaml or box.yaml from field_dataset")
     parser.add_argument("--sizes", type=int, nargs="+", default=[320, 640])
     args = parser.parse_args()
@@ -105,7 +106,7 @@ def main():
         if args.field.name not in {"qr.yaml", "box.yaml"} or not args.field.is_file():
             parser.error("Expected qr.yaml or box.yaml from field_dataset")
         for size in args.sizes:
-            train(args.field.resolve().parent, args.field.stem, size, Path("yolo11n.pt").resolve(), args)
+            train(args.field.resolve().parent, args.field.stem, size, args.weights.resolve(), args)
         return
     dataset = ROOT / (ROOT / "current.txt").read_text()
     for size in args.sizes:

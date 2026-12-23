@@ -535,6 +535,14 @@ class PixhawkConnection:
                 time.sleep(pace_s)
         return sent
 
+    def request_home_position(self) -> None:
+        """Ask the connected autopilot for HOME_POSITION (242), without changing home."""
+        master = self._require_master()
+        system, component = self._target_ids()
+        with self._tx_lock:
+            master.mav.command_long_send(system, component, MAV_CMD_REQUEST_MESSAGE, 0,
+                                         242., 0., 0., 0., 0., 0., 0.)
+
     def request_autopilot_version(self) -> None:
         """Send a read-only MAV_CMD_REQUEST_MESSAGE for AUTOPILOT_VERSION (msg 148)."""
         master = self._require_master()

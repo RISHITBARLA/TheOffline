@@ -1,0 +1,158 @@
+{
+  "simulator_sha256": "ce13268183ba588eeb3719478f3556b1d4353f09b1859082bd33ac8a795ac637",
+  "defaults_sha256": "5e01345b45d1c6190b28bece5638bbdd4cf1cce35e05bbbf480ab24d2b51aa0e",
+  "outcomes": [
+    {
+      "scenario": "happy_path",
+      "passed": true,
+      "state": "RTL",
+      "reason": "Landed and disarmed",
+      "rtl_parameters": {
+        "RTL_ALT_TYPE": 0.0,
+        "RALLY_TOTAL": 0.0,
+        "RTL_ALT_M": 5.0,
+        "RTL_CLIMB_MIN_M": 0.0,
+        "RTL_ALT_FINAL_M": 0.0,
+        "RTL_SPEED_MS": 2.0,
+        "WP_SPD": 10.0,
+        "WP_SPD_UP": 1.25,
+        "WP_SPD_DN": 1.25
+      },
+      "orbit_deg": 718.19,
+      "landed": true,
+      "landing_error_m": 0.007,
+      "bursts": 1,
+      "p95_step_ms": 0.589,
+      "over_100ms": 0,
+      "transitions": [
+        "SELF_CHECK",
+        "READY",
+        "ARMED",
+        "AWAIT_START",
+        "SEARCHING",
+        "BOX_DETECTED",
+        "TARGET_LOCK",
+        "TARGET_APPROACH",
+        "ORBIT_1",
+        "ORBIT_2",
+        "CENTER_REFINEMENT",
+        "QR_VIEWPOINT_CALCULATION",
+        "QR_SCANNING",
+        "RESULT_VALIDATION",
+        "MISSION_COMPLETE",
+        "RTL"
+      ]
+    },
+    {
+      "scenario": "decoy_qr",
+      "passed": true,
+      "state": "RTL",
+      "reason": "Landed and disarmed",
+      "rtl_parameters": {
+        "RTL_ALT_TYPE": 0.0,
+        "RALLY_TOTAL": 0.0,
+        "RTL_ALT_M": 5.0,
+        "RTL_CLIMB_MIN_M": 0.0,
+        "RTL_ALT_FINAL_M": 0.0,
+        "RTL_SPEED_MS": 2.0,
+        "WP_SPD": 10.0,
+        "WP_SPD_UP": 1.25,
+        "WP_SPD_DN": 1.25
+      },
+      "orbit_deg": 718.72,
+      "landed": true,
+      "landing_error_m": 0.008,
+      "bursts": 2,
+      "p95_step_ms": 0.578,
+      "over_100ms": 0,
+      "transitions": [
+        "SELF_CHECK",
+        "READY",
+        "ARMED",
+        "AWAIT_START",
+        "SEARCHING",
+        "BOX_DETECTED",
+        "TARGET_LOCK",
+        "TARGET_APPROACH",
+        "ORBIT_1",
+        "ORBIT_2",
+        "CENTER_REFINEMENT",
+        "QR_VIEWPOINT_CALCULATION",
+        "QR_SCANNING",
+        "RESULT_VALIDATION",
+        "MISSION_COMPLETE",
+        "RTL"
+      ]
+    },
+    {
+      "scenario": "unread_alt_heading",
+      "passed": true,
+      "state": "RETURN_OR_LAND",
+      "reason": "QR unreadable after bounded attempts. NO_QR_CORNERS",
+      "rtl_parameters": {
+        "RTL_ALT_TYPE": 0.0,
+        "RALLY_TOTAL": 0.0,
+        "RTL_ALT_M": 5.0,
+        "RTL_CLIMB_MIN_M": 0.0,
+        "RTL_ALT_FINAL_M": 0.0,
+        "RTL_SPEED_MS": 2.0,
+        "WP_SPD": 10.0,
+        "WP_SPD_UP": 1.25,
+        "WP_SPD_DN": 1.25
+      },
+      "orbit_deg": 718.65,
+      "landed": true,
+      "landing_error_m": 0.561,
+      "bursts": 3,
+      "p95_step_ms": 0.605,
+      "over_100ms": 0,
+      "transitions": [
+        "SELF_CHECK",
+        "READY",
+        "ARMED",
+        "AWAIT_START",
+        "SEARCHING",
+        "BOX_DETECTED",
+        "TARGET_LOCK",
+        "TARGET_APPROACH",
+        "ORBIT_1",
+        "ORBIT_2",
+        "CENTER_REFINEMENT",
+        "QR_VIEWPOINT_CALCULATION",
+        "QR_SCANNING",
+        "RETURN_OR_LAND"
+      ]
+    },
+    {
+      "scenario": "pilot_override",
+      "passed": true,
+      "state": "EMERGENCY",
+      "reason": "Left GUIDED for LOITER while armed. Pi control stopped."
+    },
+    {
+      "scenario": "gps_loss",
+      "passed": true,
+      "state": "FAILSAFE",
+      "reason": "GPS fix degraded (NO_FIX, need >= 3)."
+    },
+    {
+      "scenario": "low_battery",
+      "passed": true,
+      "state": "FAILSAFE",
+      "reason": "Battery voltage 9.00V <= reserve 10.50V."
+    },
+    {
+      "scenario": "fence_edge",
+      "passed": true,
+      "reason": "Boundary check blocked motion toward safe edge; holding zero velocity.",
+      "state": "SEARCHING"
+    }
+  ],
+  "base_ports": [
+    14810,
+    14830,
+    14850,
+    14870
+  ],
+  "vision": "Scripted detections and payloads, local ArduCopter SITL"
+}

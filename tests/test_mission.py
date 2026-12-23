@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from core.config_loader import load_settings
+from tests import legacy_settings as load_settings
 from core.logging_setup import DroneClock
 from flight.movement_controller import MovementController
 from flight.pixhawk_connection import MAV_CMD_NAV_LAND, PixhawkConnection

@@ -506,6 +506,10 @@ class SearchPlanner:
                 # Narrowest cross-track swath of the tilted camera on the box-top plane.
                 width = 2 * (self._view.width_intercept + self._view.near_m * self._view.width_slope)
                 spacing = width * (1 - nav.strip_overlap_ratio)
+                if vision.camera_pitch_deg + self._camera_cfg.vfov_deg / 2 >= 90:
+                    # Do not widen zigzag lanes because a horizon-facing camera
+                    # sees distant terrain with poor spatial resolution.
+                    spacing = min(spacing, self._strip_spacing_m)
                 if spacing > 0.1:
                     lanes = generate_lawnmower_waypoints(
                         boundary, self._altitude_m, spacing, self._angle_rad, self._start_pos,

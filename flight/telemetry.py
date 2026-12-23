@@ -41,6 +41,11 @@ MAV_SYS_STATUS_SENSOR_RC_RECEIVER = 1 << 16
 # Older Copter firmware selects checks. Newer firmware selects checks to skip.
 ALL_CHECKS = {"ARMING_CHECK": 1, "ARMING_SKIPCHK": 0}
 
+# Older Copter parameters are in cm and cm/s. Newer names carry SI units.
+RTL_PARAMETERS = ("RTL_ALT_TYPE", "RALLY_TOTAL", "RTL_ALT", "RTL_ALT_M", "RTL_CLIMB_MIN",
+                  "RTL_CLIMB_MIN_M", "RTL_ALT_FINAL", "RTL_ALT_FINAL_M", "RTL_SPEED", "RTL_SPEED_MS",
+                  "WPNAV_SPEED", "WP_SPD", "WPNAV_SPEED_UP", "WP_SPD_UP", "WPNAV_SPEED_DN", "WP_SPD_DN")
+
 COPTER_MODE_NAMES: dict[int, str] = {
     0: "STABILIZE",
     1: "ACRO",
@@ -283,6 +288,9 @@ class TelemetrySnapshot:
     rc: RcChannelsState | None = None
     vfr_hud: VfrHudState | None = None
     stream_last_rx_mono: dict[str, float] = field(default_factory=dict)
+    rtl_parameters: dict[str, float] = field(default_factory=dict)
+    armed_home_gps: tuple[float, float, float] | None = None
+    home_gps: tuple[float, float, float] | None = None
     landed_state: int | None = None
     prearm_healthy: bool | None = None
     rc_healthy: bool | None = None
@@ -291,6 +299,30 @@ class TelemetrySnapshot:
     launch_interlock: str | None = None
     arming_checks_disabled: bool = False
     arming_parameters: dict[str, int] = field(default_factory=dict)
+
+    def rtl_blocker(self, safety) -> str | None:
+        """Check return destination policy and configured targets without writing FC parameters."""
+        values = self.rtl_parameters
+        if values.get("RALLY_TOTAL") != 0 or values.get("RTL_ALT_TYPE") != 0:
+            return "Require verified home-relative RTL and zero rally points"
+
+        def metres(current, legacy):
+            return values[current] if current in values else values.get(legacy, math.nan) / 100
+
+        altitude = metres("RTL_ALT_M", "RTL_ALT")
+        climb = metres("RTL_CLIMB_MIN_M", "RTL_CLIMB_MIN")
+        final = metres("RTL_ALT_FINAL_M", "RTL_ALT_FINAL")
+        speed = metres("RTL_SPEED_MS", "RTL_SPEED") or metres("WP_SPD", "WPNAV_SPEED")
+        up = metres("WP_SPD_UP", "WPNAV_SPEED_UP")
+        down = metres("WP_SPD_DN", "WPNAV_SPEED_DN")
+        height, _ = self.control_altitude(safety.telemetry_stale_timeout_s)
+        if (height is None or not 0 <= climb <= safety.max_altitude_m - height
+                or not safety.min_altitude_m <= altitude <= safety.max_altitude_m or final != 0):
+            return "Check RTL altitude, minimum climb and automatic landing parameters"
+        if (not 0 < speed <= safety.max_horizontal_speed_mps or not 0 < up <= safety.max_vertical_speed_mps
+                or not 0 < down <= safety.max_vertical_speed_mps):
+            return "Check RTL and waypoint speed limits"
+        return None
 
     @property
     def launch_health_blocker(self) -> str | None:
@@ -385,6 +417,9 @@ class TelemetryStore:
         self._statustexts: deque[str] = deque(maxlen=20)
         self._counts: Counter[str] = Counter()
         self._last_rx_mono: dict[str, float] = {}
+        self._armed_home_gps = None
+        self._rtl_parameters = {}
+        self._home_gps = None
         self._landed_state: int | None = None
         self._prearm_healthy: bool | None = None
         self._rc_healthy: bool | None = None
@@ -421,18 +456,28 @@ class TelemetryStore:
             # packs must not replace its voltage or refresh its sample age.
             if msg_type == "BATTERY_STATUS" and getattr(msg, "id", 0) != 0:
                 return
-            if msg_type in {"EXTENDED_SYS_STATE", "COMMAND_ACK", "SYS_STATUS", "BATTERY_STATUS", "RC_CHANNELS", "PARAM_VALUE"}:
+            if msg_type in {"HOME_POSITION", "EXTENDED_SYS_STATE", "COMMAND_ACK", "SYS_STATUS", "BATTERY_STATUS", "RC_CHANNELS", "PARAM_VALUE"}:
                 hb = self._heartbeat
-                if hb is None and msg_type in {"EXTENDED_SYS_STATE", "COMMAND_ACK", "PARAM_VALUE"}:
+                if hb is None and msg_type in {"HOME_POSITION", "EXTENDED_SYS_STATE", "COMMAND_ACK", "PARAM_VALUE"}:
                     return
                 if hb and (msg.get_srcSystem(), msg.get_srcComponent()) != (hb.system_id, hb.component_id):
                     return
             self._counts[msg_type] += 1
             self._last_rx_mono[msg_type] = now_mono
-            if msg_type == "EXTENDED_SYS_STATE":
+            if msg_type == "HOME_POSITION":
+                self._home_gps = None
+                lat, lon, alt = float(msg.latitude), float(msg.longitude), float(msg.altitude)
+                if (hb.armed and -900000000 <= lat <= 900000000 and -1800000000 <= lon <= 1800000000
+                        and (lat or lon) and -1000000 <= alt <= 10000000):
+                    self._home_gps = (lat / 1e7, lon / 1e7, alt / 1000)
+                    if self._armed_home_gps is None:
+                        self._armed_home_gps = self._home_gps
+            elif msg_type == "EXTENDED_SYS_STATE":
                 self._landed_state = int(msg.landed_state)
             elif msg_type == "PARAM_VALUE":
                 name = _decode_statustext(msg.param_id)
+                if name in RTL_PARAMETERS:
+                    self._rtl_parameters[name] = float(msg.param_value)
                 if name in ALL_CHECKS:
                     value = float(msg.param_value)
                     if not value.is_integer() or not 0 <= value <= 0xFFFFFFFF:
@@ -506,6 +551,10 @@ class TelemetryStore:
                 system_id=src_sys,
                 component_id=src_comp,
             )
+            if not state.armed or not self._heartbeat or not self._heartbeat.armed:
+                self._home_gps = self._armed_home_gps = None
+                if state.armed:
+                    self._rtl_parameters.clear()
             self._heartbeat = state
             if state.armed:
                 self._arming_readback_mono = None
@@ -818,6 +867,9 @@ class TelemetryStore:
                 rc=self._rc,
                 vfr_hud=self._vfr_hud,
                 stream_last_rx_mono=dict(self._last_rx_mono),
+                home_gps=self._home_gps,
+                armed_home_gps=self._armed_home_gps,
+                rtl_parameters=dict(self._rtl_parameters),
                 landed_state=self._landed_state,
                 prearm_healthy=self._prearm_healthy,
                 rc_healthy=self._rc_healthy,
@@ -1082,6 +1134,14 @@ class TelemetryService:
                 self._connection.send_gcs_heartbeat()
                 self.check_and_request_streams(now_mono=started)
                 self._check_arming_configuration(started)
+                hb = self.store.get_snapshot().heartbeat
+                if hb and hb.armed and started - getattr(self, "_last_home_request", -math.inf) >= .9:
+                    self._last_home_request = started
+                    self._connection.request_home_position()
+                    if started - getattr(self, "_last_rtl_read", -math.inf) >= 10:
+                        self._last_rtl_read = started
+                        for name in RTL_PARAMETERS:
+                            self._connection.request_param_read(name)
             except Exception:
                 LOGGER.exception("Failed sending 1 Hz GCS HEARTBEAT.")
             elapsed = time.monotonic() - started

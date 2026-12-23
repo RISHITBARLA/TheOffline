@@ -1,3 +1,5 @@
+See [current inspection QR training and deployment](../../docs/DRONE_QR.md) for the active model. The following notes describe the earlier standalone pilot.
+
 # QR locator pilot
 
 Run commands from the repository root. No camera, mission or flight process is required.

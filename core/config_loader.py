@@ -357,6 +357,77 @@ class MissionConfig:
 
 
 @dataclass(frozen=True)
+class InspectionConfig:
+    """All distances in metres and bearings clockwise from north."""
+
+    orbit_count: int
+    orbit_radius_m: float
+    orbit_speed_mps: float
+    orbit_altitude_m: float
+    orbit_tolerance_deg: float
+    orbit_deviation_m: float
+    orbit_timeout_s: float
+    standoff_m: float
+    approach_speed_mps: float
+    arrival_m: float
+    vehicle_radius_m: float
+    clearance_margin_m: float
+    position_allowance_m: float
+    max_center_scatter_m: float
+    max_ekf_variance: float
+    qr_surface: str
+    face_bearing_deg: float
+    edge_margin_ratio: float
+    min_projected_px: float
+    max_incidence_deg: float
+    qr_altitude_step_m: float
+    qr_range_step_m: float
+    qr_azimuth_step_deg: float
+    max_adjustments: int
+    rtl_timeout_s: float
+
+    def clearance(self, v: VisionConfig) -> float:
+        return (math.hypot(v.box_length_m, v.box_width_m) / 2 + self.vehicle_radius_m
+                + self.clearance_margin_m + self.position_allowance_m)
+
+    def validate(self, safety, v, camera, control, mission):
+        for key, value in vars(self).items():
+            if key == "qr_surface":
+                if value not in ("top", "vertical"):
+                    raise ConfigError("inspection.qr_surface must be top or vertical")
+                continue
+            if type(value) not in (int, float) or not math.isfinite(value) or value < 0 or (
+                    value == 0 and key not in ("face_bearing_deg", "max_adjustments")):
+                raise ConfigError(f"Invalid inspection.{key}")
+        if (type(self.orbit_count) is not int or self.orbit_count != 2
+                or type(self.max_adjustments) is not int or self.max_adjustments > 20
+                or not 1 <= mission.qr_max_scan_attempts <= 21
+                or v.qr_burst_frames != 5 or not 2 <= v.qr_burst_min_votes <= 5):
+            raise ConfigError("Inspection requires two orbits, bounded retries and five-frame consensus")
+        if (not 0 < min(camera.hfov_deg, camera.vfov_deg) or max(camera.hfov_deg, camera.vfov_deg) >= 180
+                or not all(math.isfinite(x) and x > 0 for x in (camera.hfov_deg, camera.vfov_deg,
+                    v.qr_size_m, v.box_length_m, v.box_width_m, v.box_height_m))
+                or not -180 <= v.camera_yaw_offset_deg <= 180 or self.face_bearing_deg >= 360
+                or self.edge_margin_ratio >= .5 or self.max_incidence_deg >= 90
+                or self.qr_azimuth_step_deg > 90 or self.min_projected_px > camera.fast_main_height
+                or v.qr_size_m > min(v.box_width_m, v.box_length_m if self.qr_surface == "top" else v.box_height_m)):
+            raise ConfigError("Invalid camera or QR surface geometry")
+        if (self.orbit_tolerance_deg > 5 or self.arrival_m >= self.orbit_deviation_m
+                or self.max_center_scatter_m > self.position_allowance_m
+                or min(self.standoff_m - self.arrival_m, self.orbit_radius_m - self.orbit_deviation_m)
+                <= self.clearance(v) or self.orbit_altitude_m <= v.box_height_m
+                or math.degrees(self.orbit_speed_mps / self.orbit_radius_m) > control.max_yaw_rate_deg_s
+                or self.orbit_speed_mps ** 2 / self.orbit_radius_m > control.max_horizontal_accel_mps2
+                or self.orbit_timeout_s < 2 * math.tau * self.orbit_radius_m / self.orbit_speed_mps):
+            raise ConfigError("Unsafe inspection clearance, tolerance, speed or timeout")
+        if ((safety.min_altitude_m is not None and self.orbit_altitude_m < safety.min_altitude_m + self.arrival_m)
+                or (safety.max_altitude_m is not None and self.orbit_altitude_m > safety.max_altitude_m - self.arrival_m)
+                or (safety.max_horizontal_speed_mps is not None
+                    and max(self.approach_speed_mps, self.orbit_speed_mps) > safety.max_horizontal_speed_mps)):
+            raise ConfigError("Inspection outside flight limits")
+
+
+@dataclass(frozen=True)
 class AppSettings:
     """Complete validated configuration tree loaded from ``config/settings.json``."""
 
@@ -371,6 +442,7 @@ class AppSettings:
     vision: VisionConfig
     navigation: NavigationConfig
     mission: MissionConfig
+    inspection: InspectionConfig | None
 
 
 def load_settings(
@@ -644,8 +716,8 @@ def load_settings(
         raise ConfigError("'vision.camera_yaw_offset_deg' must be a number.")
 
     cam_pitch_deg = vis_raw.get("camera_pitch_deg", 0.0)
-    if isinstance(cam_pitch_deg, bool) or not isinstance(cam_pitch_deg, (int, float)) or not (-60.0 <= float(cam_pitch_deg) <= 80.0):
-        raise ConfigError("'vision.camera_pitch_deg' must be a number between -60 and 80 degrees (0=nadir, 45=45 deg forward).")
+    if isinstance(cam_pitch_deg, bool) or not isinstance(cam_pitch_deg, (int, float)) or not (-60.0 <= float(cam_pitch_deg) <= 90.0):
+        raise ConfigError("'vision.camera_pitch_deg' must be a number between -60 and 90 degrees (0=nadir, 90=horizontal).")
 
     det_mp = vis_raw.get("detector_multiprocess", False)
     if not isinstance(det_mp, bool):
@@ -881,6 +953,11 @@ def load_settings(
         max_uav_phase_time_s=_mis_pos_float("max_uav_phase_time_s", 300.0),
     )
 
+    try:
+        inspection = InspectionConfig(**_require_section(raw, "inspection", resolved_path))
+    except TypeError as exc:
+        raise ConfigError(f"Invalid inspection settings: {exc}") from exc
+    inspection.validate(safety_cfg, vision_cfg, camera_cfg, control_cfg, mission_cfg)
     return AppSettings(
         project_root=root,
         settings_path=resolved_path,
@@ -893,6 +970,7 @@ def load_settings(
         vision=vision_cfg,
         navigation=navigation_cfg,
         mission=mission_cfg,
+        inspection=inspection,
     )
 
 

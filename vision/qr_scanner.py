@@ -686,7 +686,7 @@ class QRScanner:
             decode_time_ms=res.decode_time_ms,
         )
 
-    def scan_frame(self, image: Any, *, fast_preview: bool = False) -> QRDecodeResult | None:
+    def scan_frame(self, image: Any, *, fast_preview: bool = False, zxing_only: bool = False) -> QRDecodeResult | None:
         """Attempt QR decode across variants using zxing-cpp -> pyzbar -> OpenCV fallback.
 
         When ``fast_preview=True``, decodes raw grayscale only to keep Raspberry Pi CPU low (~10 ms).
@@ -704,7 +704,7 @@ class QRScanner:
                 fast_list.append(("pyzbar", self._pyzbar_decoder))
             if not fast_list or max(variants[0][1].shape[:2]) <= 640:
                 fast_list.append(("opencv", self._opencv_decoder))
-            decoders = tuple(fast_list)
+            decoders = tuple(pair for pair in fast_list if not zxing_only or pair[0] == "zxingcpp")
         else:
             variants = self._variant_builder(image, self._config)
             decoders = (
@@ -731,7 +731,7 @@ class QRScanner:
 
                 if trace is not None:
                     trace.attempts.append(dict(
-                        decoder=decoder_name, variant=variant_name, error=error,
+                        decoder=decoder_name, variant=variant_name, error=error, size=list(variant_img.shape[1::-1]) if hasattr(variant_img, "shape") else None,
                         ms=round((time.perf_counter() - then) * 1000, 3),
                         texts=[item[0] for item in candidates],
                         corners=[_scale_polygon(item[2], scale) for item in candidates],

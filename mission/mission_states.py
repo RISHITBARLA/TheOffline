@@ -11,7 +11,7 @@ from vision.qr_scanner import QRDecodeResult
 
 
 class MissionState(str, Enum):
-    """Exact 14 mission states governing autonomous search and safety handling."""
+    """Mission states governing autonomous search and safety handling."""
 
     BOOT = "BOOT"
     SELF_CHECK = "SELF_CHECK"
@@ -20,6 +20,13 @@ class MissionState(str, Enum):
     AWAIT_START = "AWAIT_START"
     SEARCHING = "SEARCHING"
     BOX_DETECTED = "BOX_DETECTED"
+    TARGET_LOCK = "TARGET_LOCK"
+    TARGET_APPROACH = "TARGET_APPROACH"
+    ORBIT_1 = "ORBIT_1"
+    ORBIT_2 = "ORBIT_2"
+    CENTER_REFINEMENT = "CENTER_REFINEMENT"
+    QR_VIEWPOINT_CALCULATION = "QR_VIEWPOINT_CALCULATION"
+    RTL = "RTL"
     TARGET_ALIGNMENT = "TARGET_ALIGNMENT"
     QR_SCANNING = "QR_SCANNING"
     RESULT_VALIDATION = "RESULT_VALIDATION"
@@ -29,9 +36,19 @@ class MissionState(str, Enum):
     EMERGENCY = "EMERGENCY"
 
 
+INSPECTION_STAGES = (
+    MissionState.TARGET_LOCK,
+    MissionState.TARGET_APPROACH,
+    MissionState.ORBIT_1,
+    MissionState.ORBIT_2,
+    MissionState.CENTER_REFINEMENT,
+    MissionState.QR_VIEWPOINT_CALCULATION,
+)
+
 # Active autonomous states where leaving GUIDED mode latches permanent EMERGENCY.
 ACTIVE_GUIDED_STATES: frozenset[MissionState] = frozenset(
     {
+        *INSPECTION_STAGES,
         MissionState.SEARCHING,
         MissionState.BOX_DETECTED,
         MissionState.TARGET_ALIGNMENT,
@@ -56,8 +73,12 @@ ALLOWED_TRANSITIONS: dict[MissionState, frozenset[MissionState]] = {
     MissionState.SEARCHING: frozenset(
         {MissionState.BOX_DETECTED, MissionState.RETURN_OR_LAND, MissionState.FAILSAFE, MissionState.EMERGENCY}
     ),
+    **{state: frozenset({following, MissionState.FAILSAFE, MissionState.EMERGENCY, MissionState.RETURN_OR_LAND})
+       for state, following in zip(INSPECTION_STAGES, (*INSPECTION_STAGES[1:], MissionState.QR_SCANNING))},
+    MissionState.RTL: frozenset({MissionState.EMERGENCY}),
     MissionState.BOX_DETECTED: frozenset(
         {
+            MissionState.TARGET_LOCK,
             MissionState.TARGET_ALIGNMENT,
             MissionState.SEARCHING,
             MissionState.RETURN_OR_LAND,
@@ -94,7 +115,7 @@ ALLOWED_TRANSITIONS: dict[MissionState, frozenset[MissionState]] = {
         }
     ),
     MissionState.MISSION_COMPLETE: frozenset(
-        {MissionState.RETURN_OR_LAND, MissionState.FAILSAFE, MissionState.EMERGENCY}
+        {MissionState.RTL, MissionState.RETURN_OR_LAND, MissionState.FAILSAFE, MissionState.EMERGENCY}
     ),
     MissionState.RETURN_OR_LAND: frozenset({MissionState.FAILSAFE, MissionState.EMERGENCY}),
     MissionState.FAILSAFE: frozenset({MissionState.RETURN_OR_LAND, MissionState.EMERGENCY}),
@@ -156,6 +177,8 @@ class QrScanCompletedEvent:
     votes: int = 0
     total_frames: int = 0
     error: str | None = None
+    captures: tuple[tuple[str, float], ...] = ()
+    epoch: int | None = None
 
 
 @dataclass(frozen=True)

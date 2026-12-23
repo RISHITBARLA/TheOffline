@@ -90,6 +90,13 @@ def build(index, out, task):
     with index.open(encoding="utf-8-sig", newline="") as f:
         rows = list(csv.DictReader(f))
     assignments = split_sessions(rows)
+    prints = {}
+    for row in rows:
+        if "print_id" in row:
+            label = row["print_id"].strip()
+            split = assignments[row["session_id"]]
+            if not label or prints.setdefault(label, split) != split:
+                raise ValueError("Missing print ID or print leakage")
     seen, ids, stamps, checked = {}, set(), set(), []
     for r in rows:
         session = r["session_id"]
@@ -102,8 +109,25 @@ def build(index, out, task):
         source = index.parent / r["image_path"]
         image = cv2.imread(str(source))
         digest = check_pixels(image, seen, source)
-        text = (index.parent / r[task+"_label_path"]).read_text(encoding="utf8")
         visible = r[task+"_visible"].lower()
+        if task == "qr" and "corners" in r:
+            from vision.drone_qr import checked_quad
+            if not all(r[k].strip() for k in ("blur", "quality", "payload")):
+                raise ValueError(f"Incomplete manual annotation {source}")
+            text = ""
+            if visible in {"1","true"}:
+                points = checked_quad(json.loads(r["corners"]), image.shape)
+                if points is None or r["payload"] == "NONE":
+                    raise ValueError(f"Invalid QR corners or payload {source}")
+                lo, hi = points.min(0), points.max(0)
+                box = np.r_[(lo+hi)/2, hi-lo] / (image.shape[1::-1]*2)
+                text = "0 " + " ".join(map(str, box))
+                r["short_px"] = float(np.linalg.norm(points-np.roll(points,1,axis=0),axis=1).min())
+            elif r["corners"].strip():
+                raise ValueError(f"Unexpected corners for negative {source}")
+            r["pixel_sha256"] = digest
+        else:
+            text = (index.parent / r[task+"_label_path"]).read_text(encoding="utf8")
         if (image.shape[1::-1] != (int(r["width"]), int(r["height"]))
                 or visible not in {"0", "1", "true", "false"}
                 or bool(labels(text)) != (visible in {"1", "true"})):
@@ -118,6 +142,8 @@ def build(index, out, task):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
             hashes[path.relative_to(out).as_posix()] = hashlib.sha256(data).hexdigest()
+    if task == "qr" and "corners" in rows[0]:
+        (out / "truth.json").write_text(json.dumps(rows,indent=2),encoding="utf8")
     config = dict(path=out.resolve().as_posix(), train="images/train", val="images/val", test="images/test",
                   names=["cache_box" if task == "box" else "qr"])
     for name, obj in (("sessions.json", assignments), ("hashes.json", hashes), (task+".yaml", config)):

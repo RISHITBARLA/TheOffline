@@ -135,6 +135,7 @@ class ResultLogger:
         votes: int | None = None,
         total_frames: int | None = None,
         target_offset_m: tuple[float, float] | None = None,
+        inspection: dict | None = None,
     ) -> SavedMissionResult:
         """Atomically save raw payload, two-digit code, timestamp, position, and evidence image."""
         self._results_dir.mkdir(parents=True, exist_ok=True)
@@ -185,6 +186,9 @@ class ResultLogger:
                 "image_file": image_path.name if image_path is not None else None,
             },
         }
+
+        if inspection is not None:
+            payload_dict["inspection"] = inspection
 
         json_path = self._results_dir / f"result_{result_id:04d}.json"
         json_bytes = (json.dumps(payload_dict, indent=2) + "\n").encode("utf-8")

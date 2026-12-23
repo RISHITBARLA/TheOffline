@@ -69,7 +69,7 @@ def trial_settings(settings: AppSettings) -> AppSettings:
         raise ConfigError("QR trial needs enough separate frames for consensus.")
     levels = tuple(h for h in SCAN_LEVELS_M if h > floor) + (floor,)
     return replace(
-        settings,
+        settings, inspection=None,
         safety=replace(safety, min_altitude_m=floor) if safety.min_altitude_m is not None else safety,
         control=replace(settings.control, max_yaw_rate_deg_s=min(
             TRIAL_YAW_LIMIT_DEG_S, settings.control.max_yaw_rate_deg_s)),

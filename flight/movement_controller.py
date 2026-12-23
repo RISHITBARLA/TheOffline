@@ -156,6 +156,7 @@ class MovementController:
         self._last_vz = 0.0
 
         self._guided_session_active = False
+        self._rtl_handoff = False
         self._emergency_latched = False
 
     @property
@@ -186,6 +187,8 @@ class MovementController:
 
     def _check_mode_and_telemetry_guard(self, snap: TelemetrySnapshot) -> str | None:
         """Return None if movement command is allowed, otherwise a rejection reason."""
+        if self._rtl_handoff:
+            return "Guidance permanently released for RTL."
         if self._emergency_latched:
             return "EMERGENCY latched: mode changed away from GUIDED; controller will not auto-resume."
         if not self._limits_configured:
@@ -514,7 +517,7 @@ class MovementController:
         if snap.heartbeat_age_s > self._mav_cfg.heartbeat_timeout_s:
             LOGGER.error("Cannot send LAND: autopilot heartbeat stale (%.2fs).", snap.heartbeat_age_s)
             return False
-        if self._emergency_latched or not snap.heartbeat.armed or snap.heartbeat.mode != self._safety.guided_mode_name:
+        if self._rtl_handoff or self._emergency_latched or not snap.heartbeat.armed or snap.heartbeat.mode != self._safety.guided_mode_name:
             LOGGER.warning("LAND inhibited outside an armed, active GUIDED session.")
             return False
         LOGGER.warning("Requesting Pixhawk LAND (MAV_CMD_NAV_LAND)...")
@@ -522,6 +525,21 @@ class MovementController:
         self._last_vx = 0.0
         self._last_vy = 0.0
         self._last_vz = 0.0
+        return True
+
+    def request_mission_rtl(self, home: tuple[float, float, float]) -> bool:
+        """Last-moment mode/home check. Inhibit all further setpoints before transmitting."""
+        snap = self._telemetry.get_snapshot()
+        age = snap.stream_age_s("HOME_POSITION")
+        if (not home or snap.home_gps != home or snap.armed_home_gps != home or age is None
+                or snap.rtl_blocker(self._safety)
+                or not 0 <= age <= self._safety.telemetry_stale_timeout_s
+                or not snap.heartbeat or not snap.heartbeat.armed
+                or self._check_mode_and_telemetry_guard(snap)):
+            return False
+        self._rtl_handoff = True
+        self._guided_session_active = False
+        self._conn.send_rtl_command()
         return True
 
     def request_rtl(self) -> bool:
@@ -536,6 +554,8 @@ class MovementController:
             return False
         if snap.heartbeat_age_s > self._mav_cfg.heartbeat_timeout_s:
             LOGGER.error("Cannot send RTL: autopilot heartbeat stale (%.2fs).", snap.heartbeat_age_s)
+            return False
+        if self._rtl_handoff:
             return False
         LOGGER.warning("Requesting Pixhawk RTL (MAV_CMD_DO_SET_MODE -> RTL) and latching Pi EMERGENCY stop...")
         self._conn.send_rtl_command()

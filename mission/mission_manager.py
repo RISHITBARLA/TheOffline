@@ -1,9 +1,4 @@
-"""Non-blocking 14-state autonomous mission state machine.
-
-States:
-  BOOT -> SELF_CHECK -> READY -> ARMED -> AWAIT_START -> SEARCHING ->
-  BOX_DETECTED -> TARGET_ALIGNMENT -> QR_SCANNING -> RESULT_VALIDATION ->
-  MISSION_COMPLETE -> RETURN_OR_LAND  (+ FAILSAFE and EMERGENCY)
+"""Non-blocking search, two-orbit inspection, QR evidence and Pixhawk handoff.
 
 Safety design:
 - Vision runs in a separate background thread and passes detections via queue.
@@ -43,10 +38,11 @@ from core.runtime_lock import acquire_mission_lock, release_mission_lock
 from flight.failsafe import FailsafeAction, FailsafeDecision, FailsafeWatchdog
 from flight.movement_controller import MovementController, validate_movement_safety_limits
 from flight.pixhawk_connection import WEB_TAKEOFF_M
-from flight.telemetry import MAV_LANDED_STATE_IN_AIR, TelemetrySnapshot, TelemetryStore
+from flight.telemetry import MAV_LANDED_STATE_IN_AIR, MAV_LANDED_STATE_ON_GROUND, TelemetrySnapshot, TelemetryStore
 from mission.web_launch import LAUNCH_COMMANDS, WebLaunch
 from mission.mission_states import (
     ACTIVE_GUIDED_STATES,
+    INSPECTION_STAGES,
     MissionState,
     MissionTransition,
     QrScanCompletedEvent,
@@ -59,7 +55,7 @@ from mission.qr_payload_parser import (
     QrRuleConfig,
     extract_two_digit_code,
 )
-from mission import qr_trial
+from mission import inspection, qr_trial
 from mission.qr_evidence import Burst, MAX_BURST_S, TraceWriter
 from vision.qr_geometry import Stream, short_edge
 from mission.result_logger import ResultLogger, SavedMissionResult, atomic_write_bytes
@@ -91,6 +87,7 @@ from vision.camera import CapturedFrame, DownwardCamera
 from vision.fast_camera import FastCamera, crop_main_y
 from vision.frame_quality import FrameQualityAssessor, FrameQualityReport
 from vision.qr_scanner import (
+    cv2,
     trace_decode,
     QRDecodeResult,
     QRScanner,
@@ -188,6 +185,24 @@ class MissionManager:
     ) -> None:
         self._settings = settings
         self._trial = settings.mission.qr_trial
+        self._inspect = settings.inspection
+        self._drone_qr = None
+        self._qr_vision = {}
+        self._orbit: inspection.Orbit | None = None
+        self._initial_center = None
+        self._observations: dict[tuple[int, int], LocalPointNE] = {}
+        self._scatter = None
+        self._inliers = 0
+        self._entry_leg = False
+        self._views: list[inspection.View] = []
+        self._view: inspection.View | None = None
+        self._actual_view: inspection.View | None = None
+        self._attempt_started = self._unframed_since = None
+        self._start_home = None
+        self._rtl_sent = None
+        self._rtl_confirmed = False
+        self._rtl_status = "Idle"
+        self._rtl_landed = False
         self._hover_since: float | None = None
         self._aligned_since: float | None = None
         self._stationary_since: float | None = None
@@ -219,7 +234,7 @@ class MissionManager:
         self._planner = search_planner
         if search_planner is not None:
             search_planner.configure_camera(
-                settings.vision, parallel_only=self._trial, calibration=self._camera_calibration
+                settings.vision, parallel_only=self._parallel_search, calibration=self._camera_calibration
             )
         self._camera = camera
         self._box_detector = box_detector
@@ -249,7 +264,7 @@ class MissionManager:
         self._last_start_blocker = ""
         self._first_start_blocker = None
         self._remote_cmd_queue: queue.Queue[RemoteCommandEvent] = queue.Queue(maxsize=16)
-        self._launch = WebLaunch(web_launch_code, telemetry, movement, self._launch_blocker)
+        self._launch = WebLaunch(None if self._inspect else web_launch_code, telemetry, movement, self._launch_blocker)
 
         self._stop_event = threading.Event()
         self._nav_lock = threading.Lock()
@@ -521,6 +536,8 @@ class MissionManager:
                                status_time: float = 0.0) -> tuple[bool, str]:
         """Accept a validated ground-station command onto the non-blocking mission queue."""
         cmd = str(command).strip().lower()
+        if self._state == MissionState.RTL:
+            return False, "Pixhawk controls RTL. Use RC for pilot takeover."
         if cmd in LAUNCH_COMMANDS:
             return self._launch.submit(cmd, launch_code, confirmed, status_time)
         valid = {
@@ -646,7 +663,7 @@ class MissionManager:
             bm = BoundaryManager(definition, margin_m=margin_m, origin=chosen_origin)
             planner = SearchPlanner(bm, self._settings.camera, self._settings.navigation, self._settings.safety)
             planner.configure_camera(
-                self._settings.vision, parallel_only=self._trial, calibration=self._camera_calibration
+                self._settings.vision, parallel_only=self._parallel_search, calibration=self._camera_calibration
             )
         except (BoundaryError, ConfigError, ValueError) as exc:
             return (False, str(exc))
@@ -765,8 +782,8 @@ class MissionManager:
                 if isinstance(raw_cam_pitch, bool) or not isinstance(raw_cam_pitch, (int, float)) or not math.isfinite(float(raw_cam_pitch)):
                     raise ValueError("'camera_pitch_deg' must be numeric (0=nadir, 45=45 deg forward).")
                 cam_pitch_deg = float(raw_cam_pitch)
-                if not (-60.0 <= cam_pitch_deg <= 80.0):
-                    raise ValueError("'camera_pitch_deg' must lie within [-60, 80] degrees.")
+                if not (-60.0 <= cam_pitch_deg <= 90.0):
+                    raise ValueError("'camera_pitch_deg' must lie within [-60, 90] degrees.")
             else:
                 cam_pitch_deg = self._settings.vision.camera_pitch_deg
 
@@ -825,6 +842,8 @@ class MissionManager:
             new_mission = dataclasses.replace(self._settings.mission, qr_scan_altitude_m=qr_alt)
             validate_movement_safety_limits(new_safety)
             validate_navigation_ready(new_nav, new_safety)
+            if self._inspect:
+                self._inspect.validate(new_safety, new_vision, self._settings.camera, self._settings.control, new_mission)
             new_rule = QrRuleConfig(
                 regex=regex_str,
                 capture_group=cap_group_raw,
@@ -840,7 +859,8 @@ class MissionManager:
                 rebuilt_bm = BoundaryManager(cur_bm.definition, margin_m=margin_m, origin=cur_bm.origin)
                 rebuilt_planner = SearchPlanner(rebuilt_bm, self._settings.camera, new_nav, new_safety)
                 rebuilt_planner.configure_camera(
-                    new_vision, parallel_only=self._trial, calibration=self._camera_calibration
+                    new_vision, parallel_only=self._trial or bool(self._inspect and search_algo == "zigzag"),
+                    calibration=self._camera_calibration
                 )
         except (ValueError, ConfigError, BoundaryError, re.error) as exc:
             return (False, str(exc))
@@ -955,6 +975,8 @@ class MissionManager:
             climb_rate_mps = snap.vfr_hud.climb_mps
         if self._launch.takeoff_sent and self._state in {MissionState.ARMED, MissionState.AWAIT_START}:
             target_alt_m = WEB_TAKEOFF_M
+        elif self._inspect and self._state in (*INSPECTION_STAGES, MissionState.QR_SCANNING, MissionState.RESULT_VALIDATION):
+            target_alt_m = self._view.altitude if self._view else self._inspect.orbit_altitude_m
         elif self._state in {MissionState.BOX_DETECTED, MissionState.TARGET_ALIGNMENT, MissionState.QR_SCANNING}:
             target_alt_m = self._current_qr_target_alt_m(snap)
         else:
@@ -991,6 +1013,7 @@ class MissionManager:
             plan_status = self._last_plan_status
             box_state = self._last_box_state
             box_coord_locked = self._box_coord_locked and self._state in {
+                *INSPECTION_STAGES, MissionState.MISSION_COMPLETE, MissionState.RTL,
                 MissionState.BOX_DETECTED, MissionState.TARGET_ALIGNMENT,
                 MissionState.QR_SCANNING, MissionState.RESULT_VALIDATION,
             }
@@ -1217,11 +1240,26 @@ class MissionManager:
         )
 
         launch = self._launch.status(snap)
+        preview_allowed = not self._inspect or self._state in (
+            MissionState.BOOT, MissionState.SELF_CHECK, MissionState.READY)
         return {
             "timestamp_mono": snap.captured_mono,
             "launch": launch,
             "mission_state": self._state.value,
             "status_reason": self._status_reason,
+            "inspection": {
+                "orbit_deg": round(math.degrees(self._orbit.radians), 1) if self._orbit else 0,
+                "scatter_m": self._scatter,
+                "depression_deg": self._view.depression_deg if self._view else None,
+                "projected_px": self._view.pixels if self._view else None,
+                "rtl": self._rtl_status,
+                "home_gps": snap.home_gps,
+                "rtl_check": (snap.rtl_blocker(self._settings.safety) if self._inspect and armed_now
+                              and self._settings.safety.max_altitude_m is not None
+                              and self._settings.safety.max_vertical_speed_mps is not None
+                              and self._settings.safety.max_horizontal_speed_mps is not None
+                              and self._settings.safety.min_altitude_m is not None else None),
+            },
             "remote_hold_active": self._remote_hold_active,
             "camera": cam_status
             if cam_status is not None
@@ -1412,8 +1450,9 @@ class MissionManager:
                 ),
             },
             "qr": {
-                "decoded_text": self._decoded_qr_text,
-                "two_digit_code": self._decoded_two_digit,
+                "vision": self._qr_vision,
+                "decoded_text": self._decoded_qr_text if not self._inspect or self._saved_result else None,
+                "two_digit_code": self._decoded_two_digit if not self._inspect or self._saved_result else None,
                 "saved_result_id": self._saved_result.result_id if self._saved_result else None,
                 "save_failed": self._result_save_failed,
                 "qr_attempts": self._mission_bursts,
@@ -1423,11 +1462,11 @@ class MissionManager:
                 "trace": self._trace_writer.stats() if self._trace_writer else None,
                 "step_altitudes_m": list(self._qr_step_altitudes),
                 "step_index": self._qr_step_index,
-                "attempt_log": list(self._qr_attempt_log)[-15:],
-                "live_qr_text": self._live_preview_qr.payload if self._live_preview_qr is not None else None,
-                "live_qr_code": self._live_preview_qr_code,
+                "attempt_log": [] if self._inspect else list(self._qr_attempt_log)[-15:],
+                "live_qr_text": None if not preview_allowed else self._live_preview_qr.payload if self._live_preview_qr is not None else None,
+                "live_qr_code": None if not preview_allowed else self._live_preview_qr_code,
                 "live_qr_decoder": self._live_preview_qr.decoder if self._live_preview_qr is not None else None,
-                "live_qr_note": self._live_preview_qr_note,
+                "live_qr_note": None if not preview_allowed else self._live_preview_qr_note,
             },
             "map": {
                 "origin": origin_payload,
@@ -1493,7 +1532,7 @@ class MissionManager:
                 if max_steps is not None and steps >= max_steps:
                     break
                 if not stay_alive_on_terminal:
-                    if self._state == MissionState.EMERGENCY:
+                    if self._state == MissionState.EMERGENCY or self._rtl_landed:
                         break
                     if self._state in {MissionState.RETURN_OR_LAND, MissionState.FAILSAFE} and self._land_requested:
                         break
@@ -1573,6 +1612,11 @@ class MissionManager:
         self._update_flight_distance_metrics(snap)
         if self._check_guided_emergency(snap):
             return self._state
+        if self._state == MissionState.RTL:
+            self._monitor_rtl(snap, now_mono)
+            return self._state
+        if self._state == MissionState.EMERGENCY:
+            return self._state
         self._process_remote_commands()
 
         if self._state == MissionState.BOOT:
@@ -1642,6 +1686,28 @@ class MissionManager:
                 MissionState.RETURN_OR_LAND,
                 f"Mission limit reached ({self._settings.mission.max_uav_phase_time_s:g} s).{coverage_note} Returning to the Start position to land.",
             )
+            return self._state
+
+        if self._inspect and self._state in ACTIVE_GUIDED_STATES and self._state != MissionState.RETURN_OR_LAND:
+            try:
+                if not self._inspection_ready(snap, now_mono):
+                    return self._state
+                if now_mono - self._last_navigation_log >= 2.0:
+                    self._last_navigation_log = now_mono
+                    LOGGER.info("Navigation %s | %s | orbit %.1f deg", self._state.value, self._status_reason,
+                                math.degrees(self._orbit.radians) if self._orbit else 0.)
+                if self._state in INSPECTION_STAGES or self._state == MissionState.BOX_DETECTED:
+                    self._step_inspection(snap, now_mono)
+                elif self._state == MissionState.QR_SCANNING:
+                    self._scan_view(snap, now_mono)
+                else:
+                    handlers[self._state](snap, now_mono)
+            except Exception as exc:
+                LOGGER.exception("Inspection stopped")
+                if self._rtl_sent is not None:
+                    self._transition(MissionState.EMERGENCY, "RTL transmission uncertain. Check Pixhawk mode.")
+                else:
+                    self._enter_failsafe(str(exc))
             return self._state
 
         if (self._staged_approach and self._state in ACTIVE_GUIDED_STATES
@@ -1836,15 +1902,19 @@ class MissionManager:
                     and math.hypot(p.vn_mps, p.ve_mps) <= 0.20 and abs(p.vd_mps) <= 0.15)
 
     @property
+    def _parallel_search(self) -> bool:
+        return self._trial or bool(self._inspect and self._settings.navigation.search_algorithm == "zigzag")
+
+    @property
     def _staged_approach(self) -> bool:
         """Use visual servoing for multi-level forward-camera missions and grid trials."""
         bm, vision = self._boundary, self._settings.vision
-        return self._trial or bool(
+        return not self._inspect and (self._trial or bool(
             bm and (bm.definition.grid_meta is not None or (
                 self._settings.mission.qr_scan_altitude_m is not None and len(vision.qr_step_down_altitudes_m) > 1))
             and 0 < vision.camera_pitch_deg < 90 - self._settings.camera.vfov_deg / 2
             and vision.camera_yaw_offset_deg == 0
-        )
+        ))
 
     @property
     def _forward_grid(self) -> bool:
@@ -2017,6 +2087,7 @@ class MissionManager:
         pos = snap.position
         assert pos and pos.north_m is not None and pos.east_m is not None
         self._home_pos = LocalPointNE(pos.north_m, pos.east_m)
+        self._start_home = snap.home_gps if snap.home_gps == snap.armed_home_gps else None
         self._last_track_pos = self._home_pos
         self._total_distance_flown_m = 0.0
         self._max_distance_from_home_m = 0.0
@@ -2438,6 +2509,17 @@ class MissionManager:
             self._last_ground_offset = vision_evt.ground_offset
             cand = vision_evt.box_state.candidate
             self._last_box_bbox = (cand.a3_sheet_bbox or cand.bbox) if cand else None
+            if self._inspect:
+                self._movement.hold_position()
+                if not vision_evt.box_ne or not all(map(math.isfinite, vision_evt.box_ne)):
+                    self._enter_failsafe("Confirmed target without reliable world projection")
+                    return
+                self._target_box_ne = self._initial_center = LocalPointNE(*vision_evt.box_ne)
+                self._target_lock_mono = now_mono
+                self._box_coord_locked = True
+                self._observations = {(0, 0): self._initial_center}
+                self._transition(MissionState.BOX_DETECTED, f"Box detected at {self._initial_center}. Braking.")
+                return
             locked = self._lock_or_refine_box_target(snap, vision_evt.ground_offset, now_mono, initial_lock=True)
             self._movement.hold_position()
             if not locked and vision_evt.ground_offset is not None:
@@ -2462,6 +2544,14 @@ class MissionManager:
                 f"Confirmed box detection (multi-frame cluster).{lock_note}",
             )
             return
+        if self._inspect:
+            age = now_mono - max(self._vision_after, self._last_detection_mono)
+            if age > qr_trial.MAX_IMAGE_AGE_S:
+                self._movement.hold_position()
+                self._status_reason = "Waiting for fresh detector frames"
+                if age > self._settings.mission.box_lost_timeout_s:
+                    self._trial_return("Detector unavailable during search.")
+                return
         if new_image and vision_evt is not None and vision_evt.tentative:
             self._tentative_hit_until_mono = now_mono + 3.0
 
@@ -2571,8 +2661,8 @@ class MissionManager:
             target_east_m=wp.east_m,
             target_alt_m=wp.altitude_m,
             cruise_speed_mps=cmd_speed,
-            yaw_toward_target=self._staged_approach,
-            target_yaw_rad=planner.grid_scan_yaw(cur_pt, wp) if self._forward_grid else wp.view_yaw_rad,
+            yaw_toward_target=self._staged_approach or bool(self._inspect),
+            target_yaw_rad=planner.grid_scan_yaw(cur_pt, wp) if self._forward_grid or self._inspect else wp.view_yaw_rad,
         )
         if outcome.boundary_blocked or (not outcome.sent and not outcome.rate_limited):
             self._status_reason = f"{progress} | Blocked: {outcome.reason}"
@@ -2899,6 +2989,236 @@ class MissionManager:
         self._transition(MissionState.TARGET_ALIGNMENT, f"{reason} Reacquiring at the same scan height.")
         return True
 
+    def _inspection_ready(self, snap, now):
+        cfg, safety = self._inspect, self._settings.safety
+        if self._remote_hold_active:
+            self._movement.hold_position()
+            self._aligned_since = None
+            if self._qr_scan_in_progress:
+                self._scan_epoch += 1
+                self._qr_scan_in_progress = False
+            return False
+        if (not self._trial_pose_valid(snap) or self._navigation_blocker(snap)
+                or not self._evaluate_telemetry_freshness(snap)[2]
+                or not 0 <= snap.ekf.pos_horiz_variance <= cfg.max_ekf_variance):
+            self._movement.hold_position()
+            self._aligned_since = None
+            if self._qr_scan_in_progress:
+                self._scan_epoch += 1
+                self._qr_scan_in_progress = False
+            self._status_reason = "Holding for reliable telemetry and position inside geofence."
+            if self._pose_missing_since is None:
+                self._pose_missing_since = now
+            elif now - self._pose_missing_since >= safety.telemetry_stale_timeout_s:
+                self._enter_failsafe(self._status_reason)
+            return False
+        self._pose_missing_since = None
+        if not safety.min_altitude_m <= snap.position.relative_alt_m <= safety.max_altitude_m:
+            raise ValueError("Altitude outside limits")
+        if self._state != MissionState.SEARCHING:
+            if not self._box_coord_locked or not self._target_box_ne:
+                raise ValueError("Missing inspection target")
+            if self._state in (MissionState.QR_SCANNING, MissionState.RESULT_VALIDATION, MissionState.MISSION_COMPLETE):
+                if not self._orbit or not self._orbit.complete(2, cfg) or self._scatter is None or not self._view:
+                    raise ValueError("Missing two-orbit inspection proof")
+            if self._state in (MissionState.ORBIT_1, MissionState.ORBIT_2):
+                if now - self._orbit.started > cfg.orbit_timeout_s:
+                    raise ValueError("Two-orbit timeout")
+            elif self._state != MissionState.QR_SCANNING:
+                if now - self._transitions[-1].timestamp_mono > self._settings.mission.approach_timeout_s:
+                    raise ValueError(f"{self._state.value} timed out")
+        return True
+
+    def _move_inspection(self, snap, goal, height, yaw):
+        cfg, p = self._inspect, snap.position
+        here = LocalPointNE(p.north_m, p.east_m)
+        if not inspection.safe_leg(self._boundary, here, goal, self._target_box_ne,
+                                   cfg.clearance(self._settings.vision)):
+            raise ValueError("Unsafe leg near box or geofence")
+        at_goal = (distance_ne_m(here, goal) <= cfg.arrival_m
+                   and abs(height - p.relative_alt_m) <= cfg.arrival_m
+                   and abs(math.remainder(yaw - snap.attitude.yaw_rad, math.tau)) <= qr_trial.HEADING_TOLERANCE_RAD
+                   and self._stationary(snap))
+        if at_goal:
+            self._movement.hold_position()
+            return True
+        result = self._movement.fly_toward_ne(goal.north_m, goal.east_m, height,
+                                              cfg.approach_speed_mps, target_yaw_rad=yaw)
+        self._check_motion(result)
+        return False
+
+    @staticmethod
+    def _check_motion(result):
+        if result.boundary_blocked or not (result.sent or result.rate_limited):
+            raise ValueError(f"Inspection motion blocked: {result.reason}")
+
+    def _step_inspection(self, snap, now):
+        cfg, p, box = self._inspect, snap.position, self._target_box_ne
+        here = LocalPointNE(p.north_m, p.east_m)
+        yaw = inspection.bearing(here, box) - math.radians(self._settings.vision.camera_yaw_offset_deg)
+        event = _latest_from_queue(self._vision_queue)
+        if self._state == MissionState.BOX_DETECTED:
+            self._movement.hold_position()
+            if self._stationary(snap) and now - self._box_detected_mono >= self._settings.mission.box_settle_s:
+                self._transition(MissionState.TARGET_LOCK, f"Target locked at {box}")
+        elif self._state == MissionState.TARGET_LOCK:
+            self._movement.hold_position()
+            self._target_approach_ne = inspection.approach(self._settings, self._boundary, here, box)
+            self._transition(MissionState.TARGET_APPROACH, f"Approaching box from {distance_ne_m(here, box):.1f} m")
+        elif self._state == MissionState.TARGET_APPROACH:
+            if not self._move_inspection(snap, self._target_approach_ne, cfg.orbit_altitude_m, yaw):
+                return
+            if not self._entry_leg and cfg.standoff_m != cfg.orbit_radius_m:
+                self._entry_leg = True
+                self._target_approach_ne = inspection.circle(box, cfg.orbit_radius_m, inspection.bearing(box, here))
+                return
+            inspection.approach(self._settings, self._boundary, here, box)
+            self._orbit = inspection.Orbit(box, here, p.local_timestamp_mono, now)
+            self._transition(MissionState.ORBIT_1, "Orbit 1 of 2")
+        elif self._state in (MissionState.ORBIT_1, MissionState.ORBIT_2):
+            lap = 1 if self._state == MissionState.ORBIT_1 else 2
+            self._orbit.update(here, p.local_timestamp_mono, self._settings)
+            if abs(p.relative_alt_m - cfg.orbit_altitude_m) > cfg.orbit_deviation_m:
+                raise ValueError("Orbit height deviation")
+            if (event and event.box_ne and event.box_state.seen_in_current_frame
+                    and event.box_state.confirmed and event.timestamp_mono > self._last_box_seen_mono
+                    and 0 <= now - event.timestamp_mono <= qr_trial.MAX_IMAGE_AGE_S):
+                estimate = LocalPointNE(*event.box_ne)
+                if distance_ne_m(estimate, box) <= cfg.position_allowance_m:
+                    # One vote per 15-degree sector per pass limits dwell bias.
+                    sector = int((inspection.bearing(box, here) % math.tau) * 24 / math.tau)
+                    self._observations[lap, sector] = estimate
+                    self._last_box_seen_mono = event.timestamp_mono
+            if self._orbit.complete(lap, cfg):
+                if lap == 2:
+                    self._movement.hold_position()
+                    self._transition(MissionState.CENTER_REFINEMENT, "Both orbits measured. Refining box center.")
+                    return
+                self._transition(MissionState.ORBIT_2, "Orbit 2 of 2")
+            ctrl, heading = self._settings.control, snap.attitude.yaw_rad
+            vn, ve, omega = self._orbit.velocity(here, cfg, ctrl.pos_kp)
+            c, s = math.cos(heading), math.sin(heading)
+            self._check_motion(self._movement.command_velocity(
+                vn*c + ve*s, ve*c - vn*s, ctrl.alt_kp * (p.relative_alt_m - cfg.orbit_altitude_m),
+                omega + ctrl.yaw_kp * math.remainder(yaw - heading, math.tau), use_yaw_rate=True))
+        elif self._state == MissionState.CENTER_REFINEMENT:
+            self._movement.hold_position()
+            if not self._stationary(snap):
+                return
+            if len({sector for lap, sector in self._observations if lap}) < 2:
+                raise ValueError("Insufficient distinct inspection views")
+            self._target_box_ne, self._scatter, self._inliers = inspection.refine(
+                box, self._observations.values(), cfg)
+            self._transition(MissionState.QR_VIEWPOINT_CALCULATION,
+                             f"Refined center {self._target_box_ne}, scatter {self._scatter:.2f} m")
+        else:
+            self._movement.hold_position()
+            self._views = inspection.viewpoints(self._settings, self._boundary, box, here, self._camera_calibration)
+            if not self._views:
+                self._trial_return("No safe QR viewpoint with this mount, altitude and pixel threshold.")
+                return
+            self._select_view(now)
+            self._transition(MissionState.QR_SCANNING, "Aligning camera with QR")
+
+    def _select_view(self, now):
+        self._view = self._views.pop(0)
+        self._target_approach_ne = self._view.position
+        self._attempt_started = now
+        self._unframed_since = None
+        self._aligned_since = None
+        self._actual_view = None
+        self._scan_epoch += 1
+        self._qr_scan_in_progress = False
+        self._trial_scan_started = None
+        _latest_from_queue(self._qr_queue)
+        LOGGER.info("QR viewpoint %s", self._view)
+
+    def _retry_view(self, here, now, reason):
+        cfg = self._inspect
+        self._qr_attempts += 1
+        self._scan_epoch += 1
+        self._views = [v for v in self._views if inspection.safe_leg(
+            self._boundary, here, v.position, self._target_box_ne, cfg.clearance(self._settings.vision))]
+        if (self._qr_attempts >= self._settings.mission.qr_max_scan_attempts
+                or self._qr_attempts > cfg.max_adjustments or not self._views):
+            self._trial_return(f"QR unreadable after bounded attempts. {reason}")
+            return
+        # Edge loss or blur favours extra framing margin. Decode misses
+        # favour high pixel density and lower foreshortening.
+        if reason in ("LOW_SHARPNESS", "ROI_CLIPPED", "Alignment lost"):
+            self._views.sort(key=lambda v: v.edge, reverse=True)
+        elif reason != "CONFLICT_OR_INVALID":
+            self._views.sort(key=lambda v: v.pixels * min(1., v.edge / (2*cfg.edge_margin_ratio))
+                             * math.cos(math.radians(v.incidence_deg)), reverse=True)
+        self._select_view(now)
+        self._status_reason = f"{reason}. Adjusting QR viewpoint."
+        LOGGER.info("%s", self._status_reason)
+
+    def _scan_view(self, snap, now):
+        p, view = snap.position, self._view
+        here = LocalPointNE(p.north_m, p.east_m)
+        if now - self._attempt_started >= self._settings.mission.approach_timeout_s:
+            self._movement.hold_position()
+            self._retry_view(here, now, "Alignment lost")
+            return
+        if not self._qr_scan_in_progress:
+            if not self._move_inspection(snap, view.position, view.altitude, view.yaw):
+                self._aligned_since = self._unframed_since = None
+                return
+        else:
+            self._movement.hold_position()
+        actual = inspection.project(self._settings, self._target_box_ne, here, p.relative_alt_m,
+                                    snap.attitude, self._camera_calibration)
+        if (not actual or not self._stationary(snap) or distance_ne_m(here, view.position) > self._inspect.arrival_m
+                or abs(p.relative_alt_m - view.altitude) > self._inspect.arrival_m):
+            self._aligned_since = None
+            # The braking pitch transient may put the QR beyond the image
+            # edge. Wait for level hover, but never keep a burst across motion.
+            if self._unframed_since is None:
+                self._unframed_since = now
+            if self._qr_scan_in_progress or now - self._unframed_since >= self._settings.mission.box_lost_timeout_s:
+                self._retry_view(here, now, "Alignment lost")
+            return
+        self._unframed_since = None
+        if self._aligned_since is None:
+            self._aligned_since = now
+        if now - self._aligned_since < self._settings.mission.box_settle_s:
+            return
+        if not self._qr_scan_in_progress:
+            self._actual_view = actual
+            self._last_box_bbox = actual.roi
+            self._trial_scan_started = now
+            self._status_reason = f"Scanning QR, attempt {self._qr_attempts + 1}"
+            self._start_scan_worker(snap)
+            return
+        evt = _latest_from_queue(self._qr_queue)
+        if not evt or evt.epoch != self._scan_epoch:
+            return
+        self._qr_scan_in_progress = False
+        if not self._has_qr_proof(evt, now):
+            self._retry_view(here, now, self._qr_reason or "QR evidence rejected")
+            return
+        self._pending_qr_event = evt
+        self._transition(MissionState.RESULT_VALIDATION, "Validating five fresh QR captures")
+
+    def _start_scan_worker(self, snap):
+        if not self._qr_scan_in_progress:
+            if self._qr_thread is not None and self._qr_thread.is_alive():
+                return
+            _latest_from_queue(self._qr_queue)
+            self._mission_bursts += 1
+            self._qr_scan_in_progress = True
+            cur_alt = self._current_alt_m(snap)
+            is_lowest = self._qr_step_index >= max(0, len(self._qr_step_altitudes) - 1)
+            self._qr_thread = threading.Thread(
+                target=self._qr_scan_worker,
+                args=(self._last_box_bbox, cur_alt, is_lowest, self._scan_epoch),
+                name="mission-qr-scan",
+                daemon=True,
+            )
+            self._qr_thread.start()
+            return
+
     def _step_qr_scanning(self, snap: TelemetrySnapshot, now_mono: float) -> None:
         # Keep sending 10 Hz zero-velocity hold while async QR worker executes.
         self._movement.hold_position()
@@ -2915,20 +3235,7 @@ class MissionManager:
                 return
 
         if not self._qr_scan_in_progress:
-            if self._qr_thread is not None and self._qr_thread.is_alive():
-                return
-            _latest_from_queue(self._qr_queue)
-            self._mission_bursts += 1
-            self._qr_scan_in_progress = True
-            cur_alt = self._current_alt_m(snap)
-            is_lowest = self._qr_step_index >= max(0, len(self._qr_step_altitudes) - 1)
-            self._qr_thread = threading.Thread(
-                target=self._qr_scan_worker,
-                args=(self._last_box_bbox, cur_alt, is_lowest, self._scan_epoch),
-                name="mission-qr-scan",
-                daemon=True,
-            )
-            self._qr_thread.start()
+            self._start_scan_worker(snap)
             return
 
         qr_evt: QrScanCompletedEvent | None = _latest_from_queue(self._qr_queue)
@@ -3028,12 +3335,34 @@ class MissionManager:
             self._transition(MissionState.TARGET_ALIGNMENT, "QR scan missed; re-aligning over box.")
 
     def _has_qr_proof(self, event: QrScanCompletedEvent, now: float) -> bool:
+        if self._inspect:
+            ids = [item[0] for item in event.captures]
+            times = [item[1] for item in event.captures]
+            if (event.image is None or event.epoch != self._scan_epoch or event.total_frames != 5
+                    or len(times) != 5 or len(set(ids)) != 5 or not all(ids)
+                    or self._trial_scan_started is None or not self._trial_scan_started <= times[0]
+                    or not all(a < b for a, b in zip(times, times[1:]))
+                    or times[-1] != event.timestamp_mono or now - times[0] > MAX_BURST_S):
+                return False
         return (not event.error and event.decode_result is not None
                 and max(2, self._settings.vision.qr_burst_min_votes) <= event.votes <= event.total_frames <= 5
                 and 0 <= now - event.timestamp_mono <= MAX_BURST_S)
 
     def _step_result_validation(self, snap: TelemetrySnapshot, _now_mono: float) -> None:
         self._movement.hold_position()
+        if self._inspect and (self._result_thread or self._result_save_failed):
+            if self._result_save_failed:
+                self._enter_failsafe("QR evidence could not be saved")
+            elif self._saved_result is not None:
+                if self._saved_result.image_path is None:
+                    self._enter_failsafe("Missing saved QR image")
+                    return
+                self._decoded_qr_text = self._saved_result.raw_payload
+                self._decoded_two_digit = self._saved_result.two_digit_code
+                if self._status_indicator:
+                    self._status_indicator.notify_qr_decoded()
+                self._transition(MissionState.MISSION_COMPLETE, "QR successfully decoded and saved")
+            return
         evt = self._pending_qr_event
         if evt is None or not self._has_qr_proof(evt, _now_mono):
             self._trial_return("Missing, expired or insufficient QR proof.")
@@ -3045,6 +3374,9 @@ class MissionManager:
             self._enter_failsafe(f"QR rule not implemented: {exc}")
             return
         except QRPayloadParseError as exc:
+            if self._inspect:
+                self._trial_return(f"Invalid QR payload: {exc}")
+                return
             if self._planner is not None and self._planner.asgs_planner is not None and self._target_box_ne is not None:
                 self._planner.asgs_planner.grid.clear_false_or_decoy_box(
                     self._target_box_ne.north_m, self._target_box_ne.east_m, invalid_qr=True
@@ -3088,7 +3420,16 @@ class MissionManager:
                 variant=evt.decode_result.variant,
                 votes=evt.votes,
                 total_frames=evt.total_frames,
-                target_offset_m=offset_tuple,
+                target_offset_m=None if self._inspect else offset_tuple,
+                **({"inspection": {
+                    "initial_box_ne": dataclasses.asdict(self._initial_center),
+                    "refined_box_ne": dataclasses.asdict(self._target_box_ne),
+                    "rms_m": self._scatter, "inliers": self._inliers,
+                    "orbit_deg": math.degrees(self._orbit.radians),
+                    "view": dataclasses.asdict(self._actual_view),
+                    "captures": evt.captures, "matching_fraction": evt.votes / evt.total_frames,
+                    "attempt": self._qr_attempts + 1, "home_gps": self._start_home,
+                }} if self._inspect else {}),
             ),
         )
         try:
@@ -3096,7 +3437,10 @@ class MissionManager:
         except RuntimeError:
             self._result_thread = None
             self._result_save_failed = True
-            LOGGER.exception("Could not start QR evidence writer. Continuing return.")
+            LOGGER.exception("Could not start QR evidence writer.")
+        if self._inspect:
+            self._status_reason = "Saving validated QR evidence"
+            return
         self._decoded_qr_text = parsed.raw_payload
         self._decoded_two_digit = parsed.two_digit_code
         if self._status_indicator is not None:
@@ -3111,12 +3455,79 @@ class MissionManager:
             self._saved_result = self._result_logger.save_result(**evidence)
         except Exception:
             self._result_save_failed = True
-            LOGGER.exception("QR evidence write failed during return.")
+            LOGGER.exception("QR evidence write failed.")
 
     def _step_mission_complete(self, _snap: TelemetrySnapshot, _now_mono: float) -> None:
+        if self._inspect:
+            self._handoff_rtl(_snap, _now_mono)
+            return
         self._remote_hold_active = False
         self._movement.hold_position()
         self._transition(MissionState.RETURN_OR_LAND, "QR validated. Returning to the Start position to land.")
+
+    def _handoff_rtl(self, snap, now):
+        home = snap.home_gps
+        age = snap.stream_age_s("HOME_POSITION")
+        p = snap.position
+        if (not self._saved_result or not self._saved_result.image_path or not home or home != self._start_home
+                or age is None or age > self._settings.safety.telemetry_stale_timeout_s
+                or not self._boundary.is_segment_safe(LocalPointNE(p.north_m, p.east_m),
+                                                        gps_to_local_ne(*home[:2], self._boundary.origin))):
+            self._rtl_status = "Blocked: missing, changed, stale or unsafe Pixhawk home"
+            self._enter_failsafe(self._rtl_status)
+            return
+        blocker = snap.rtl_blocker(self._settings.safety)
+        if blocker:
+            self._rtl_status = blocker
+            self._enter_failsafe(f"RTL blocked: {blocker}")
+            return
+        self._rtl_sent = now
+        if not self._movement.request_mission_rtl(home):
+            self._rtl_sent = None
+            if not self._check_guided_emergency(self._telemetry.get_snapshot()):
+                self._enter_failsafe("Pixhawk RTL handoff blocked")
+            return
+        self._rtl_status = "RTL requested, awaiting heartbeat"
+        self._transition(MissionState.RTL, self._rtl_status)
+
+    def _monitor_rtl(self, snap, now):
+        """Read-only after sending the mode request, including on failure."""
+        hb = snap.heartbeat
+        if self._rtl_landed:
+            return
+        reason = None
+        if (self._rtl_sent is None or self._movement.emergency_latched or not hb
+                or snap.heartbeat_age_s > self._settings.mavlink.heartbeat_timeout_s):
+            reason = "RTL monitoring lost heartbeat or control authorization"
+        elif (not self._rtl_confirmed and hb.timestamp_mono - self._rtl_sent > self._inspect.rtl_timeout_s):
+            reason = "Late RTL mode confirmation"
+        elif hb.mode == "RTL" and hb.timestamp_mono >= self._rtl_sent:
+            self._rtl_confirmed = True
+            self._rtl_status = "Returning to home"
+            if not hb.armed:
+                age = snap.stream_age_s("EXTENDED_SYS_STATE")
+                if snap.landed_state == MAV_LANDED_STATE_ON_GROUND and age is not None and age <= self._settings.safety.telemetry_stale_timeout_s:
+                    self._rtl_landed = True
+                    self._rtl_status = self._status_reason = "Landed and disarmed"
+                    return
+                reason = "Disarmed without confirmed touchdown"
+        elif self._rtl_confirmed or hb.mode != "GUIDED" or not hb.armed:
+            reason = f"Unexpected mode or disarm during RTL: {hb.mode}"
+        elif now - self._rtl_sent >= self._inspect.rtl_timeout_s:
+            reason = "RTL mode not confirmed before timeout"
+        if reason:
+            self._rtl_status = reason
+            self._transition(MissionState.EMERGENCY, reason)
+            return
+        if self._failsafe_check:
+            result = (self._failsafe_check.evaluate(snap, self._state, now)
+                      if isinstance(self._failsafe_check, FailsafeWatchdog)
+                      else self._failsafe_check(snap, self._state))
+            if isinstance(result, FailsafeDecision):
+                result = result.detail if result.triggered else None
+            if result:
+                self._rtl_status += f" | Failsafe: {result}"
+        self._status_reason = self._rtl_status
 
     def _step_return_or_land(self, snap: TelemetrySnapshot, _now_mono: float) -> None:
         if self._land_requested:
@@ -3357,7 +3768,9 @@ class MissionManager:
         last_frame_mono: float | None = None
         while not self._stop_event.is_set():
             try:
-                if self._state == MissionState.QR_SCANNING:
+                if self._state == MissionState.QR_SCANNING or (self._inspect and self._state in {
+                        MissionState.CENTER_REFINEMENT, MissionState.QR_VIEWPOINT_CALCULATION,
+                        MissionState.RESULT_VALIDATION, MissionState.MISSION_COMPLETE, MissionState.RTL}):
                     self._stop_event.wait(0.05)
                     continue
 
@@ -3434,7 +3847,10 @@ class MissionManager:
         inset = (1.0 - self._settings.navigation.footprint_usable_ratio) / 2
         far = 1.0 - inset
         corners = []
-        for x, y in ((inset, inset), (far, inset), (far, far), (inset, far)):
+        upper = inset
+        if vision.camera_pitch_deg + self._settings.camera.vfov_deg / 2 >= 90:
+            upper = .5 + (far - .5)/2
+        for x, y in ((inset, upper), (far, upper), (far, far), (inset, far)):
             try:
                 ray = estimate_ground_offset_m(
                     x * frame.width, y * frame.height, pos.relative_alt_m - vision.box_height_m,
@@ -3453,7 +3869,9 @@ class MissionManager:
         last_processed = -math.inf
         while not self._stop_event.is_set():
             try:
-                if self._state == MissionState.QR_SCANNING:
+                if self._state == MissionState.QR_SCANNING or (self._inspect and self._state in {
+                        MissionState.CENTER_REFINEMENT, MissionState.QR_VIEWPOINT_CALCULATION,
+                        MissionState.RESULT_VALIDATION, MissionState.MISSION_COMPLETE, MissionState.RTL}):
                     self._stop_event.wait(0.05)
                     continue
 
@@ -3490,7 +3908,7 @@ class MissionManager:
                     self._yolo_fps = inst_yolo if self._yolo_fps <= 0.0 else (0.75 * self._yolo_fps + 0.25 * inst_yolo)
 
                 alt_m = self._current_alt_m(snap)
-                if self._staged_approach and alt_m is not None:
+                if (self._staged_approach or self._inspect) and alt_m is not None:
                     alt_m -= self._settings.vision.box_height_m
                 pos = snap.position
                 att = snap.attitude
@@ -3517,7 +3935,7 @@ class MissionManager:
                         boundary=bm,
                     )
                     self._last_fp_reject_reason = vres.reject_reason
-                    if (vres.accepted and (not self._staged_approach or
+                    if (vres.accepted and (not (self._staged_approach or self._inspect) or
                             (self._trial_pose_valid(snap)
                              and abs(snap.captured_mono - frame.timestamp_mono) <= qr_trial.MAX_POSE_AGE_S))):
                         box_ne = vres.world_ne
@@ -3776,6 +4194,7 @@ class MissionManager:
         for frame in candidates:
             ts = frame.main_y_timestamp_mono
             if (frame.main_y is None or ts is None or ts in seen or ts <= after
+                    or (self._inspect and frame.timestamp_mono != ts)
                     or not 0 <= now - ts <= qr_trial.MAX_IMAGE_AGE_S):
                 continue
             seen.add(ts)
@@ -3798,6 +4217,9 @@ class MissionManager:
         fast = isinstance(self._camera, FastCamera)
         burst = Burst(self._qr_rule, max_frames, cfg.qr_burst_min_votes)
         last_image = None
+        captures = []
+        conflict = False
+        self._qr_vision = {}
         self._qr_reason = "NO_FRAME"
 
         def cancelled():
@@ -3812,17 +4234,22 @@ class MissionManager:
                     LOGGER.exception("QR trace unavailable")
             if not box_bbox_lores:
                 self._qr_reason = "NO_BOX"
-                _push_drop_oldest(self._qr_queue, QrScanCompletedEvent(time.monotonic(), None, None))
+                _push_drop_oldest(self._qr_queue, QrScanCompletedEvent(time.monotonic(), None, None, epoch=epoch))
                 return
 
             offset = self._last_ground_offset
             horizontal = offset.horizontal_distance_m if offset else None
             above_top = scan_alt_m - cfg.box_height_m if scan_alt_m else None
             slant = estimate_slant_range_m(above_top, cfg.camera_pitch_deg, horizontal)
+            if self._inspect and self._actual_view:
+                slant = self._actual_view.slant_m
             for main in ((True, False) if fast else (False,)):
                 if fast and not main:
                     if not is_lowest_step and burst.outcome:
                         break
+                    if self._inspect and (conflict or (burst.outcome and burst.outcome.vote_counts)):
+                        break
+                    captures.clear()
                     burst = Burst(self._qr_rule, max_frames, cfg.qr_burst_min_votes)
                 if main:
                     self._camera.set_high_res_qr_mode(True)
@@ -3864,7 +4291,11 @@ class MissionManager:
 
                         if cancelled():
                             return
-                        sensor_id = metadata.get("SensorTimestamp") or ts
+                        sensor_id = metadata.get("SensorTimestamp") if self._inspect else metadata.get("SensorTimestamp") or ts
+                        if self._inspect and (type(sensor_id) not in (int, float) or not math.isfinite(sensor_id)
+                                              or sensor_id <= 0):
+                            self._qr_reason = "INVALID_FRAME_ID"
+                            continue
                         now = time.monotonic()
                         if ts <= last or not burst.admit(sensor_id, ts, now):
                             self._stale_frames += 1
@@ -3885,26 +4316,52 @@ class MissionManager:
                             crop = image[y:y+h, x:x+w] if hasattr(image, "dtype") else image
                             sharp = compute_blur_score(crop)
 
-                        last_image = image
-                        blurred = main and index < max_frames and hasattr(crop, "dtype") and sharp < cfg.qr_min_sharpness
+                        if not self._inspect:
+                            last_image = image
+                        blurred = (hasattr(crop, "dtype") and sharp < cfg.qr_min_sharpness
+                                   and (self._inspect or (main and index < max_frames)))
                         capture_pose = self._telemetry.get_snapshot() if self._trace_writer else None
                         t0 = time.perf_counter()
                         res = None
+                        stats = dict(sharpness=round(float(sharp), 1), blurred=bool(blurred),
+                                     stream=stream, crop=bounds, attempt=index+1)
                         with trace_decode() as trace:
                             if not blurred:
-                                if main:
+                                if (self._inspect and isinstance(self._qr_scanner, QRScanner)
+                                        and hasattr(crop, "dtype")):
+                                    from vision.drone_qr import DroneQR
+                                    if self._drone_qr is None:
+                                        self._drone_qr = DroneQR(cfg, self._qr_scanner)
+                                    gray = crop if crop.ndim == 2 else cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+                                    res = self._drone_qr.scan(gray, trace, stats)
+                                elif main:
                                     res = self._decode_crop_with_deskew(crop)
                                 else:
                                     res = self._qr_scanner.scan_roi(image, box, padding_px=pad)
                                 if trace.stopped():
                                     res = None
                         elapsed = (time.perf_counter() - t0)*1000
+                        if self._inspect:
+                            last_try = trace.attempts[-1] if trace.attempts else {}
+                            stats.update(candidate=bool(res or stats.get("candidates") or trace.quad is not None),
+                                         decoder=res.decoder if res else last_try.get("decoder"),
+                                         variant=res.variant if res else last_try.get("variant"),
+                                         elapsed_ms=round(elapsed, 1), expired=trace.expired)
+                            if not cancelled():
+                                self._qr_vision = stats
                         if blurred:
                             self._qr_reason = "LOW_SHARPNESS"
                         else:
                             miss = ("NO_CONSENSUS" if trace.conflict else
                                     "DECODE_FAILED" if trace.quad or trace.expired else "NO_QR_CORNERS")
+                            if self._inspect:
+                                captures.append((str(sensor_id), ts))
+                                conflict |= trace.conflict
+                                if res:
+                                    last_image = image
                             burst.vote(res, miss)
+                            if self._inspect:
+                                conflict |= bool(burst.rejected.vote_counts or len(burst.outcome.vote_counts) > 1)
                             self._qr_reason = burst.reason
                         ppm = compute_effective_ppm(slant, cfg.qr_size_m, cfg.qr_default_modules, size[0], cam.hfov_deg)
                         self._record_qr_attempt(
@@ -3930,8 +4387,11 @@ class MissionManager:
                                 scan_alt_m=scan_alt_m, estimated_slant_m=slant, standoff_m=horizontal,
                                 sharpness=sharp, corners=corners, short_edge_px=short_edge(corners),
                                 raw=res.payload if res else None, attempts=trace.attempts, expired=trace.expired,
+                                vision=stats,
                                 votes=burst.outcome.vote_counts if burst.outcome else {}, reason=self._qr_reason,
                             ), original=image, raw=crop, transformed=trace.warped)
+                        if self._inspect:
+                            continue
                         if burst.outcome and burst.outcome.consensus_reached:
                             break
                         if burst.rejected and burst.rejected.consensus_reached and not burst.outcome.vote_counts:
@@ -3946,16 +4406,22 @@ class MissionManager:
 
             outcome = burst.outcome
             # Repeated invalid text goes through the existing decoy check. Never mark unreadable as a decoy.
+            if self._inspect and (conflict or len(captures) != 5):
+                if conflict:
+                    self._qr_reason = "CONFLICT_OR_INVALID"
+                elif self._qr_reason not in ("LOW_SHARPNESS", "ROI_CLIPPED"):
+                    self._qr_reason = "INCOMPLETE_BURST"
+                outcome = None
             if outcome and not outcome.vote_counts and burst.rejected and burst.rejected.consensus_reached:
                 outcome = burst.rejected
             if not cancelled():
                 _push_drop_oldest(self._qr_queue, QrScanCompletedEvent(
                     timestamp_mono=last, decode_result=outcome.winning_result if outcome else None,
                     image=last_image, votes=outcome.votes if outcome else 0,
-                    total_frames=outcome.total_frames if outcome else 0,
+                    total_frames=outcome.total_frames if outcome else 0, captures=tuple(captures), epoch=epoch,
                 ))
         except Exception as exc:
             self._qr_reason = "UNEXPECTED_FAILURE"
             LOGGER.exception("Error in async QR scan worker: %s", exc)
             if not cancelled():
-                _push_drop_oldest(self._qr_queue, QrScanCompletedEvent(time.monotonic(), None, None, error=str(exc)))
+                _push_drop_oldest(self._qr_queue, QrScanCompletedEvent(time.monotonic(), None, None, error=str(exc), epoch=epoch))

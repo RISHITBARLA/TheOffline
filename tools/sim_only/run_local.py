@@ -30,6 +30,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("simulator", type=Path)
     parser.add_argument("defaults", type=Path)
+    parser.add_argument("--base-port", type=int, default=14760, help="First loopback UDP port for this run")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--scenario", nargs="+", choices=ALL_SCENARIOS, default=ALL_SCENARIOS)
     args = parser.parse_args()
@@ -38,7 +39,7 @@ def main():
               "defaults_sha256": hashlib.sha256(args.defaults.read_bytes()).hexdigest(), "outcomes": []}
     for scenario in args.scenario:
         try:
-            row = isolated(args.simulator, args.defaults, scenario, 14760 + ALL_SCENARIOS.index(scenario),
+            row = isolated(args.simulator, args.defaults, scenario, args.base_port + ALL_SCENARIOS.index(scenario),
                            args.out / f"{scenario}.log")
         except Exception as exc:
             row = dict(scenario=scenario, passed=False, error=str(exc))

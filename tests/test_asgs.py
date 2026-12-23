@@ -29,7 +29,8 @@ from unittest import mock
 
 import numpy as np
 
-from core.config_loader import ConfigError, load_settings
+from core.config_loader import ConfigError
+from tests import legacy_settings as load_settings
 from flight.movement_controller import MovementController
 from mission.mission_states import MissionState, QrScanCompletedEvent, VisionDetectionEvent
 from navigation.asgs_grid import (

@@ -131,7 +131,7 @@ class WebGcsUnitAndIntegrationTest(unittest.TestCase):
         movement = MovementController(self.conn, self.store, self.safety_cfg, self.ctrl_cfg, self.mav_cfg, boundary)
         planner = SearchPlanner(boundary, self.settings.camera, self.nav_cfg, self.safety_cfg)
         mgr = MissionManager(
-            self.settings, self.store, movement, boundary, planner, mock.Mock(is_open=True),
+            dataclasses.replace(self.settings, inspection=None), self.store, movement, boundary, planner, mock.Mock(is_open=True),
             mock.Mock(), BoxConfirmationTracker(3, 5, 90.0), mock.Mock(),
             QrRuleConfig(r"^(\d{2})$", 1, True, "42"),
             StartButtonListener(self.settings.mission, simulate_only=True), mock.Mock(),

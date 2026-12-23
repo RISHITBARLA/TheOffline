@@ -46,3 +46,8 @@ pi_wheels/
 Thumbs.db
 *.tmp
 *.bak
+
+!models/qr_detector/best.pt
+!models/qr_detector/qr.bin
+!models/qr_detector/qr.param
+!models/qr_detector/qr.onnx

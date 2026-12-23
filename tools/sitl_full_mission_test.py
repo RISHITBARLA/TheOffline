@@ -80,7 +80,7 @@ def _build_sitl_manager(
     bdef = BoundaryDefinition(shape="circle", circle_center_gps=(pos.lat_deg, pos.lon_deg), circle_radius_m=30.0)
     boundary = BoundaryManager(bdef, margin_m=2.0, origin=origin)
     nav_cfg = dataclasses.replace(settings.navigation, search_altitude_m=4.5, search_speed_mps=2.0)
-    vis_cfg = dataclasses.replace(settings.vision, qr_burst_frames=2, qr_burst_min_votes=2, camera_pitch_deg=45.0)
+    vis_cfg = dataclasses.replace(settings.vision, qr_burst_frames=5, qr_burst_min_votes=2)
     mis_cfg = dataclasses.replace(settings.mission, box_settle_s=0.1, results_dir=tmp_dir / "results", recorder_enabled=False)
     eff_settings = dataclasses.replace(settings, navigation=nav_cfg, vision=vis_cfg, mission=mis_cfg)
 
@@ -92,7 +92,8 @@ def _build_sitl_manager(
     fake_cam.is_open = True
     def capture():
         time.sleep(0.02)
-        return CapturedFrame("sitl_still", time.monotonic(), 4056, 3040, "full_still")
+        return CapturedFrame("sitl_still", time.monotonic(), 4056, 3040, "full_still",
+                             {"SensorTimestamp": time.monotonic_ns()})
 
     fake_cam.capture_full_res_still.side_effect = capture
     fake_qr = mock.MagicMock()
@@ -145,9 +146,14 @@ def run_sitl_scenarios(port: str, scenario: str = "all") -> dict[str, Any]:
     try:
         for sc in selected:
             prepare_sitl_hover(conn, store, target_alt_m=4.5, gps_timeout_s=60)
+            # Local simulator only. Never change parameters on the aircraft.
+            for key, value in {"RTL_ALT": 500, "RTL_ALT_M": 5, "RTL_SPEED": 200, "RTL_SPEED_MS": 2,
+                               "WPNAV_SPEED_UP": 125, "WPNAV_SPEED_DN": 125,
+                               "WP_SPD_UP": 1.25, "WP_SPD_DN": 1.25}.items():
+                set_sitl_param(conn, key, value)
             with tempfile.TemporaryDirectory() as tmp:
                 tmp_dir = Path(tmp)
-                payloads = ["42"] if sc == "happy_path" else (["BAD", "BAD", "42", "42"] if sc == "decoy_qr" else [None])
+                payloads = ["42"] if sc == "happy_path" else (["BAD"] * 5 + ["42"] if sc == "decoy_qr" else [None])
                 mgr, btn = _build_sitl_manager(conn, store, settings, payloads, tmp_dir)
                 for _ in range(60):
                     if mgr.state == MissionState.AWAIT_START and not mgr._start_blocker(store.get_snapshot()):
@@ -200,13 +206,11 @@ def run_sitl_scenarios(port: str, scenario: str = "all") -> dict[str, Any]:
                     origin = store.get_snapshot().position
                     target_n, target_e = origin.north_m + 4.25, origin.east_m
                     cand = BoxCandidate((290, 210, 60, 60), (320.0, 240.0), 0.95, "sitl_synth")
-                    deadline = time.monotonic() + 75
+                    deadline = time.monotonic() + 165
                     step_ms = []
                     while time.monotonic() < deadline:
-                        if mgr.state in {MissionState.SEARCHING, MissionState.BOX_DETECTED, MissionState.TARGET_ALIGNMENT}:
+                        if mgr.state in {MissionState.SEARCHING, MissionState.ORBIT_1, MissionState.ORBIT_2}:
                             pos = store.get_snapshot().position
-                            if sc == "decoy_qr" and mgr.state == MissionState.SEARCHING and mgr._mission_bursts:
-                                target_n = origin.north_m + 5.5
                             dn, de = target_n - pos.north_m, target_e - pos.east_m
                             mgr._vision_queue.put_nowait(VisionDetectionEvent(
                                 time.monotonic(), ConfirmedBoxResult(True, 3, 5, True, cand),
@@ -216,11 +220,11 @@ def run_sitl_scenarios(port: str, scenario: str = "all") -> dict[str, Any]:
                         start = time.perf_counter()
                         st = mgr.step()
                         step_ms.append((time.perf_counter() - start)*1000)
-                        if mgr._land_requested or st in (MissionState.FAILSAFE, MissionState.EMERGENCY):
+                        if mgr._rtl_landed or mgr._land_requested or st in (MissionState.FAILSAFE, MissionState.EMERGENCY):
                             break
                         time.sleep(max(0, .1 - step_ms[-1]/1000))
                     saved = mgr.wait_for_evidence()
-                    recovery = mgr.state == MissionState.RETURN_OR_LAND and mgr._land_requested
+                    recovery = mgr._rtl_landed or (mgr.state == MissionState.RETURN_OR_LAND and mgr._land_requested)
                     if recovery:
                         end = time.monotonic() + 25
                         while time.monotonic() < end and store.get_snapshot().heartbeat.armed:
@@ -231,10 +235,13 @@ def run_sitl_scenarios(port: str, scenario: str = "all") -> dict[str, Any]:
                     if sc == "unread_alt_heading":
                         passed = landed and not saved and "unreadable" in mgr.status_reason.lower()
                     else:
-                        passed = landed and saved is not None and saved.two_digit_code == "42"
+                        passed = (landed and mgr._rtl_confirmed and saved is not None and saved.two_digit_code == "42"
+                                  and mgr._orbit.complete(2, settings.inspection))
                         if sc == "decoy_qr":
-                            passed = passed and any("payload rejected" in t.reason for t in mgr.transitions)
+                            passed = passed and mgr._mission_bursts == 2
                     outcomes.append(dict(scenario=sc, passed=passed, state=mgr.state.value, reason=mgr.status_reason,
+                                         rtl_parameters=final.rtl_parameters,
+                                         orbit_deg=round(math.degrees(mgr._orbit.radians), 2) if mgr._orbit else 0,
                                          landed=landed, landing_error_m=round(error, 3), bursts=mgr._mission_bursts,
                                          p95_step_ms=round(sorted(step_ms)[math.ceil(.95*len(step_ms))-1], 3),
                                          over_100ms=sum(ms > 100 for ms in step_ms),
