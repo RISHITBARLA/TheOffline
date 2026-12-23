@@ -326,3 +326,29 @@ def test_main_stream_real_decoder(rig):
     assert saved.image_path.stat().st_size > 0 and saved.raw_payload == "42"
     assert f.tick() == S.MISSION_COMPLETE
     assert f.tick() == S.RTL
+
+def test_manual_ready_oblique_preview(rig):
+    from vision.qr_scanner import QRScanner, cv2, np
+    if not hasattr(cv2, "QRCodeEncoder_create"):
+        pytest.skip("OpenCV encoder unavailable")
+    f, m = rig, rig.m
+    m._state = S.READY
+    m._qr_scanner = QRScanner(SETTINGS.vision)
+    image = np.full((990,1332),255,np.uint8)
+    symbol = cv2.QRCodeEncoder_create().encode("42")[2:-2,2:-2]
+    image[474:516,603:729] = cv2.resize(symbol,(126,42),interpolation=cv2.INTER_NEAREST)
+    m._last_box_state = MagicMock()
+    m._last_box_state.candidate.a3_sheet_bbox = (268,196,104,88)
+    m._qr_preview_pending_frame = CapturedFrame(cv2.resize(image,(640,480)),f.now,640,480,"fast",
+        main_y=image, main_size=(1332,990), main_y_timestamp_mono=f.now)
+    m._qr_preview_event.set()
+    original = m._stop_event
+    try:
+        m._stop_event = MagicMock()
+        m._stop_event.is_set.side_effect = [False,False,True]
+        m._qr_preview_worker_loop()
+    finally:
+        m._stop_event = original
+    assert "ms" in m._preview_diagnostics
+    assert m._live_preview_qr_code == "42"
+    assert m.saved_result is None

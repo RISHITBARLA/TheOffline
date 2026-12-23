@@ -34,18 +34,27 @@ def restore_motion(patch, trace):
     """Regularized inverse of short line exposures. No module prediction."""
     if max(patch.shape) > 384 or min(patch.shape) < 24:
         return
-    padded = cv2.copyMakeBorder(patch, 10, 10, 10, 10, cv2.BORDER_REFLECT)
-    spectrum = np.fft.rfft2(padded.astype(np.float32))
-    for radius in (3, 4, 2):
-        for dy in (0, radius, -radius, radius//2, -(radius//2)):
+    h,w = patch.shape
+    # Smooth transform sizes avoid costly prime-length FFTs on the Pi.
+    rows, cols = cv2.getOptimalDFTSize(h+20), cv2.getOptimalDFTSize(w+20)
+    padded = cv2.copyMakeBorder(patch,10,rows-h-10,10,cols-w-10,cv2.BORDER_REFLECT)
+    spectrum = cv2.dft(padded.astype(np.float32),flags=cv2.DFT_COMPLEX_OUTPUT)
+    kernel = np.zeros(padded.shape,np.float32)
+    for radius in (3,4,2,6):
+        slopes = [0] + [sign*i for i in range(radius,0,-1) for sign in (1,-1)]
+        for dx,dy in [(radius,y) for y in slopes] + [(0,radius)]:
             if trace.stopped():
                 return
-            kernel = np.zeros(padded.shape, np.float32)
-            cv2.line(kernel, (0,radius-dy), (2*radius,radius+dy), 1.)
-            psf = np.fft.rfft2(np.roll(kernel/kernel.sum(), (-radius,-radius), (0,1)))
-            restored = np.fft.irfft2(spectrum*psf.conj()/(abs(psf)**2+.035),
-                                     s=padded.shape, axes=(0,1))
-            yield f"line_{radius}_{dy}", restored[10:-10,10:-10].clip(0,255).astype(np.uint8)
+            kernel.fill(0)
+            cv2.line(kernel,(radius-dx,radius-dy),(radius+dx,radius+dy),1.)
+            psf = cv2.dft(np.roll(kernel/kernel.sum(),(-radius,-radius),(0,1)),
+                          flags=cv2.DFT_COMPLEX_OUTPUT)
+            power = psf[:,:,0]**2 + psf[:,:,1]**2 + .035
+            inverse = cv2.mulSpectrums(spectrum,psf,0,conjB=True)
+            inverse[:,:,0] /= power
+            inverse[:,:,1] /= power
+            restored = cv2.idft(inverse,flags=cv2.DFT_REAL_OUTPUT | cv2.DFT_SCALE)
+            yield f"line_{dx}_{dy}", np.rint(restored[10:h+10,10:w+10]*1.035).clip(0,255).astype(np.uint8)
 
 
 class DroneQR:
@@ -122,6 +131,15 @@ class DroneQR:
                 if result is None and zxingcpp is not None and not trace.stopped():
                     for tag, restored in restore_motion(patch, trace):
                         result = self.scanner.scan_frame(restored, fast_preview=True, zxing_only=True)
+                        if result is None and scale > 1.25 and not trace.stopped():
+                            # Undo motion in the sensor plane before correcting foreshortening.
+                            tall = cv2.resize(restored,None,fx=1.,fy=scale,interpolation=cv2.INTER_CUBIC)
+                            result = self.scanner.scan_frame(tall,fast_preview=True,zxing_only=True)
+                            if result:
+                                ratio = restored.shape[0]/tall.shape[0]
+                                poly = [(a,round(b*ratio)) for a,b in result.polygon]
+                                result = replace(result,polygon=poly)
+                                tag += "/aspect"
                         if result:
                             stats.update(stage="deblur")
                             result = replace(result, variant=tag)

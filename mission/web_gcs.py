@@ -130,6 +130,8 @@ def finalize_preflight_checklist(
         flags.append("throttling now" if thr_now else "throttling since boot")
     uv_go = bool(thr_hex) and not flags
     uv_detail = f"{', '.join(flags) or 'OK'} ({thr_hex})" if thr_hex else "Pi power status unavailable"
+    if thr_hex and flags and not (uv_now or thr_now):
+        uv_detail = "History only, no active undervoltage or throttle. " + uv_detail + ". Check supply under load before restart."
     uv_row = {
         "id": "no_under_voltage",
         "label": "Pi Power / Throttling",

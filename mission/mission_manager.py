@@ -276,6 +276,7 @@ class MissionManager:
         self._frame_slot_lock = threading.Lock()
         self._yolo_pending_frame: Any = None
         self._yolo_frame_event = threading.Event()
+        self._preview_diagnostics = {}
         self._qr_preview_pending_frame: Any = None
         self._qr_preview_event = threading.Event()
         self._camera_fps: float = 0.0
@@ -1457,6 +1458,7 @@ class MissionManager:
                 "save_failed": self._result_save_failed,
                 "qr_attempts": self._mission_bursts,
                 "preview_scans": self._preview_scans,
+                "preview_detail": self._preview_diagnostics if preview_allowed else {},
                 "stale_frames": self._stale_frames,
                 "last_gate": self._qr_reason,
                 "trace": self._trace_writer.stats() if self._trace_writer else None,
@@ -4026,6 +4028,8 @@ class MissionManager:
             MissionState.TARGET_ALIGNMENT,
         }
         is_real_scanner = isinstance(self._qr_scanner, QRScanner)
+        recovery = None
+        next_recovery = 0.0
         while not self._stop_event.is_set():
             try:
                 if self._state not in active_preview_states:
@@ -4055,17 +4059,36 @@ class MissionManager:
                 self._preview_scans += 1
                 live_qr: Any = None
                 box_state = self._last_box_state
+                detail = {"stage": "full frame fast"}
                 if box_state is not None and box_state.candidate is not None:
+                    detail["stage"] = "box preview fast"
                     roi_box = box_state.candidate.a3_sheet_bbox or box_state.candidate.bbox
                     if getattr(frame, "main_y", None) is not None and getattr(frame, "main_size", None) is not None:
                         main_crop, main_xywh = crop_main_y(frame, roi_box, pad_ratio=0.25)
                         if main_crop is not None and main_xywh is not None:
                             try:
-                                cand_qr = (
-                                    self._qr_scanner.scan_frame(main_crop, fast_preview=True)
-                                    if is_real_scanner
-                                    else self._qr_scanner.scan_frame(main_crop)
-                                )
+                                main_ts = getattr(frame, "main_y_timestamp_mono", None)
+                                if (is_real_scanner and self._state in (MissionState.READY, MissionState.SELF_CHECK)
+                                        and now_m >= next_recovery and main_ts is not None
+                                        and 0 <= now_m - main_ts <= .15 and hasattr(main_crop, "dtype")):
+                                    # Diagnostic only. Keep OpenCV detector state separate from mission bursts.
+                                    from vision.drone_qr import DroneQR
+                                    next_recovery = now_m + .75
+                                    if recovery is None:
+                                        recovery = DroneQR(self._settings.vision, QRScanner(self._settings.vision))
+                                    with trace_decode(200) as preview_trace:
+                                        cand_qr = recovery.scan(main_crop, preview_trace, detail)
+                                        if preview_trace.stopped():
+                                            cand_qr = None
+                                        detail.update(expired=preview_trace.expired, conflict=preview_trace.conflict)
+                                    detail["ms"] = round((time.monotonic()-now_m)*1000)
+                                    self._preview_diagnostics = dict(detail)
+                                    if preview_trace.conflict:
+                                        continue
+                                elif is_real_scanner:
+                                    cand_qr = self._qr_scanner.scan_frame(main_crop, fast_preview=True)
+                                else:
+                                    cand_qr = self._qr_scanner.scan_frame(main_crop)
                                 if isinstance(cand_qr, QRDecodeResult):
                                     sx = float(frame.width) / float(frame.main_size[0])
                                     sy = float(frame.height) / float(frame.main_size[1])
@@ -4092,7 +4115,8 @@ class MissionManager:
                                         polygon=shifted_poly,
                                         decode_time_ms=cand_qr.decode_time_ms,
                                     )
-                            except Exception:
+                            except Exception as exc:
+                                detail["error"] = type(exc).__name__
                                 live_qr = None
                     if not isinstance(live_qr, QRDecodeResult):
                         roi_pad = max(self._settings.vision.qr_roi_padding_px, int(max(roi_box[2], roi_box[3]) * 0.25))
@@ -4114,6 +4138,10 @@ class MissionManager:
                         else self._qr_scanner.scan_frame(scan_src)
                     )
 
+                if isinstance(live_qr, QRDecodeResult):
+                    detail.update(decoder=live_qr.decoder, variant=live_qr.variant)
+                if now_m >= next_recovery or "ms" in detail or "error" in detail or live_qr:
+                    self._preview_diagnostics = detail
                 if isinstance(live_qr, QRDecodeResult):
                     self._live_preview_qr = live_qr
                     self._live_preview_qr_image = frame.image

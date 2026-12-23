@@ -74,7 +74,10 @@ def test_motion_restoration_bounded():
     blurred = cv2.blur(image,(7,1))
     with trace_decode(2000) as trace:
         outputs = list(restore_motion(blurred,trace))
-        assert len(outputs) == 15
+        assert len(outputs) == 38
+        assert any(tag == "line_0_3" for tag,_ in outputs)
+        restored = dict(outputs)["line_3_0"]
+        assert cv2.norm(restored,image,cv2.NORM_L1) < cv2.norm(blurred,image,cv2.NORM_L1)
         assert all(x.shape == blurred.shape and x.dtype == np.uint8 for _,x in outputs)
         assert not list(restore_motion(np.zeros((500,500),np.uint8),trace))
 

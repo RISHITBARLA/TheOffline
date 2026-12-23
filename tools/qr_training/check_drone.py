@@ -23,10 +23,9 @@ def iou(a, b):
     return area / max(1,w*h+r*s-area)
 
 
-def main():
+def main(run="qr320", out=Path("models/qr_detector")):
     data = ROOT / "horizontal"
-    weights = data / "runs/qr320/weights"
-    out = Path("models/qr_detector")
+    weights = data / "runs" / run / "weights"
     out.mkdir(exist_ok=True)
     for name in ("best.pt","environment.json","results.csv","args.yaml"):
         shutil.copy2(weights/name,out/name)
@@ -66,7 +65,7 @@ def main():
     report["ncnn"] = dict(load_ms=load*1000,mean_ms=np.mean(times),p50_ms=np.median(times),
                           p95_ms=np.percentile(times,95),count=len(paths),agreement_iou90=rate,
                           process_rss=psutil.Process().memory_info().rss,passed=rate>=.97)
-    (data/"native.json").write_text(json.dumps(rows,default=int))
+    (data/("native.json" if run=="qr320" else f"native-{run}.json")).write_text(json.dumps(rows,default=int))
     (out/"comparison.json").write_text(json.dumps(report,indent=2))
     print(report)
     if rate < .97:
@@ -74,4 +73,13 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--candidate", help="Run folder name. Save separately under results/")
+    args = parser.parse_args()
+    if args.candidate:
+        if not args.candidate.replace("-", "").isalnum():
+            parser.error("Expected a single run folder name")
+        main(args.candidate, Path("results")/args.candidate)
+    else:
+        main()

@@ -2739,6 +2739,9 @@ _INDEX_HTML = """<!doctype html>
           fm.boundary_inhibit && 'BOUNDARY INHIBIT',
           'Fence outer ' + (fm.outer_distance_m ?? '--') + ' m / inner ' + (dFence ?? '--') + ' m',
           'Preview frames ' + (d.qr.preview_scans ?? 0), 'Mission bursts ' + d.qr.qr_attempts,
+          d.qr.preview_detail?.stage && 'Preview ' + Object.entries(d.qr.preview_detail)
+            .filter(([key,value]) => value != null && value !== false)
+            .map(([key,value]) => key + ' ' + value).join(' / '),
           d.qr.last_gate, 'Stale frames ' + (d.qr.stale_frames ?? 0),
           ...Object.entries(d.qr.vision || {}).filter(([k,v]) => v != null)
             .map(([k,v]) => k.replaceAll('_',' ') + ' ' + JSON.stringify(v)),

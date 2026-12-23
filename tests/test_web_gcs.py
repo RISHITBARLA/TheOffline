@@ -1145,6 +1145,7 @@ class WebGcsUnitAndIntegrationTest(unittest.TestCase):
 
     def test_power_messages_distinguish_throttle_and_voltage(self):
         for mask, detail in (("0x0", "OK"), ("0x1", "undervoltage now"),
+                             ("0x50000", "History only"), ("0x50005", "undervoltage now"),
                              ("0x10000", "undervoltage since boot"), ("0x4", "throttling now")):
             health = parse_vcgencmd_throttled("throttled=" + mask)
             row = finalize_preflight_checklist([], {}, health)["checks"][-1]

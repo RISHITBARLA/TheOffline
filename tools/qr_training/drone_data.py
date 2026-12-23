@@ -49,7 +49,7 @@ def scene(rng, kind, payload):
     return bg, (patch,H), quad, meta
 
 
-def render(scene_data, rng, kind, frame):
+def render(scene_data, rng, kind, frame, *, follow=False):
     bg, qr, quad, meta = scene_data
     image = bg.copy()
     if qr:
@@ -66,14 +66,15 @@ def render(scene_data, rng, kind, frame):
         image = cv2.GaussianBlur(image,(0,0),rng.uniform(.8,1.9))
     if kind == "lowres":
         image = cv2.resize(cv2.resize(image,(145,145),interpolation=cv2.INTER_AREA),(320,320))
+    cx, cy = map(int, quad.mean(0)) if follow and qr else (160,160)
     if kind == "occlusion":
-        cv2.rectangle(image,(148,155),(174,171),140,-1)
+        cv2.rectangle(image,(cx-12,cy-5),(cx+14,cy+11),140,-1)
     image = 255 * (image.astype(np.float32)/255)**rng.uniform(.78,1.25)
     if kind == "shadow":
-        image[:,:173] *= .47
+        image[:,:cx+13] *= .47
     if kind == "glare":
         y,x = np.ogrid[:320,:320]
-        image += 175*np.exp(-((x-180)**2+(y-152)**2)/530)
+        image += 175*np.exp(-((x-cx-20)**2+(y-cy+8)**2)/530)
     if kind == "contrast":
         image = 85 + image*.29
     image += rng.normal(0,rng.uniform(1,6),image.shape)
