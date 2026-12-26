@@ -39,6 +39,8 @@ def _worker_main(
     cpu_cores: tuple[int, ...],
 ) -> None:
     """Child process loop: pin CPU affinity, load NCNN once, and serve detect() requests."""
+    # Avoid OpenMP active spin-wait contention with FastCamera / WebGCS / RunRecorder on Pi 4.
+    os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
     if cpu_cores and hasattr(os, "sched_setaffinity"):
         try:
             avail = os.sched_getaffinity(0)
@@ -53,7 +55,7 @@ def _worker_main(
         detector = YoloNcnnBoxDetector(config)
         shm = shared_memory.SharedMemory(name=shm_name)
         buf = np.ndarray((max_h, max_w, 3), dtype=np.uint8, buffer=shm.buf)
-        conn.send(("READY", detector.name))
+        conn.send(("READY", detector.name, getattr(detector, "model_info", {})))
     except Exception as exc:
         try:
             conn.send(("ERR", f"{type(exc).__name__}: {exc}"))
@@ -143,7 +145,10 @@ class DetectorProcess:
         if not self._conn.poll(startup_timeout_s):
             self.close()
             raise BoxDetectionError("DetectorProcess timed out during model startup.")
-        tag, payload = self._conn.recv()
+        recv_msg = self._conn.recv()
+        tag = recv_msg[0]
+        payload = recv_msg[1]
+        self.model_info: dict[str, Any] = recv_msg[2] if len(recv_msg) > 2 and isinstance(recv_msg[2], dict) else {}
         if tag != "READY":
             self.close()
             if "NotImplementedError" in str(payload):
@@ -151,10 +156,15 @@ class DetectorProcess:
             raise BoxDetectionError(f"DetectorProcess failed to initialize: {payload}")
         self._backend_name = f"{payload}_mp"
         LOGGER.info(
-            "DetectorProcess started (pid=%s, backend=%s, cores=%s).",
+            "DetectorProcess started (pid=%s, backend=%s, cores=%s, dir=%s, files=%s, input=%s, conf=%s, sha256=%s).",
             self._proc.pid,
             self._backend_name,
             getattr(config, "detector_cpu_cores", (1, 2, 3)),
+            self.model_info.get("model_dir", str(model_dir.resolve())),
+            self.model_info.get("filenames"),
+            self.model_info.get("input_resolution"),
+            self.model_info.get("conf_threshold"),
+            self.model_info.get("sha256"),
         )
 
     @property

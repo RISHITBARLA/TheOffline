@@ -16,6 +16,8 @@ References:
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import math
 import time
@@ -23,6 +25,7 @@ from collections import Counter, deque
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Sequence, Iterator
 
 try:
@@ -444,6 +447,8 @@ def _polygon_to_bbox(points: list[tuple[int, int]]) -> tuple[int, int, int, int]
 class QRScanner:
     """Multi-variant QR code decoder using zxing-cpp first, then pyzbar, then OpenCV fallback."""
 
+    _logged_signatures: set[str] = set()
+
     def __init__(
         self,
         config: VisionConfig,
@@ -460,6 +465,65 @@ class QRScanner:
         self._pyzbar_decoder = pyzbar_decoder or self._default_pyzbar_decode
         self._opencv_decoder = opencv_decoder or self._default_opencv_decode
         self._cv_detector: Any = None
+        self._wechat_detector: Any = None
+        if cv2 is not None and hasattr(cv2, "wechat_qrcode_WeChatQRCode"):
+            try:
+                self._wechat_detector = cv2.wechat_qrcode_WeChatQRCode()
+            except Exception as exc:
+                LOGGER.debug("wechat_qrcode unavailable: %s", exc)
+        self.runtime_info = self._collect_runtime_info()
+        sig = json.dumps(self.runtime_info, sort_keys=True)
+        if sig not in QRScanner._logged_signatures:
+            QRScanner._logged_signatures.add(sig)
+            LOGGER.info(
+                "QRScanner initialized [status=%s]: decoders=%s qr_model_dir=%s files=%s input=%s conf=%s sha256=%s",
+                self.runtime_info["qr_model_status"],
+                self.runtime_info["active_decoders"],
+                self.runtime_info["qr_model_dir"],
+                self.runtime_info["qr_model_files"],
+                self.runtime_info["qr_model_input_size"],
+                self.runtime_info["qr_model_conf_threshold"],
+                self.runtime_info["qr_model_sha256"],
+            )
+
+    def _collect_runtime_info(self) -> dict[str, Any]:
+        decoders: list[str] = []
+        if zxingcpp is not None or self._has_custom_zxing:
+            decoders.append("zxingcpp")
+        if self._wechat_detector is not None:
+            decoders.append("wechat_qrcode")
+        if self._has_zbar:
+            decoders.append("pyzbar")
+        if cv2 is not None or self._opencv_decoder is not self._default_opencv_decode:
+            decoders.append("opencv")
+        qr_dir = Path(__file__).resolve().parents[1] / "models" / "qr_detector"
+        files: list[str] = []
+        hashes: dict[str, str] = {}
+        input_sz: int | None = None
+        conf_th: float | None = None
+        if qr_dir.is_dir():
+            meta_p = qr_dir / "model_meta.json"
+            if meta_p.is_file():
+                try:
+                    meta = json.loads(meta_p.read_text(encoding="utf-8"))
+                    input_sz = int(meta.get("input_size", 320))
+                    conf_th = float(meta.get("conf_threshold", 0.25))
+                except Exception:
+                    pass
+            for fn in ("qr.param", "qr.bin", "qr.onnx"):
+                fp = qr_dir / fn
+                if fp.is_file():
+                    files.append(fn)
+                    hashes[fn] = hashlib.sha256(fp.read_bytes()).hexdigest()
+        return {
+            "active_decoders": decoders,
+            "qr_model_dir": str(qr_dir.resolve()),
+            "qr_model_files": files,
+            "qr_model_sha256": hashes,
+            "qr_model_input_size": [input_sz, input_sz] if input_sz else None,
+            "qr_model_conf_threshold": conf_th,
+            "qr_model_status": "READY" if (("qr.param" in files and "qr.bin" in files) or "qr.onnx" in files) else "FALLBACK_SCANNER_ONLY",
+        }
 
     def _default_zxing_decode(
         self,
@@ -468,16 +532,53 @@ class QRScanner:
         if zxingcpp is None or not hasattr(img, "shape"):
             return []
         try:
+            src = img
+            if np is not None and isinstance(img, np.ndarray):
+                if img.dtype != np.uint8:
+                    src = img.astype(np.uint8)
+                if not src.flags["C_CONTIGUOUS"]:
+                    src = np.ascontiguousarray(src)
             qr_fmt = getattr(getattr(zxingcpp, "BarcodeFormat", None), "QRCode", None)
             if hasattr(zxingcpp, "read_barcodes"):
-                items = zxingcpp.read_barcodes(img, formats=qr_fmt) if qr_fmt is not None else zxingcpp.read_barcodes(img)
+                if qr_fmt is not None:
+                    try:
+                        items = zxingcpp.read_barcodes(
+                            src, formats=qr_fmt, try_rotate=True, try_downscale=True, try_invert=True
+                        )
+                    except TypeError:
+                        try:
+                            items = zxingcpp.read_barcodes(src, formats=qr_fmt, try_rotate=True, try_downscale=True)
+                        except TypeError:
+                            items = zxingcpp.read_barcodes(src, formats=qr_fmt)
+                    # Fallback to GlobalHistogram binarizer (much cleaner on rectified oblique high-ISO QR crops)
+                    if not items:
+                        gh_bin = getattr(getattr(zxingcpp, "Binarizer", None), "GlobalHistogram", None)
+                        if gh_bin is not None:
+                            try:
+                                items = zxingcpp.read_barcodes(
+                                    src,
+                                    formats=qr_fmt,
+                                    binarizer=gh_bin,
+                                    try_rotate=True,
+                                    try_downscale=True,
+                                    try_invert=True,
+                                )
+                            except TypeError:
+                                try:
+                                    items = zxingcpp.read_barcodes(
+                                        src, formats=qr_fmt, binarizer=gh_bin, try_rotate=True, try_downscale=True
+                                    )
+                                except TypeError:
+                                    items = zxingcpp.read_barcodes(src, formats=qr_fmt, binarizer=gh_bin)
+                else:
+                    items = zxingcpp.read_barcodes(src)
             elif hasattr(zxingcpp, "read_barcode"):
-                one = zxingcpp.read_barcode(img, formats=qr_fmt) if qr_fmt is not None else zxingcpp.read_barcode(img)
+                one = zxingcpp.read_barcode(src, formats=qr_fmt) if qr_fmt is not None else zxingcpp.read_barcode(src)
                 items = [one] if one is not None else []
             else:
                 items = []
         except Exception as exc:
-            LOGGER.debug("zxingcpp decode exception: %s", exc)
+            LOGGER.warning("zxingcpp decode exception: %s: %s", type(exc).__name__, exc)
             return []
 
         results: list[tuple[str, tuple[int, int, int, int] | None, list[tuple[int, int]]]] = []
@@ -492,6 +593,40 @@ class QRScanner:
                     pt = getattr(pos, attr, None)
                     if pt is not None:
                         poly.append((int(round(pt.x)), int(round(pt.y))))
+            results.append((text, _polygon_to_bbox(poly), poly))
+        return results
+
+    def _default_wechat_decode(
+        self,
+        img: Any,
+    ) -> list[tuple[str, tuple[int, int, int, int] | None, list[tuple[int, int]]]]:
+        """Native OpenCV contrib WeChatQRCode decoder (no QUIRC required; fast on <=800 px crops)."""
+        if self._wechat_detector is None or cv2 is None or not hasattr(img, "shape"):
+            return []
+        if max(int(img.shape[0]), int(img.shape[1])) > 800:
+            return []
+        try:
+            src = img
+            if np is not None and isinstance(img, np.ndarray):
+                if img.dtype != np.uint8:
+                    src = img.astype(np.uint8)
+                if not src.flags["C_CONTIGUOUS"]:
+                    src = np.ascontiguousarray(src)
+            texts, points_list = self._wechat_detector.detectAndDecode(src)
+        except Exception as exc:
+            LOGGER.warning("wechat_qrcode decode exception: %s: %s", type(exc).__name__, exc)
+            return []
+        results: list[tuple[str, tuple[int, int, int, int] | None, list[tuple[int, int]]]] = []
+        for idx, raw_text in enumerate(texts or ()):
+            text = str(raw_text or "")
+            if not text:
+                continue
+            poly: list[tuple[int, int]] = []
+            if points_list is not None and idx < len(points_list):
+                pts = points_list[idx]
+                if hasattr(pts, "reshape"):
+                    for pt in pts.reshape(-1, 2):
+                        poly.append((int(round(float(pt[0]))), int(round(float(pt[1])))))
             results.append((text, _polygon_to_bbox(poly), poly))
         return results
 
@@ -695,23 +830,35 @@ class QRScanner:
         trace = _trace.get()
         if trace and trace.stopped():
             return None
+        if image is None or not hasattr(image, "shape") or getattr(image, "size", 0) == 0:
+            return None
+        if min(int(image.shape[0]), int(image.shape[1])) < 1:
+            return None
         if fast_preview:
             variants = [("gray", _to_grayscale(image), 1.0)]
             fast_list: list[tuple[str, Callable[[Any], list[tuple[str, tuple[int, int, int, int] | None, list[tuple[int, int]]]]]]] = []
             if zxingcpp is not None or self._has_custom_zxing:
                 fast_list.append(("zxingcpp", self._zxing_decoder))
+            if self._wechat_detector is not None:
+                fast_list.append(("wechat_qrcode", self._default_wechat_decode))
             if self._has_zbar:
                 fast_list.append(("pyzbar", self._pyzbar_decoder))
-            if not fast_list or max(variants[0][1].shape[:2]) <= 640:
+            # Never invoke OpenCV QUIRC when zxingcpp/wechat_qrcode/pyzbar is installed (prevents QUIRC stderr flood on Pi).
+            if not fast_list:
                 fast_list.append(("opencv", self._opencv_decoder))
             decoders = tuple(pair for pair in fast_list if not zxing_only or pair[0] == "zxingcpp")
         else:
             variants = self._variant_builder(image, self._config)
-            decoders = (
-                ("zxingcpp", self._zxing_decoder),
-                ("pyzbar", self._pyzbar_decoder),
-                ("opencv", self._opencv_decoder),
-            )
+            dec_list: list[tuple[str, Callable[[Any], list[tuple[str, tuple[int, int, int, int] | None, list[tuple[int, int]]]]]]] = []
+            if zxingcpp is not None or self._has_custom_zxing:
+                dec_list.append(("zxingcpp", self._zxing_decoder))
+            if self._wechat_detector is not None:
+                dec_list.append(("wechat_qrcode", self._default_wechat_decode))
+            if self._has_zbar:
+                dec_list.append(("pyzbar", self._pyzbar_decoder))
+            if not dec_list:
+                dec_list.append(("opencv", self._opencv_decoder))
+            decoders = tuple(dec_list)
 
         for variant_name, variant_img, scale in variants:
             for decoder_name, decoder_fn in decoders:

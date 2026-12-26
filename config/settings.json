@@ -76,7 +76,7 @@
     "require_armed_for_motion": true
   },
   "camera": {
-    "_comment": "Sony IMX477 with 6 mm CS lens (~55 x 45 deg FOV), horizontal mount (90 degrees from nadir), no autofocus. Picamera2 RGB888 outputs BGR bytes for OpenCV.",
+    "_comment": "Sony IMX477 with 6 mm CS lens (~55 x 45 deg FOV), tilted 28 degrees downward from horizontal (62.0 degrees from nadir), no autofocus. Picamera2 RGB888 outputs BGR bytes for OpenCV.",
     "_todo": "TODO: Tune manual exposure values outdoors in Stage 3.",
     "low_res_width": 640,
     "low_res_height": 480,
@@ -110,7 +110,7 @@
     "fast_max_gain": 16.0,
     "fast_target_luma": 115.0,
     "fast_sharpest_window_s": 0.12,
-    "fast_fallback_min_fps": 32.0
+    "fast_fallback_min_fps": 18.0
   },
   "vision": {
     "_todo": "TODO: Measure exact printed QR side length (25-29 cm on A3) and tune box detection in Stage 4-5.",
@@ -146,7 +146,7 @@
     "box_hsv_upper": null,
     "box_track_max_jump_px": 90.0,
     "camera_yaw_offset_deg": 0.0,
-    "camera_pitch_deg": 90.0,
+    "camera_pitch_deg": 62.0,
     "detector_multiprocess": true,
     "detector_cpu_cores": [1, 2, 3],
     "_measure_todo": "TODO: Replace box_length_m/width_m/height_m and qr_size_m with exact field measurements (cm).",
@@ -181,7 +181,7 @@
     "asgs_min_box_pixels": 14.0
   },
   "inspection": {
-    "orbit_count": 2,
+    "orbit_count": 0,
     "orbit_radius_m": 5.5,
     "orbit_speed_mps": 1.15,
     "orbit_altitude_m": 2.2,

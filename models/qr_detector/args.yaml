@@ -1,7 +1,7 @@
 task: detect
 mode: train
-model: C:\Antigravityyyyy\OFFLINE\TheOffline\yolo11n.pt
-data: C:\Antigravityyyyy\OFFLINE\TheOffline\tools\qr_training\data\qr\horizontal\qr.yaml
+model: C:\Antigravityyyyy\OFFLINE\TheOffline\results\qr320-2\best.pt
+data: C:\Antigravityyyyy\OFFLINE\TheOffline\tools\qr_training\data\qr\outdoor10k\qr.yaml
 epochs: 12
 time: null
 patience: 10
@@ -12,7 +12,7 @@ save_period: -1
 cache: false
 device: "0"
 workers: 0
-project: C:\Antigravityyyyy\OFFLINE\TheOffline\tools\qr_training\data\qr\horizontal\runs
+project: C:\Antigravityyyyy\OFFLINE\TheOffline\tools\qr_training\data\qr\outdoor10k\runs
 name: qr320
 exist_ok: false
 pretrained: true
@@ -113,4 +113,4 @@ auto_augment: randaugment
 erasing: 0.4
 cfg: null
 tracker: ultralytics-tracker.yaml
-save_dir: C:\Antigravityyyyy\OFFLINE\TheOffline\tools\qr_training\data\qr\horizontal\runs\qr320
+save_dir: C:\Antigravityyyyy\OFFLINE\TheOffline\tools\qr_training\data\qr\outdoor10k\runs\qr320

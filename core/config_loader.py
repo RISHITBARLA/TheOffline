@@ -397,13 +397,13 @@ class InspectionConfig:
                     raise ConfigError("inspection.qr_surface must be top or vertical")
                 continue
             if type(value) not in (int, float) or not math.isfinite(value) or value < 0 or (
-                    value == 0 and key not in ("face_bearing_deg", "max_adjustments")):
+                    value == 0 and key not in ("face_bearing_deg", "max_adjustments", "orbit_count")):
                 raise ConfigError(f"Invalid inspection.{key}")
-        if (type(self.orbit_count) is not int or self.orbit_count != 2
+        if (type(self.orbit_count) is not int or self.orbit_count not in (0, 2)
                 or type(self.max_adjustments) is not int or self.max_adjustments > 20
                 or not 1 <= mission.qr_max_scan_attempts <= 21
                 or v.qr_burst_frames != 5 or not 2 <= v.qr_burst_min_votes <= 5):
-            raise ConfigError("Inspection requires two orbits, bounded retries and five-frame consensus")
+            raise ConfigError("Inspection requires orbit_count in (0, 2), bounded retries and five-frame consensus")
         if (not 0 < min(camera.hfov_deg, camera.vfov_deg) or max(camera.hfov_deg, camera.vfov_deg) >= 180
                 or not all(math.isfinite(x) and x > 0 for x in (camera.hfov_deg, camera.vfov_deg,
                     v.qr_size_m, v.box_length_m, v.box_width_m, v.box_height_m))

@@ -26,12 +26,26 @@ def safe_leg(fence, a, b, center, clearance):
             and fence.is_segment_safe(a, b))
 
 
+class InspectionGeometryError(ValueError):
+    """Raised when an inspection orbit cannot fit inside the confirmed inner geofence."""
+
+    def __init__(self, inner_clearance_m: float, required_clearance_m: float, message: str | None = None) -> None:
+        self.inner_clearance_m = float(inner_clearance_m)
+        self.required_clearance_m = float(required_clearance_m)
+        super().__init__(
+            message
+            or f"Inspection circle does not fit inside geofence (inner={self.inner_clearance_m:.2f}m < required={self.required_clearance_m:.2f}m)"
+        )
+
+
 def approach(settings, fence, here, center):
     cfg = settings.inspection
     # Signed distance to the closest inset edge bounds the entire disk,
     # including between sampled waypoints on concave boundaries.
-    if fence.signed_margin_distance_m(center.north_m, center.east_m) < cfg.orbit_radius_m + cfg.orbit_deviation_m:
-        raise ValueError("Inspection circle does not fit inside geofence")
+    required_clearance_m = cfg.orbit_radius_m + cfg.orbit_deviation_m
+    inner_clearance_m = fence.signed_margin_distance_m(center.north_m, center.east_m)
+    if inner_clearance_m < required_clearance_m:
+        raise InspectionGeometryError(inner_clearance_m, required_clearance_m)
     # A level, fixed mount must see the box top below the horizon at
     # orbit entry. Widen the first standoff to the nearest usable ray.
     bottom = lower_ray(settings)

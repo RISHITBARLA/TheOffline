@@ -677,7 +677,7 @@ _INDEX_HTML = """<!doctype html>
           </div>
           <div id="visionLine" class="status-msg mono">FPS: cam -- / stream -- / yolo -- | Box hits: 0 | Offset: none</div>
           <div id="scanDiagnostics" class="status-msg mono"></div>
-          <div id="qrBanner" class="banner mono">QR RESULT: Hold a QR code under the camera or wait for search...</div>
+          <div id="qrBanner" class="banner mono">QR MODE: BURST CAPTURE ONLY | QR STATUS: WAITING FOR BOX</div>
         </section>
 
         <section class="card">
@@ -2464,7 +2464,7 @@ _INDEX_HTML = """<!doctype html>
 
         // Topbar badges
         const sb = document.getElementById('stateBadge');
-        sb.textContent = d.mission_state + (d.remote_hold_active ? ' (HOLD)' : '');
+        sb.textContent = d.mission_state + (d.remote_hold_active ? ' (OPERATOR HOLD)' : (d.inspection_rejected ? ' (INSPECTION REJECTED)' : ''));
         sb.className = 'pill ' + (['FAILSAFE','EMERGENCY'].includes(d.mission_state) ? 'danger' : (['MISSION_COMPLETE','SEARCHING','QR_SCANNING','READY'].includes(d.mission_state) ? 'good' : 'warn'));
 
         const ab = document.getElementById('armBadge');
@@ -2764,12 +2764,44 @@ _INDEX_HTML = """<!doctype html>
           const log = d.qr.attempt_log || [], last = log[log.length - 1];
           const detail = last ? `Last frame at ${last.altitude_m} m · ${last.outcome} · ${last.decoder || last.stream} · ${last.ppm ?? '--'} px/module · sharpness ${last.blur}` : (readingQr ? 'Capturing box crop' : 'Waiting for scan position');
           qb.textContent = `${lockPill.textContent} · Scan ${index + 1}/${heights.length} at ${heights[index].toFixed(2)} m | ${detail}`;
+        } else if (d.qr_batch_status && ['SUCCESS_VERIFIED', 'SUCCESS_SINGLE_IMAGE'].includes(d.qr_batch_status.verification_status) && d.qr_batch_status.decoded_payload) {
+          qb.className = 'banner found mono';
+          qb.textContent = `QR STATUS: DECODED (${d.qr_batch_status.verification_status}) | PAYLOAD: ${d.qr_batch_status.decoded_payload} | SOURCE SEQUENCE: ${d.qr_batch_status.global_sequence || '--'} | PROCESSING TIME: ${Math.round(d.qr_batch_status.processing_time_ms || 0)} ms`;
+        } else if (d.qr_batch_status && ['QUEUED', 'PROCESSING'].includes(d.qr_batch_status.verification_status)) {
+          qb.className = 'banner mono';
+          qb.textContent = `QR STATUS: DECODING SAVED IMAGE | BUFFER: ${d.qr_batch_status.buffer_count || 0}/${d.qr_batch_status.buffer_capacity || 30} | ${d.qr_batch_status.images_processed || 0}/${d.qr_batch_status.images_captured || 0} processed | queue=${d.qr_batch_status.queue_len || 0}`;
+        } else if (d.qr_batch_status && ['AMBIGUOUS_RESULT', 'QR_DETECTED_NOT_DECODED', 'QR_NOT_FOUND', 'PROCESSING_TIMEOUT', 'PROCESSING_FAILED'].includes(d.qr_batch_status.verification_status)) {
+          qb.className = 'banner mono';
+          qb.textContent = `QR STATUS: DECODING FAILED (${d.qr_batch_status.verification_status}) | REASON: ${d.qr_batch_status.failure_reason || 'none'}`;
+        } else if (d.qr_batch_status && d.qr_batch_status.capture_trigger_state === 'INSPECTION_REJECTED') {
+          const rj = d.qr_batch_status.inspection_rejected || d.inspection_rejected || {};
+          qb.className = 'banner warn mono';
+          qb.textContent = `QR STATUS: INSPECTION REJECTED (${rj.target_id || 'target'}) | CLEARANCE: ${rj.inner_clearance_m ?? '--'}m / REQ: ${rj.required_clearance_m ?? '--'}m | ${rj.reason || 'geofence'} | BUFFER: ${d.qr_batch_status.buffer_count || 0}/${d.qr_batch_status.buffer_capacity || 30}`;
+        } else if (d.qr_batch_status && d.qr_batch_status.capture_trigger_state === 'ROLLING_CAPTURE_ACTIVE') {
+          qb.className = 'banner mono';
+          qb.textContent = `QR STATUS: ROLLING CAPTURE ACTIVE | BUFFER: ${d.qr_batch_status.buffer_count}/${d.qr_batch_status.buffer_capacity} | LATEST PHOTO: ${d.qr_batch_status.global_sequence} | REPLACED SLOT: ${d.qr_batch_status.replaced_slot ? String(d.qr_batch_status.replaced_slot).padStart(2, '0') : '--'}`;
+        } else if (d.mission_state === 'QR_SCANNING') {
+          qb.className = 'banner mono';
+          const cd = d.qr_batch_status?.capture_diag || {};
+          const unsat = Array.isArray(cd.unsatisfied_conditions) && cd.unsatisfied_conditions.length ? ` | WAIT: ${cd.unsatisfied_conditions.join(', ')}` : '';
+          const werr = cd.last_worker_error ? ` | ERR: ${cd.last_worker_error}` : '';
+          qb.textContent = `QR STATUS: ${cd.capture_ready ? 'CAPTURING' : 'ALIGNING/SETTLING'} | BUFFER: ${d.qr_batch_status?.buffer_count || 0}/${d.qr_batch_status?.buffer_capacity || 30} (bursts=${d.qr.qr_attempts})${unsat}${werr}`;
+        } else if (d.qr_batch_status && d.qr_batch_status.capture_trigger_state === 'STABILIZING') {
+          qb.className = 'banner mono';
+          qb.textContent = `QR STATUS: STABILIZING | BUFFER: ${d.qr_batch_status.buffer_count || 0}/${d.qr_batch_status.buffer_capacity || 30}`;
+        } else if (['BOX_DETECTED', 'TARGET_LOCK', 'TARGET_ALIGNMENT', 'TARGET_APPROACH', 'ORBIT_1', 'ORBIT_2', 'CENTER_REFINEMENT', 'QR_VIEWPOINT_CALCULATION'].includes(d.mission_state)) {
+          qb.className = 'banner mono';
+          qb.textContent = `QR STATUS: WAITING FOR INSPECTION VIEWPOINT | BUFFER: ${d.qr_batch_status?.buffer_count || 0}/${d.qr_batch_status?.buffer_capacity || 30}`;
+        } else if (d.qr_batch_status && d.qr_batch_status.capture_trigger_state === 'BOX_CONFIRMED') {
+          const gate = d.qr_batch_status.navigation_ready ? 'READY' : `APPROACH BLOCKED (${d.qr_batch_status.approach_gate_reason || 'safety_gate'})`;
+          qb.className = 'banner mono';
+          qb.textContent = `QR STATUS: BOX CONFIRMED | ${gate} | BUFFER: ${d.qr_batch_status.buffer_count || 0}/${d.qr_batch_status.buffer_capacity || 30}`;
         } else if (d.qr.live_qr_text) {
           qb.className = 'banner mono';
-          qb.textContent = 'PREVIEW ONLY | ' + d.qr.live_qr_text + ' | ' + (d.qr.live_qr_note || '');
+          qb.textContent = 'BURST RESULT | ' + d.qr.live_qr_text + ' | ' + (d.qr.live_qr_note || '');
         } else {
           qb.className = 'banner mono';
-          qb.textContent = `QR RESULT: scanning camera preview... (mission attempts=${d.qr.qr_attempts})`;
+          qb.textContent = `QR MODE: BURST CAPTURE ONLY | QR STATUS: WAITING FOR BOX | BUFFER: ${d.qr_batch_status?.buffer_count || 0}/${d.qr_batch_status?.buffer_capacity || 30}`;
         }
 
         // Command enable/disable gating

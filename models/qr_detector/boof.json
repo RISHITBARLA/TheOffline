@@ -3,111 +3,111 @@
   "counts": {
     "oracle_roi": {
       "images": 1232,
-      "pred": 960,
+      "pred": 2031,
       "truth": 1232,
-      "tp": 325
+      "tp": 677
     },
     "all": {
       "images": 536,
-      "pred": 428,
+      "pred": 782,
       "truth": 1232,
-      "tp": 153
+      "tp": 392
     },
     "blurred": {
       "images": 45,
-      "pred": 43,
+      "pred": 62,
       "truth": 65,
-      "tp": 9
+      "tp": 27
     },
     "bright_spots": {
       "images": 32,
-      "pred": 22,
+      "pred": 45,
       "truth": 97,
-      "tp": 0
+      "tp": 4
     },
     "brightness": {
       "images": 28,
-      "pred": 31,
+      "pred": 58,
       "truth": 85,
-      "tp": 0
+      "tp": 7
     },
     "close": {
       "images": 40,
-      "pred": 30,
+      "pred": 49,
       "truth": 40,
-      "tp": 28
+      "tp": 36
     },
     "curved": {
       "images": 50,
-      "pred": 33,
+      "pred": 66,
       "truth": 60,
-      "tp": 6
+      "tp": 28
     },
     "damaged": {
       "images": 37,
-      "pred": 32,
+      "pred": 37,
       "truth": 43,
-      "tp": 8
+      "tp": 16
     },
     "glare": {
       "images": 50,
-      "pred": 39,
+      "pred": 54,
       "truth": 53,
-      "tp": 5
+      "tp": 15
     },
     "high_version": {
       "images": 33,
-      "pred": 35,
+      "pred": 37,
       "truth": 37,
-      "tp": 33
+      "tp": 37
     },
     "lots": {
       "images": 7,
-      "pred": 6,
+      "pred": 15,
       "truth": 420,
       "tp": 0
     },
     "monitor": {
       "images": 17,
-      "pred": 13,
+      "pred": 17,
       "truth": 17,
-      "tp": 13
+      "tp": 17
     },
     "nominal": {
       "images": 65,
-      "pred": 48,
+      "pred": 79,
       "truth": 78,
-      "tp": 9
+      "tp": 22
     },
     "noncompliant": {
       "images": 16,
-      "pred": 10,
+      "pred": 14,
       "truth": 26,
-      "tp": 1
+      "tp": 2
     },
     "pathological": {
       "images": 23,
-      "pred": 20,
+      "pred": 23,
       "truth": 23,
-      "tp": 20
+      "tp": 23
     },
     "perspective": {
       "images": 35,
-      "pred": 24,
+      "pred": 34,
       "truth": 35,
-      "tp": 7
+      "tp": 18
     },
     "rotations": {
       "images": 44,
-      "pred": 34,
+      "pred": 169,
       "truth": 133,
-      "tp": 14
+      "tp": 126
     },
     "shadows": {
       "images": 14,
-      "pred": 8,
+      "pred": 23,
       "truth": 20,
-      "tp": 0
+      "tp": 14
     }
   }
 }

@@ -73,8 +73,23 @@ ALLOWED_TRANSITIONS: dict[MissionState, frozenset[MissionState]] = {
     MissionState.SEARCHING: frozenset(
         {MissionState.BOX_DETECTED, MissionState.RETURN_OR_LAND, MissionState.FAILSAFE, MissionState.EMERGENCY}
     ),
-    **{state: frozenset({following, MissionState.FAILSAFE, MissionState.EMERGENCY, MissionState.RETURN_OR_LAND})
-       for state, following in zip(INSPECTION_STAGES, (*INSPECTION_STAGES[1:], MissionState.QR_SCANNING))},
+    **{
+        state: frozenset(
+            {
+                following,
+                *(
+                    (MissionState.QR_VIEWPOINT_CALCULATION,)
+                    if state == MissionState.TARGET_LOCK
+                    else ()
+                ),
+                MissionState.SEARCHING,
+                MissionState.FAILSAFE,
+                MissionState.EMERGENCY,
+                MissionState.RETURN_OR_LAND,
+            }
+        )
+        for state, following in zip(INSPECTION_STAGES, (*INSPECTION_STAGES[1:], MissionState.QR_SCANNING))
+    },
     MissionState.RTL: frozenset({MissionState.EMERGENCY}),
     MissionState.BOX_DETECTED: frozenset(
         {

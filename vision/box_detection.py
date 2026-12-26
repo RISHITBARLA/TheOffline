@@ -15,9 +15,12 @@ References:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
+import platform
+import sys
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
@@ -40,6 +43,24 @@ LOGGER = logging.getLogger(__name__)
 
 class BoxDetectionError(Exception):
     """Raised when box detection configuration or inputs are invalid."""
+
+
+_SHA256_CACHE: dict[tuple[str, int, int], str] = {}
+
+
+def _sha256_file(path: Path) -> str:
+    st = path.stat()
+    key = (str(path.resolve()), int(st.st_size), int(st.st_mtime_ns))
+    cached = _SHA256_CACHE.get(key)
+    if cached is not None:
+        return cached
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    digest = h.hexdigest()
+    _SHA256_CACHE[key] = digest
+    return digest
 
 
 @dataclass(frozen=True)
@@ -460,6 +481,12 @@ class YoloNcnnBoxDetector:
 
         self._backend_kind = ""
         self._net: Any = None
+        loaded_files: list[Path] = []
+        arch = platform.machine().lower()
+        is_32bit_userland = sys.maxsize <= 2**32
+        is_armv7 = arch in ("armv7l", "armv6l", "armhf") or (
+            is_32bit_userland and (arch == "aarch64" or "arm" in arch)
+        )
         if param_files and bin_files:
             try:
                 import ncnn  # type: ignore
@@ -467,13 +494,19 @@ class YoloNcnnBoxDetector:
                 net = ncnn.Net()
                 net.opt.use_vulkan_compute = False
                 net.opt.num_threads = self._ncnn_threads
-                if self._ncnn_fp16 and hasattr(net.opt, "use_fp16_storage"):
+                if is_armv7:
+                    # 32-bit ARM userland (including armhf on aarch64 kernel) lacks native FP16 SIMD; keep FP32.
+                    for attr in ("use_fp16_storage", "use_fp16_arithmetic", "use_fp16_packed"):
+                        if hasattr(net.opt, attr):
+                            setattr(net.opt, attr, False)
+                elif self._ncnn_fp16 and hasattr(net.opt, "use_fp16_storage"):
                     net.opt.use_fp16_storage = True
                 net.load_param(str(param_files[0]))
                 net.load_model(str(bin_files[0]))
                 self._ncnn_input_blob, self._ncnn_output_blob = detect_ncnn_blob_names(param_files[0], meta)
                 self._net = net
                 self._backend_kind = "yolo_ncnn"
+                loaded_files = [param_files[0], bin_files[0]]
             except ImportError as exc:
                 if not onnx_files:
                     raise NotImplementedError(
@@ -490,12 +523,46 @@ class YoloNcnnBoxDetector:
                 raise BoxDetectionError("OpenCV (cv2) is required to run ONNX YOLO inference.")
             self._net = cv2.dnn.readNetFromONNX(str(onnx_files[0]))
             self._backend_kind = "yolo_onnx"
+            loaded_files = [onnx_files[0]]
 
         if not self._backend_kind:
             raise NotImplementedError(
                 f"No offline NCNN (.param + .bin) or ONNX (.onnx) model found in {self._model_dir}. "
                 "Keep vision.box_detector_backend='classical' until a trained offline model is placed there."
             )
+
+        abs_dir = str(self._model_dir.resolve())
+        file_hashes = {f.name: _sha256_file(f) for f in loaded_files}
+        self.model_info: dict[str, Any] = {
+            "status": "READY",
+            "backend": self._backend_kind,
+            "model_dir": abs_dir,
+            "filenames": [f.name for f in loaded_files],
+            "sha256": file_hashes,
+            "input_resolution": [self._input_width, self._input_height],
+            "conf_threshold": self._conf_thresh,
+            "iou_threshold": self._iou_thresh,
+            "box_class_ids": list(self._box_class_ids),
+            "ncnn_threads": self._ncnn_threads,
+            "ncnn_fp16": self._ncnn_fp16 and not is_armv7,
+            "arch": arch,
+            "bits": 32 if is_32bit_userland else 64,
+        }
+        LOGGER.info(
+            "Model initialized [status=READY]: backend=%s dir=%s files=%s sha256=%s input=%dx%d conf=%.2f iou=%.2f classes=%s threads=%d fp16=%s arch=%s",
+            self._backend_kind,
+            abs_dir,
+            self.model_info["filenames"],
+            file_hashes,
+            self._input_width,
+            self._input_height,
+            self._conf_thresh,
+            self._iou_thresh,
+            list(self._box_class_ids),
+            self._ncnn_threads,
+            self.model_info["ncnn_fp16"],
+            arch,
+        )
 
     @property
     def name(self) -> str:

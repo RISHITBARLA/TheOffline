@@ -305,6 +305,22 @@ def run_mission_app(
             max_center_jump_px=settings.vision.box_track_max_jump_px,
         )
         scanner = QRScanner(settings.vision)
+        LOGGER.info(
+            "Startup runtime summary: cam_backend=%s main=%dx%d@%dfps lores=%dx%d still=%dx%d pitch_from_nadir=%.1fdeg (depression=%.1fdeg) | box_detector=%s info=%s | qr_runtime=%s",
+            settings.camera.backend,
+            settings.camera.fast_main_width,
+            settings.camera.fast_main_height,
+            settings.camera.fast_fps if settings.camera.backend == "fast" else settings.camera.fps,
+            settings.camera.low_res_width,
+            settings.camera.low_res_height,
+            settings.camera.still_width,
+            settings.camera.still_height,
+            settings.vision.camera_pitch_deg,
+            90.0 - settings.vision.camera_pitch_deg,
+            getattr(detector, "name", type(detector).__name__),
+            getattr(detector, "model_info", None),
+            getattr(scanner, "runtime_info", None),
+        )
         button = StartButtonListener(settings.mission, simulate_only=simulate_gpio)
         result_logger = ResultLogger(settings.mission.results_dir)
         recorder = (

@@ -95,12 +95,21 @@ class BoxVerifierUnitTest(unittest.TestCase):
         self.assertTrue(r1.accepted)
         self.assertTrue(r1.tentative)
         self.assertFalse(r1.lock_approved)
+        self.assertFalse(r1.strong_confirmed)
 
+        # 2/5 spatially consistent detections -> early lock enabled, strong_confirmed still False
         r2 = verifier.evaluate([real_sized], 640, 480, 5.5, (0.2, 0.1), yaw_rad=0.0, boundary=self.fence)
-        self.assertFalse(r2.lock_approved)
+        self.assertTrue(r2.accepted)
+        self.assertTrue(r2.lock_approved)
+        self.assertTrue(r2.early_locked)
+        self.assertFalse(r2.strong_confirmed)
+
+        # 3/5 spatially consistent detections -> strong confirmation
         r3 = verifier.evaluate([real_sized], 640, 480, 5.5, (0.1, -0.1), yaw_rad=0.0, boundary=self.fence)
         self.assertTrue(r3.accepted)
         self.assertTrue(r3.lock_approved)
+        self.assertFalse(r3.early_locked)
+        self.assertTrue(r3.strong_confirmed)
         self.assertFalse(r3.tentative)
         self.assertGreaterEqual(r3.agreed_hits, 3)
 

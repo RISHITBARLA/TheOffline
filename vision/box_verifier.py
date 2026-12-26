@@ -39,6 +39,8 @@ class BoxVerificationResult:
     slant_range_m: float | None
     agreed_hits: int
     required_hits: int
+    strong_confirmed: bool = False
+    early_locked: bool = False
 
 
 class BoxVerifier:
@@ -54,6 +56,7 @@ class BoxVerifier:
         size_max_factor: float = 1.85,
         min_expected_box_px: float = 8.0,
         world_agree_radius_m: float = 1.0,
+        early_lock_hits: int = 2,
     ) -> None:
         self._vision = vision_cfg
         self._camera = camera_cfg
@@ -63,6 +66,7 @@ class BoxVerifier:
         self._min_expected_box_px = float(min_expected_box_px)
         self._world_agree_radius_m = float(world_agree_radius_m)
         self._required_hits = max(1, int(vision_cfg.confirmation_frames))
+        self._early_lock_hits = max(1, min(self._required_hits, int(early_lock_hits)))
         self._window_size = max(self._required_hits, int(vision_cfg.confirmation_window))
         self._world_history: deque[tuple[float, float] | None] = deque(maxlen=self._window_size)
 
@@ -166,6 +170,41 @@ class BoxVerifier:
 
         return (proj_w, proj_d)
 
+    def _estimate_top_cotangent(
+        self,
+        cand: BoxCandidate,
+        frame_w: int,
+        frame_h: int,
+        altitude_m: float,
+        roll_rad: float,
+        pitch_rad: float,
+        yaw_rad: float | None,
+        center_horiz_m: float,
+    ) -> float:
+        """Return cot(depression) at the top edge of ``cand`` to bound 3D box height ground shadow."""
+        bx, by, bw, _ = cand.bbox
+        cx = bx + 0.5 * bw
+        try:
+            top = estimate_ground_offset_m(
+                cx,
+                by,
+                altitude_m,
+                self._camera,
+                frame_w,
+                frame_h,
+                roll_rad=roll_rad,
+                pitch_rad=pitch_rad,
+                yaw_rad=yaw_rad,
+                camera_yaw_offset_deg=self._vision.camera_yaw_offset_deg,
+                camera_pitch_deg=self._vision.camera_pitch_deg,
+                calibration=self._calib,
+                pixel_already_undistorted=False,
+            )
+            horiz = top.horizontal_distance_m
+        except (BoxDetectionError, ValueError):
+            horiz = center_horiz_m
+        return min(5.0, max(0.0, float(horiz) / max(0.25, float(altitude_m))))
+
     def evaluate(
         self,
         candidates: Sequence[BoxCandidate],
@@ -198,9 +237,11 @@ class BoxVerifier:
         box_l = float(self._vision.box_length_m)
         box_w = float(self._vision.box_width_m)
         box_h = float(self._vision.box_height_m)
+        top_diag_m = math.hypot(box_l, box_w)
         min_dim_m = min(box_l, box_w) * self._size_min_factor
-        # Oblique 45 deg view sees top + front vertical face, so projected depth can span L + H
-        max_dim_m = (math.hypot(box_l, box_w) + box_h) * self._size_max_factor
+        is_oblique = abs(float(self._vision.camera_pitch_deg)) >= 12.0
+        # Nadir fallback symmetric bound; oblique views compute exact 3D height ground-shadow below.
+        max_dim_m = (top_diag_m + box_h) * self._size_max_factor
         f_avg = self._focal_px(frame_w, frame_h)
 
         last_reject = "no_valid_candidate"
@@ -234,10 +275,26 @@ class BoxVerifier:
             proj_w, proj_d = self._estimate_physical_span_m(
                 cand, frame_w, frame_h, altitude_m, roll_rad, pitch_rad, yaw_rad, slant_m
             )
-            if (
-                min(proj_w, proj_d) < min_dim_m
-                or max(proj_w, proj_d) > max_dim_m
-            ):
+            if is_oblique:
+                cot_top = self._estimate_top_cotangent(
+                    cand, frame_w, frame_h, altitude_m, roll_rad, pitch_rad, yaw_rad,
+                    center_off.horizontal_distance_m,
+                )
+                px_w_margin_m = (3.5 * slant_m) / max(100.0, f_avg)
+                px_d_margin_m = (3.5 * altitude_m * (1.0 + cot_top * cot_top)) / max(100.0, f_avg)
+                max_w_m = (top_diag_m + 0.35 * box_h) * self._size_max_factor + px_w_margin_m
+                max_d_m = (top_diag_m + box_h * cot_top) * self._size_max_factor + px_d_margin_m
+                size_invalid = (
+                    min(proj_w, proj_d) < min_dim_m
+                    or proj_w > max_w_m
+                    or proj_d > max_d_m
+                )
+            else:
+                size_invalid = (
+                    min(proj_w, proj_d) < min_dim_m
+                    or max(proj_w, proj_d) > max_dim_m
+                )
+            if size_invalid:
                 last_reject = "size_out_of_range"
                 continue
 
@@ -268,7 +325,9 @@ class BoxVerifier:
                     if prev is not None and math.hypot(prev[0] - world_ne[0], prev[1] - world_ne[1]) <= self._world_agree_radius_m
                 )
 
-            lock_ok = agreed_hits >= self._required_hits
+            strong_ok = agreed_hits >= self._required_hits
+            early_ok = agreed_hits >= self._early_lock_hits and not strong_ok
+            lock_ok = strong_ok or early_ok
             return BoxVerificationResult(
                 accepted=True,
                 lock_approved=lock_ok,
@@ -281,6 +340,8 @@ class BoxVerifier:
                 slant_range_m=round(slant_m, 3),
                 agreed_hits=agreed_hits,
                 required_hits=self._required_hits,
+                strong_confirmed=strong_ok,
+                early_locked=early_ok,
             )
 
         self._world_history.append(None)

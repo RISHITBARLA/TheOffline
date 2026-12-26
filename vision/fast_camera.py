@@ -771,17 +771,17 @@ class FastCamera:
                     self._frame_seq += 1
                     self._ring_cond.notify_all()
 
-                # Check for sustained ISP saturation after 3.0 s warmup on primary profile
+                # Check for sustained ISP saturation after 8.0 s warmup on primary profile
                 if (
                     self._active_profile.level == 0
                     and len(self._fps_window_ts) >= 20
-                    and (now_m - self._profile_started_mono) >= 3.0
+                    and (now_m - self._profile_started_mono) >= 8.0
                 ):
                     min_ok = min(float(self._config.fast_fallback_min_fps), float(self._active_profile.fps) * 0.8)
                     if self._measured_fps < min_ok:
                         if self._low_fps_since_mono is None:
                             self._low_fps_since_mono = now_m
-                        elif (now_m - self._low_fps_since_mono) >= 2.0:
+                        elif (now_m - self._low_fps_since_mono) >= 3.0:
                             self._attempt_runtime_fallback(
                                 f"measured {self._measured_fps:.1f} FPS < {min_ok:.1f} FPS"
                             )

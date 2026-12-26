@@ -20,9 +20,26 @@ from vision.box_detection import ConfirmedBoxResult
 from vision.camera import CapturedFrame
 from vision.qr_scanner import QRDecodeResult
 
-SETTINGS = load_settings()
+RAW_SETTINGS = load_settings()
+SETTINGS = replace(
+    RAW_SETTINGS,
+    vision=replace(RAW_SETTINGS.vision, camera_pitch_deg=90.0),
+    inspection=replace(RAW_SETTINGS.inspection, orbit_count=2),
+)
 CFG = SETTINGS.inspection
 ZERO = NE(0, 0)
+
+
+def test_calibrated_28_degree_downward_camera_orientation():
+    assert RAW_SETTINGS.vision.camera_pitch_deg == pytest.approx(62.0)
+    assert 90.0 - RAW_SETTINGS.vision.camera_pitch_deg == pytest.approx(28.0)
+    fence = MagicMock()
+    fence.signed_margin_distance_m.return_value = 15.0
+    fence.is_segment_safe.return_value = True
+    goal = geo.approach(RAW_SETTINGS, fence, NE(-8, 0), ZERO)
+    views = geo.viewpoints(RAW_SETTINGS, fence, ZERO, goal)
+    assert len(views) >= 50
+    assert views[0].pixels > 115.0
 
 
 def test_approach_radius_yaw_and_clearance():

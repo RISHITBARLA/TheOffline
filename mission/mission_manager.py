@@ -50,6 +50,11 @@ from mission.mission_states import (
     VisionDetectionEvent,
     is_transition_allowed,
 )
+from mission.object_registry import (
+    EvidenceArchive,
+    MultiObjectRegistry,
+    RevisitPlanner,
+)
 from mission.qr_payload_parser import (
     QRPayloadParseError,
     QrRuleConfig,
@@ -95,6 +100,12 @@ from vision.qr_scanner import (
     compute_blur_score,
     compute_effective_ppm,
     estimate_slant_range_m,
+)
+from vision.qr_burst_pipeline import (
+    BackgroundQrBatchWorker,
+    BurstCaptureWriter,
+    CircularQrPhotoBuffer,
+    QR_BUFFER_CAPACITY,
 )
 from vision.recorder import RecordedFrameData, RunRecorder
 
@@ -203,6 +214,9 @@ class MissionManager:
         self._rtl_confirmed = False
         self._rtl_status = "Idle"
         self._rtl_landed = False
+        self._rtl_events: deque[dict[str, Any]] = deque(maxlen=25)
+        self._strong_box_confirmed = False
+        self._early_box_locked = False
         self._hover_since: float | None = None
         self._aligned_since: float | None = None
         self._stationary_since: float | None = None
@@ -240,6 +254,24 @@ class MissionManager:
         self._box_detector = box_detector
         self._box_tracker = box_tracker
         self._qr_scanner = qr_scanner
+        self._qr_ring_buffer = CircularQrPhotoBuffer(
+            settings.mission.results_dir / "qr_ring_buffer",
+            capacity=QR_BUFFER_CAPACITY,
+        )
+        self._evidence_archive = EvidenceArchive(settings.mission.results_dir / "evidence_archive")
+        self._object_registry = MultiObjectRegistry(
+            settings.mission.results_dir / "object_registry.json",
+            evidence_archive=self._evidence_archive,
+        )
+        self._revisit_planner = RevisitPlanner()
+        self._qr_batch_worker: Any | None = (
+            BackgroundQrBatchWorker(
+                scanner=qr_scanner,
+                writer=BurstCaptureWriter(settings.mission.results_dir / "qr_capture_sessions"),
+            )
+            if isinstance(qr_scanner, QRScanner)
+            else None
+        )
         self._qr_rule = qr_rule
         self._start_button = start_button
         self._result_logger = result_logger
@@ -340,6 +372,12 @@ class MissionManager:
         self._last_fp_reject_reason: str | None = None
         self._land_requested = False
         self._remote_hold_active = False
+        self._inspection_rejected_info: dict[str, Any] | None = None
+        self._qr_capture_diag: dict[str, Any] = {
+            "capture_ready": False,
+            "unsatisfied_conditions": [],
+            "last_worker_error": None,
+        }
         self._status_reason = "Booting"
 
     @property
@@ -454,13 +492,16 @@ class MissionManager:
             )
             self._vision_thread.start()
 
-        if not self._trial and (self._qr_preview_thread is None or not self._qr_preview_thread.is_alive()):
-            self._qr_preview_thread = threading.Thread(
-                target=self._qr_preview_worker_loop,
-                name="mission-qr-preview",
-                daemon=True,
-            )
-            self._qr_preview_thread.start()
+        # Live QR preview decoding is intentionally disabled (Phase 2: burst capture only).
+        # Live video is strictly for box detection, tracking, and operator preview.
+        if self._qr_preview_thread is not None and not self._qr_preview_thread.is_alive():
+            self._qr_preview_thread = None
+
+        if self._qr_batch_worker is not None and hasattr(self._qr_batch_worker, "start"):
+            try:
+                self._qr_batch_worker.start()
+            except Exception as exc:
+                LOGGER.warning("BackgroundQrBatchWorker failed to start: %s", exc)
 
         if self._state == MissionState.BOOT:
             self._transition(MissionState.SELF_CHECK, "Background workers started; running self-check.")
@@ -474,6 +515,11 @@ class MissionManager:
         self._stop_event.set()
         self._yolo_frame_event.set()
         self._qr_preview_event.set()
+        if self._qr_batch_worker is not None and hasattr(self._qr_batch_worker, "stop"):
+            try:
+                self._qr_batch_worker.stop(timeout_s=1.5)
+            except Exception:
+                pass
         try:
             for t in (self._frame_pump_thread, self._vision_thread, self._qr_preview_thread,
                       self._qr_thread, self._result_thread):
@@ -946,6 +992,89 @@ class MissionManager:
         )
         return (True, "Flight limits & QR rule saved.")
 
+    def attach_qr_batch_worker(self, worker: Any | None) -> None:
+        """Attach an optional background QR burst worker without altering flight control."""
+        self._qr_batch_worker = worker
+
+    def get_qr_batch_status(self) -> dict[str, Any]:
+        """Return non-blocking Phase 2 QR burst + 30-slot ring-buffer status for Web GCS."""
+        snap = self._telemetry.get_snapshot()
+        armed = bool(snap.heartbeat and snap.heartbeat.armed)
+        gps_ok = bool(snap.gps and snap.gps.fix_type >= self._settings.safety.min_gps_fix_type)
+        pos_ok = bool(snap.position and snap.position.north_m is not None and snap.position.east_m is not None)
+        if not armed:
+            nav_ready, gate_reason = False, "disarmed_self_check"
+        elif not gps_ok:
+            nav_ready, gate_reason = False, "gps_no_fix"
+        elif not pos_ok:
+            nav_ready, gate_reason = False, "no_local_position"
+        else:
+            nav_ready, gate_reason = True, None
+
+        box_st = self._last_box_state
+        box_confirmed = bool(box_st and box_st.confirmed)
+        buf_st = self._qr_ring_buffer.get_status() if self._qr_ring_buffer is not None else {}
+
+        base: dict[str, Any] = {
+            "qr_mode": "BURST_CAPTURE_ONLY",
+            "live_qr_preview_enabled": False,
+            "active": False,
+            "worker_alive": False,
+            "images_captured": 0,
+            "images_processed": 0,
+            "queue_len": 0,
+            "verification_status": "IDLE",
+            "decoded_payload": None,
+            "processing_time_ms": 0.0,
+            "failure_reason": None,
+            "navigation_ready": nav_ready,
+            "approach_gate_reason": gate_reason,
+            **buf_st,
+        }
+        worker = self._qr_batch_worker
+        if worker is not None and hasattr(worker, "get_status"):
+            try:
+                st = worker.get_status()
+                if isinstance(st, dict):
+                    base.update(st)
+                    t = getattr(worker, "_thread", None)
+                    base["worker_alive"] = bool(t is not None and t.is_alive())
+            except Exception as exc:  # pragma: no cover - defensive isolation
+                base["verification_status"] = "PROCESSING_FAILED"
+                base["failure_reason"] = f"status_error: {exc}"
+
+        vstat = base.get("verification_status")
+        base["inspection_rejected"] = (
+            dict(self._inspection_rejected_info) if self._inspection_rejected_info is not None else None
+        )
+        base["capture_diag"] = {
+            "mission_state": self._state.value,
+            **dict(self._qr_capture_diag),
+            "scan_in_progress": bool(self._qr_scan_in_progress),
+            "mission_bursts": int(self._mission_bursts),
+            "qr_reason": self._qr_reason,
+        }
+        if vstat in ("SUCCESS_VERIFIED", "SUCCESS_SINGLE_IMAGE") and base.get("decoded_payload"):
+            trigger = "DECODED"
+        elif vstat in ("QUEUED", "PROCESSING"):
+            trigger = "DECODING_SAVED_IMAGE"
+        elif vstat in ("AMBIGUOUS_RESULT", "QR_DETECTED_NOT_DECODED", "QR_NOT_FOUND", "PROCESSING_TIMEOUT", "PROCESSING_FAILED"):
+            trigger = "DECODING_FAILED"
+        elif self._inspection_rejected_info is not None:
+            trigger = "INSPECTION_REJECTED"
+        elif self._state == MissionState.QR_SCANNING:
+            trigger = "ROLLING_CAPTURE_ACTIVE" if base.get("buffer_count", 0) >= base.get("buffer_capacity", 30) else "CAPTURING"
+        elif self._state in {MissionState.CENTER_REFINEMENT, MissionState.QR_VIEWPOINT_CALCULATION}:
+            trigger = "STABILIZING"
+        elif self._state in {MissionState.BOX_DETECTED, MissionState.TARGET_ALIGNMENT, *INSPECTION_STAGES}:
+            trigger = "WAITING_FOR_INSPECTION_VIEWPOINT"
+        elif box_confirmed:
+            trigger = "BOX_CONFIRMED"
+        else:
+            trigger = "WAITING_FOR_BOX"
+        base["capture_trigger_state"] = trigger
+        return base
+
     def get_gcs_snapshot(self) -> dict[str, Any]:
         """Return a thread-safe, JSON-serializable state snapshot for the Web GCS."""
         snap = self._telemetry.get_snapshot()
@@ -1262,6 +1391,16 @@ class MissionManager:
                               and self._settings.safety.min_altitude_m is not None else None),
             },
             "remote_hold_active": self._remote_hold_active,
+            "inspection_rejected": dict(self._inspection_rejected_info) if self._inspection_rejected_info is not None else None,
+            "internal_pause_reason": (
+                self._inspection_rejected_info.get("reason") if self._inspection_rejected_info is not None else None
+            ),
+            "inspection_mode": (
+                "direct_inspection" if (self._inspect is not None and self._inspect.orbit_count == 0)
+                else ("two_orbit" if self._inspect is not None else "legacy")
+            ),
+            "qr_batch_status": self.get_qr_batch_status(),
+            "object_survey": self._object_registry.get_summary(),
             "camera": cam_status
             if cam_status is not None
             else {
@@ -1512,7 +1651,9 @@ class MissionManager:
                 **{cmd: reason is None for cmd, reason in launch["blockers"].items()},
                 "start_mission": not start_pending and start_blocker is None,
                 "hold": self._state in (ACTIVE_GUIDED_STATES - {MissionState.RETURN_OR_LAND}) and not self._remote_hold_active,
-                "resume": self._state in (ACTIVE_GUIDED_STATES - {MissionState.RETURN_OR_LAND}) and self._remote_hold_active,
+                "resume": self._state in (ACTIVE_GUIDED_STATES - {MissionState.RETURN_OR_LAND}) and (
+                    self._remote_hold_active or self._inspection_rejected_info is not None
+                ),
                 "return_guided": self._state in ACTIVE_GUIDED_STATES,
                 "rtl": armed and self._state != MissionState.EMERGENCY and not self._movement.emergency_latched,
                 "land_now": self._can_land(snap),
@@ -1558,8 +1699,9 @@ class MissionManager:
                     self._status_reason = "Operator HOLD active via Web GCS (holding zero velocity)."
                     LOGGER.warning("Operator HOLD requested from Web GCS in state %s.", self._state.value)
             elif cmd == "resume":
-                if self._remote_hold_active:
+                if self._remote_hold_active or self._inspection_rejected_info is not None:
                     self._remote_hold_active = False
+                    self._inspection_rejected_info = None
                     if self._staged_approach:
                         self._vision_after = time.monotonic()
                         self._grid_hint = None
@@ -1570,6 +1712,7 @@ class MissionManager:
             elif cmd == "return_guided":
                 if self._state in ACTIVE_GUIDED_STATES:
                     self._remote_hold_active = False
+                    self._inspection_rejected_info = None
                     self._transition(
                         MissionState.RETURN_OR_LAND,
                         "Operator requested guided return to the Start position.",
@@ -1578,6 +1721,7 @@ class MissionManager:
                 self._launch.cancel()
                 if self._state in (ACTIVE_GUIDED_STATES | {MissionState.FAILSAFE}):
                     self._remote_hold_active = False
+                    self._inspection_rejected_info = None
                     self._movement.hold_position()
                     self._land_requested = self._movement.request_land()
                     self._transition(
@@ -1590,6 +1734,7 @@ class MissionManager:
             elif cmd == "rtl":
                 self._launch.cancel()
                 self._remote_hold_active = False
+                self._inspection_rejected_info = None
                 if self._movement.request_rtl():
                     self._transition(
                         MissionState.EMERGENCY,
@@ -1762,11 +1907,25 @@ class MissionManager:
             if hb.mode == "LAND" and self._land_requested:
                 # Preserve what actually triggered LAND after GUIDED ends.
                 trigger = self._transitions[-1]
-                self._transition(MissionState.EMERGENCY,
-                                 f"Pi requested LAND from {trigger.to_state.value}. {trigger.reason} Pi control stopped.")
+                msg = f"Pi requested LAND from {trigger.to_state.value}. {trigger.reason} Pi control stopped."
+                self._log_rtl_trigger(
+                    trigger_fn="_check_guided_emergency",
+                    reason=msg,
+                    mav_cmd="MAV_CMD_NAV_LAND",
+                    source="companion_land_mode_confirmed",
+                    next_state=MissionState.EMERGENCY.value,
+                )
+                self._transition(MissionState.EMERGENCY, msg)
                 return True
-            self._transition(MissionState.EMERGENCY,
-                             f"Left {self._settings.safety.guided_mode_name} for {hb.mode} while armed. Pi control stopped.")
+            msg = f"Left {self._settings.safety.guided_mode_name} for {hb.mode} while armed. Pi control stopped."
+            self._log_rtl_trigger(
+                trigger_fn="_check_guided_emergency",
+                reason=msg,
+                mav_cmd="EXTERNAL_MODE_CHANGE",
+                source="autopilot_or_pilot_override",
+                next_state=MissionState.EMERGENCY.value,
+            )
+            self._transition(MissionState.EMERGENCY, msg)
             return True
         return False
 
@@ -1774,9 +1933,68 @@ class MissionManager:
         if self._state in {MissionState.FAILSAFE, MissionState.EMERGENCY}:
             return
         LOGGER.error("MISSION FAILSAFE triggered: %s", reason)
+        self._log_rtl_trigger(
+            trigger_fn="_enter_failsafe",
+            reason=reason,
+            mav_cmd="HOLD_POSITION",
+            source="companion_failsafe",
+            next_state=MissionState.FAILSAFE.value,
+        )
         self._transition(MissionState.FAILSAFE, reason)
         if not self._trial or self._search_start_mono is not None:
             self._movement.hold_position()
+
+    def _log_rtl_trigger(
+        self,
+        *,
+        trigger_fn: str,
+        reason: str,
+        mav_cmd: str,
+        source: str,
+        next_state: str,
+    ) -> None:
+        """Record structured RTL/failsafe telemetry context for root-cause auditing."""
+        snap = self._telemetry.get_snapshot()
+        hb = snap.heartbeat
+        pos = snap.position
+        bat = snap.battery
+        ekf = snap.ekf
+        fence_margin = None
+        if self._boundary is not None and pos is not None and pos.north_m is not None and pos.east_m is not None:
+            try:
+                fence_margin = round(float(self._boundary.signed_margin_distance_m(pos.north_m, pos.east_m)), 2)
+            except Exception:
+                fence_margin = None
+        event = {
+            "timestamp_mono": round(time.monotonic(), 3),
+            "prev_state": self._state.value,
+            "next_state": next_state,
+            "trigger_fn": trigger_fn,
+            "source": source,
+            "mav_cmd": mav_cmd,
+            "reason": reason,
+            "flight_mode": hb.mode if hb else None,
+            "armed": bool(hb.armed) if hb else None,
+            "gps_lat_lon_alt": (
+                [pos.lat_deg, pos.lon_deg, pos.relative_alt_m] if pos is not None else None
+            ),
+            "local_ne": (
+                [round(pos.north_m, 2), round(pos.east_m, 2)]
+                if (pos is not None and pos.north_m is not None and pos.east_m is not None)
+                else None
+            ),
+            "battery_v_pct": (
+                [bat.voltage_v, bat.remaining_pct] if bat is not None else None
+            ),
+            "ekf_ok": (
+                bool(ekf.attitude_ok and ekf.pos_horiz_abs_ok and not ekf.uninitialized and not ekf.const_pos_mode)
+                if ekf is not None
+                else None
+            ),
+            "fence_margin_m": fence_margin,
+        }
+        self._rtl_events.append(event)
+        LOGGER.warning("RTL_AUDIT %s", json.dumps(event))
 
     def _ekf_problem(self, snap: TelemetrySnapshot) -> str | None:
         ekf = snap.ekf
@@ -2370,7 +2588,7 @@ class MissionManager:
         return True
 
     def _step_searching(self, snap: TelemetrySnapshot, now_mono: float) -> None:
-        if self._remote_hold_active:
+        if self._remote_hold_active or self._inspection_rejected_info is not None:
             self._movement.hold_position()
             return
         with self._nav_lock:
@@ -2511,16 +2729,43 @@ class MissionManager:
             self._last_ground_offset = vision_evt.ground_offset
             cand = vision_evt.box_state.candidate
             self._last_box_bbox = (cand.a3_sheet_bbox or cand.bbox) if cand else None
+            lock_tag = "strong_confirm" if self._strong_box_confirmed else ("early_lock_2of5" if self._early_box_locked else "confirmed")
             if self._inspect:
                 self._movement.hold_position()
                 if not vision_evt.box_ne or not all(map(math.isfinite, vision_evt.box_ne)):
                     self._enter_failsafe("Confirmed target without reliable world projection")
                     return
-                self._target_box_ne = self._initial_center = LocalPointNE(*vision_evt.box_ne)
+                candidate_box = LocalPointNE(*vision_evt.box_ne)
+                inner_clearance = self._boundary.signed_margin_distance_m(candidate_box.north_m, candidate_box.east_m)
+                if self._inspect.orbit_count == 0:
+                    direct_views = inspection.viewpoints(
+                        self._settings, self._boundary, candidate_box, cur_pt, self._camera_calibration
+                    )
+                    if not direct_views:
+                        required_clearance = self._inspect.clearance(self._settings.vision) + self._inspect.arrival_m
+                        self._reject_infeasible_inspection(
+                            snap,
+                            candidate_box,
+                            inner_clearance,
+                            required_clearance,
+                            reason="No safe direct inspection viewpoint inside geofence",
+                        )
+                        return
+                    self._views = direct_views
+                else:
+                    required_clearance = self._inspect.orbit_radius_m + self._inspect.orbit_deviation_m
+                    if inner_clearance < required_clearance:
+                        self._reject_infeasible_inspection(snap, candidate_box, inner_clearance, required_clearance)
+                        return
+                self._inspection_rejected_info = None
+                self._target_box_ne = self._initial_center = candidate_box
                 self._target_lock_mono = now_mono
                 self._box_coord_locked = True
                 self._observations = {(0, 0): self._initial_center}
-                self._transition(MissionState.BOX_DETECTED, f"Box detected at {self._initial_center}. Braking.")
+                self._transition(
+                    MissionState.BOX_DETECTED,
+                    f"Box detected [{lock_tag} {vision_evt.box_state.hits}/{vision_evt.box_state.window_size}] at {self._initial_center}. Braking.",
+                )
                 return
             locked = self._lock_or_refine_box_target(snap, vision_evt.ground_offset, now_mono, initial_lock=True)
             self._movement.hold_position()
@@ -3021,7 +3266,10 @@ class MissionManager:
             if not self._box_coord_locked or not self._target_box_ne:
                 raise ValueError("Missing inspection target")
             if self._state in (MissionState.QR_SCANNING, MissionState.RESULT_VALIDATION, MissionState.MISSION_COMPLETE):
-                if not self._orbit or not self._orbit.complete(2, cfg) or self._scatter is None or not self._view:
+                if cfg.orbit_count == 0:
+                    if not self._view:
+                        raise ValueError("Missing direct inspection viewpoint")
+                elif not self._orbit or not self._orbit.complete(cfg.orbit_count, cfg) or self._scatter is None or not self._view:
                     raise ValueError("Missing two-orbit inspection proof")
             if self._state in (MissionState.ORBIT_1, MissionState.ORBIT_2):
                 if now - self._orbit.started > cfg.orbit_timeout_s:
@@ -3031,16 +3279,47 @@ class MissionManager:
                     raise ValueError(f"{self._state.value} timed out")
         return True
 
+    def _inspection_tolerances(self, *, in_capture: bool = False) -> tuple[float, float, float, float, float]:
+        """Return (horiz_m, vert_m, yaw_rad, max_vh_mps, max_vv_mps) for inspection hover gating.
+
+        Strategy C direct inspection (orbit_count == 0) uses realistic outdoor GPS/baro/wind
+        hover tolerances with hysteresis during active capture while keeping all geofence and
+        collision-clearance checks unchanged.
+        """
+        cfg = self._inspect
+        if cfg is not None and cfg.orbit_count == 0:
+            h_m = max(cfg.arrival_m, 0.50)
+            v_m = max(cfg.arrival_m, 0.35)
+            yaw_r = math.radians(12.0)
+            vh = 0.35
+            vv = 0.25
+            if in_capture:
+                # Hysteresis band so normal outdoor hover jitter does not abort an in-progress burst.
+                return h_m * 1.5, v_m * 1.5, yaw_r * 1.5, 0.55, 0.35
+            return h_m, v_m, yaw_r, vh, vv
+        return cfg.arrival_m, cfg.arrival_m, qr_trial.HEADING_TOLERANCE_RAD, 0.20, 0.15
+
+    def _hover_stationary(self, snap: TelemetrySnapshot, max_vh_mps: float, max_vv_mps: float) -> bool:
+        p = snap.position
+        return bool(
+            p and p.vn_mps is not None and p.ve_mps is not None and p.vd_mps is not None
+            and math.hypot(p.vn_mps, p.ve_mps) <= max_vh_mps and abs(p.vd_mps) <= max_vv_mps
+        )
+
     def _move_inspection(self, snap, goal, height, yaw):
         cfg, p = self._inspect, snap.position
         here = LocalPointNE(p.north_m, p.east_m)
         if not inspection.safe_leg(self._boundary, here, goal, self._target_box_ne,
                                    cfg.clearance(self._settings.vision)):
             raise ValueError("Unsafe leg near box or geofence")
-        at_goal = (distance_ne_m(here, goal) <= cfg.arrival_m
-                   and abs(height - p.relative_alt_m) <= cfg.arrival_m
-                   and abs(math.remainder(yaw - snap.attitude.yaw_rad, math.tau)) <= qr_trial.HEADING_TOLERANCE_RAD
-                   and self._stationary(snap))
+        h_tol, v_tol, yaw_tol, max_vh, max_vv = self._inspection_tolerances(
+            in_capture=bool(self._aligned_since is not None)
+        )
+        dist_m = distance_ne_m(here, goal)
+        alt_err = abs(height - p.relative_alt_m)
+        yaw_err = abs(math.remainder(yaw - snap.attitude.yaw_rad, math.tau))
+        stat_ok = self._hover_stationary(snap, max_vh, max_vv)
+        at_goal = dist_m <= h_tol and alt_err <= v_tol and yaw_err <= yaw_tol and stat_ok
         if at_goal:
             self._movement.hold_position()
             return True
@@ -3054,6 +3333,60 @@ class MissionManager:
         if result.boundary_blocked or not (result.sent or result.rate_limited):
             raise ValueError(f"Inspection motion blocked: {result.reason}")
 
+    def _reject_infeasible_inspection(
+        self,
+        snap: TelemetrySnapshot,
+        center: LocalPointNE,
+        inner_clearance_m: float,
+        required_clearance_m: float,
+        reason: str = "Inspection circle does not fit inside geofence",
+    ) -> None:
+        """Pause safely and record INSPECTION_REJECTED without triggering FAILSAFE/LAND or operator HOLD."""
+        self._movement.hold_position()
+        obj_id = None
+        if self._object_registry is not None:
+            try:
+                from mission.object_registry import CAT_INSPECTION_TARGET, INSP_MANUAL_REVIEW, GroundEstimate
+                rec = self._object_registry.register_detection(
+                    object_class="box",
+                    category=CAT_INSPECTION_TARGET,
+                    confidence=0.0,
+                    ground=GroundEstimate(
+                        local_north_m=center.north_m,
+                        local_east_m=center.east_m,
+                        latitude=None,
+                        longitude=None,
+                        ground_elevation_m=0.0,
+                        uncertainty_m=0.0,
+                        range_m=0.0,
+                    ),
+                )
+                obj_id = rec.object_id
+                rec.inspection_status = INSP_MANUAL_REVIEW
+                rec.qr_status = "INSPECTION_REJECTED"
+                with self._object_registry._lock:  # persist immediately
+                    self._object_registry._save_locked()
+            except Exception:
+                LOGGER.exception("Failed recording INSPECTION_REJECTED in object registry.")
+        msg = (
+            f"INSPECTION_REJECTED: target_id={obj_id or 'unknown'} "
+            f"inner_clearance_m={inner_clearance_m:.2f} required_clearance_m={required_clearance_m:.2f} "
+            f"reason={reason}"
+        )
+        LOGGER.warning("%s", msg)
+        self._status_reason = msg
+        self._inspection_rejected_info = {
+            "target_id": obj_id or "unknown",
+            "inner_clearance_m": round(float(inner_clearance_m), 2),
+            "required_clearance_m": round(float(required_clearance_m), 2),
+            "reason": reason,
+            "timestamp_mono": time.monotonic(),
+        }
+        self._clear_box_target_lock()
+        # Safe internal pause only (never LAND, never operator HOLD, never blind resume, never MISSION_COMPLETE).
+        if self._state in INSPECTION_STAGES or self._state == MissionState.BOX_DETECTED:
+            self._transition(MissionState.SEARCHING, msg)
+
     def _step_inspection(self, snap, now):
         cfg, p, box = self._inspect, snap.position, self._target_box_ne
         here = LocalPointNE(p.north_m, p.east_m)
@@ -3065,7 +3398,33 @@ class MissionManager:
                 self._transition(MissionState.TARGET_LOCK, f"Target locked at {box}")
         elif self._state == MissionState.TARGET_LOCK:
             self._movement.hold_position()
-            self._target_approach_ne = inspection.approach(self._settings, self._boundary, here, box)
+            if cfg.orbit_count == 0:
+                self._views = inspection.viewpoints(
+                    self._settings, self._boundary, box, here, self._camera_calibration
+                )
+                if not self._views:
+                    inner_clearance = self._boundary.signed_margin_distance_m(box.north_m, box.east_m)
+                    required_clearance = cfg.clearance(self._settings.vision) + cfg.arrival_m
+                    self._reject_infeasible_inspection(
+                        snap,
+                        box,
+                        inner_clearance,
+                        required_clearance,
+                        reason="No safe direct inspection viewpoint inside geofence",
+                    )
+                    return
+                self._scatter = 0.0
+                self._inliers = 1
+                self._transition(
+                    MissionState.QR_VIEWPOINT_CALCULATION,
+                    f"Direct inspection selected ({len(self._views)} safe viewpoints inside geofence)",
+                )
+                return
+            try:
+                self._target_approach_ne = inspection.approach(self._settings, self._boundary, here, box)
+            except inspection.InspectionGeometryError as exc:
+                self._reject_infeasible_inspection(snap, box, exc.inner_clearance_m, exc.required_clearance_m)
+                return
             self._transition(MissionState.TARGET_APPROACH, f"Approaching box from {distance_ne_m(here, box):.1f} m")
         elif self._state == MissionState.TARGET_APPROACH:
             if not self._move_inspection(snap, self._target_approach_ne, cfg.orbit_altitude_m, yaw):
@@ -3074,7 +3433,11 @@ class MissionManager:
                 self._entry_leg = True
                 self._target_approach_ne = inspection.circle(box, cfg.orbit_radius_m, inspection.bearing(box, here))
                 return
-            inspection.approach(self._settings, self._boundary, here, box)
+            try:
+                inspection.approach(self._settings, self._boundary, here, box)
+            except inspection.InspectionGeometryError as exc:
+                self._reject_infeasible_inspection(snap, box, exc.inner_clearance_m, exc.required_clearance_m)
+                return
             self._orbit = inspection.Orbit(box, here, p.local_timestamp_mono, now)
             self._transition(MissionState.ORBIT_1, "Orbit 1 of 2")
         elif self._state in (MissionState.ORBIT_1, MissionState.ORBIT_2):
@@ -3159,21 +3522,76 @@ class MissionManager:
     def _scan_view(self, snap, now):
         p, view = snap.position, self._view
         here = LocalPointNE(p.north_m, p.east_m)
+        direct_mode = bool(self._inspect and self._inspect.orbit_count == 0)
+        h_tol, v_tol, yaw_tol, max_vh, max_vv = self._inspection_tolerances(
+            in_capture=bool(self._qr_scan_in_progress or self._aligned_since is not None)
+        )
+        dist_m = distance_ne_m(here, view.position)
+        alt_err = abs(p.relative_alt_m - view.altitude)
+        yaw_err_rad = abs(math.remainder(view.yaw - snap.attitude.yaw_rad, math.tau))
+        vh_mps = math.hypot(p.vn_mps or 0.0, p.ve_mps or 0.0)
+        vv_mps = abs(p.vd_mps or 0.0)
+        stat_ok = self._hover_stationary(snap, max_vh, max_vv)
+
+        def _update_diag(ready: bool, unsat: list[str], proj_ok: bool) -> None:
+            self._qr_capture_diag = {
+                "capture_ready": ready,
+                "unsatisfied_conditions": unsat,
+                "dist_to_view_m": round(dist_m, 3),
+                "dist_limit_m": round(h_tol, 3),
+                "alt_err_m": round(alt_err, 3),
+                "alt_limit_m": round(v_tol, 3),
+                "yaw_err_deg": round(math.degrees(yaw_err_rad), 1),
+                "yaw_limit_deg": round(math.degrees(yaw_tol), 1),
+                "speed_h_mps": round(vh_mps, 3),
+                "speed_v_mps": round(vv_mps, 3),
+                "projection_ok": proj_ok,
+                "settle_elapsed_s": round(now - self._aligned_since, 2) if self._aligned_since is not None else 0.0,
+                "settle_required_s": round(self._settings.mission.box_settle_s, 2),
+                "last_worker_error": self._qr_capture_diag.get("last_worker_error"),
+            }
+
         if now - self._attempt_started >= self._settings.mission.approach_timeout_s:
             self._movement.hold_position()
+            _update_diag(False, ["approach_timeout"], False)
             self._retry_view(here, now, "Alignment lost")
             return
         if not self._qr_scan_in_progress:
             if not self._move_inspection(snap, view.position, view.altitude, view.yaw):
                 self._aligned_since = self._unframed_since = None
+                unsat = []
+                if dist_m > h_tol:
+                    unsat.append(f"dist={dist_m:.2f}m>{h_tol:.2f}m")
+                if alt_err > v_tol:
+                    unsat.append(f"alt_err={alt_err:.2f}m>{v_tol:.2f}m")
+                if yaw_err_rad > yaw_tol:
+                    unsat.append(f"yaw_err={math.degrees(yaw_err_rad):.1f}deg>{math.degrees(yaw_tol):.1f}deg")
+                if not stat_ok:
+                    unsat.append(f"vel={vh_mps:.2f}/{vv_mps:.2f}mps")
+                _update_diag(False, unsat or ["approaching_viewpoint"], False)
                 return
         else:
             self._movement.hold_position()
         actual = inspection.project(self._settings, self._target_box_ne, here, p.relative_alt_m,
                                     snap.attitude, self._camera_calibration)
-        if (not actual or not self._stationary(snap) or distance_ne_m(here, view.position) > self._inspect.arrival_m
-                or abs(p.relative_alt_m - view.altitude) > self._inspect.arrival_m):
+        if actual is None and direct_mode:
+            # In outdoor wind-hold hover, transient pitch/roll tilt can momentarily push the
+            # projected corner past edge_margin_ratio; fall back to level-hover projection so
+            # burst capture is not blocked when geometrically within the camera FOV.
+            actual = inspection.project(self._settings, self._target_box_ne, here, p.relative_alt_m,
+                                        None, self._camera_calibration)
+        unsat = []
+        if not actual:
+            unsat.append("projection_out_of_fov")
+        if not stat_ok:
+            unsat.append(f"vel={vh_mps:.2f}/{vv_mps:.2f}mps>{max_vh:.2f}/{max_vv:.2f}")
+        if dist_m > h_tol:
+            unsat.append(f"dist={dist_m:.2f}m>{h_tol:.2f}m")
+        if alt_err > v_tol:
+            unsat.append(f"alt_err={alt_err:.2f}m>{v_tol:.2f}m")
+        if unsat:
             self._aligned_since = None
+            _update_diag(False, unsat, bool(actual))
             # The braking pitch transient may put the QR beyond the image
             # edge. Wait for level hover, but never keep a burst across motion.
             if self._unframed_since is None:
@@ -3185,7 +3603,13 @@ class MissionManager:
         if self._aligned_since is None:
             self._aligned_since = now
         if now - self._aligned_since < self._settings.mission.box_settle_s:
+            _update_diag(
+                False,
+                [f"settling={now - self._aligned_since:.2f}s/{self._settings.mission.box_settle_s:.2f}s"],
+                True,
+            )
             return
+        _update_diag(True, [], True)
         if not self._qr_scan_in_progress:
             self._actual_view = actual
             self._last_box_bbox = actual.roi
@@ -3424,10 +3848,11 @@ class MissionManager:
                 total_frames=evt.total_frames,
                 target_offset_m=None if self._inspect else offset_tuple,
                 **({"inspection": {
+                    "mode": "direct_inspection" if self._inspect.orbit_count == 0 else "two_orbit",
                     "initial_box_ne": dataclasses.asdict(self._initial_center),
                     "refined_box_ne": dataclasses.asdict(self._target_box_ne),
                     "rms_m": self._scatter, "inliers": self._inliers,
-                    "orbit_deg": math.degrees(self._orbit.radians),
+                    "orbit_deg": math.degrees(self._orbit.radians) if self._orbit is not None else 0.0,
                     "view": dataclasses.asdict(self._actual_view),
                     "captures": evt.captures, "matching_fraction": evt.votes / evt.total_frames,
                     "attempt": self._qr_attempts + 1, "home_gps": self._start_home,
@@ -3468,6 +3893,8 @@ class MissionManager:
         self._transition(MissionState.RETURN_OR_LAND, "QR validated. Returning to the Start position to land.")
 
     def _handoff_rtl(self, snap, now):
+        if self._rtl_sent is not None:
+            return
         home = snap.home_gps
         age = snap.stream_age_s("HOME_POSITION")
         p = snap.position
@@ -3490,6 +3917,13 @@ class MissionManager:
                 self._enter_failsafe("Pixhawk RTL handoff blocked")
             return
         self._rtl_status = "RTL requested, awaiting heartbeat"
+        self._log_rtl_trigger(
+            trigger_fn="_handoff_rtl",
+            reason=self._rtl_status,
+            mav_cmd="MAV_CMD_DO_SET_MODE(RTL=6)",
+            source="mission_complete_rtl",
+            next_state=MissionState.RTL.value,
+        )
         self._transition(MissionState.RTL, self._rtl_status)
 
     def _monitor_rtl(self, snap, now):
@@ -3790,9 +4224,7 @@ class MissionManager:
 
                 with self._frame_slot_lock:
                     self._yolo_pending_frame = frame
-                    self._qr_preview_pending_frame = frame
                 self._yolo_frame_event.set()
-                self._qr_preview_event.set()
 
                 if self._recorder is not None or self._preview_callback is not None:
                     snap = self._telemetry.get_snapshot()
@@ -3943,8 +4375,13 @@ class MissionManager:
                         box_ne = vres.world_ne
                     filtered = [vres.candidate] if (vres.accepted and vres.candidate is not None) else []
                     raw_state = self._box_tracker.update(filtered)
+                    # Early 2/5 target lock (spatially consistent in tracker + <=1.0 m world agreement)
+                    early_lock_ok = bool(vres.early_locked and raw_state.hits >= 2 and raw_state.seen_in_current_frame)
+                    strong_ok = bool(raw_state.confirmed and vres.strong_confirmed)
+                    self._strong_box_confirmed = strong_ok
+                    self._early_box_locked = bool(early_lock_ok and not strong_ok)
                     box_state = ConfirmedBoxResult(
-                        confirmed=bool(raw_state.confirmed and vres.lock_approved),
+                        confirmed=bool(strong_ok or early_lock_ok),
                         hits=raw_state.hits,
                         window_size=raw_state.window_size,
                         seen_in_current_frame=raw_state.seen_in_current_frame,
@@ -4131,12 +4568,121 @@ class MissionManager:
                         except Exception:
                             live_qr = None
                 if not isinstance(live_qr, QRDecodeResult):
-                    scan_src = getattr(frame, "main_y", None) if getattr(frame, "main_y", None) is not None else frame.image
-                    live_qr = (
-                        self._qr_scanner.scan_frame(scan_src, fast_preview=True)
-                        if is_real_scanner
-                        else self._qr_scanner.scan_frame(scan_src)
+                    from vision.qr_scanner import zxingcpp as _zx
+
+                    use_zx_only = bool(_zx is not None)
+                    # 1) Fast handheld / close-up QR pass on 640x480 lores_y (~3 ms with zxingcpp, native preview coords)
+                    lores_src = (
+                        frame.lores_y
+                        if getattr(frame, "lores_y", None) is not None
+                        else frame.image
                     )
+                    if lores_src is not None:
+                        live_qr = (
+                            self._qr_scanner.scan_frame(lores_src, fast_preview=True, zxing_only=use_zx_only)
+                            if is_real_scanner
+                            else self._qr_scanner.scan_frame(lores_src)
+                        )
+                    # 2) Full-FOV high-res main_y pass (zxingcpp only — no blind border crop, preserves off-center 2-3 m QRs)
+                    main_y_src = getattr(frame, "main_y", None)
+                    main_sz = getattr(frame, "main_size", None)
+                    if not isinstance(live_qr, QRDecodeResult) and main_y_src is not None:
+                        cand_hi = (
+                            self._qr_scanner.scan_frame(
+                                main_y_src,
+                                fast_preview=True,
+                                zxing_only=use_zx_only,
+                            )
+                            if is_real_scanner
+                            else self._qr_scanner.scan_frame(main_y_src)
+                        )
+                        if isinstance(cand_hi, QRDecodeResult):
+                            if (
+                                main_sz is not None
+                                and len(main_sz) == 2
+                                and main_sz[0] > 0
+                                and main_sz[1] > 0
+                                and frame.width > 0
+                                and frame.height > 0
+                            ):
+                                sx = float(frame.width) / float(main_sz[0])
+                                sy = float(frame.height) / float(main_sz[1])
+                                hi_bbox = (
+                                    (
+                                        int(round(cand_hi.bbox[0] * sx)),
+                                        int(round(cand_hi.bbox[1] * sy)),
+                                        max(1, int(round(cand_hi.bbox[2] * sx))),
+                                        max(1, int(round(cand_hi.bbox[3] * sy))),
+                                    )
+                                    if cand_hi.bbox is not None
+                                    else None
+                                )
+                                hi_poly = [
+                                    (int(round(px * sx)), int(round(py * sy)))
+                                    for px, py in cand_hi.polygon
+                                ]
+                                live_qr = QRDecodeResult(
+                                    payload=cand_hi.payload,
+                                    decoder=cand_hi.decoder,
+                                    variant=f"{cand_hi.variant}_main_y",
+                                    bbox=hi_bbox,
+                                    polygon=hi_poly,
+                                    decode_time_ms=cand_hi.decode_time_ms,
+                                )
+                            else:
+                                live_qr = cand_hi
+                    # 3) On bench/preview miss in READY/SELF_CHECK, run DroneQR (outdoor10k NCNN) even without a box lock
+                    if (
+                        not isinstance(live_qr, QRDecodeResult)
+                        and is_real_scanner
+                        and self._state in (MissionState.READY, MissionState.SELF_CHECK)
+                        and now_m >= next_recovery
+                        and main_y_src is not None
+                        and hasattr(main_y_src, "dtype")
+                        and main_sz is not None
+                        and len(main_sz) == 2
+                    ):
+                        try:
+                            from vision.drone_qr import DroneQR
+
+                            next_recovery = now_m + 0.50
+                            if recovery is None:
+                                recovery = DroneQR(self._settings.vision, QRScanner(self._settings.vision))
+                            detail["stage"] = "full_main_drone_qr"
+                            with trace_decode(220) as preview_trace:
+                                cand_dq = recovery.scan(main_y_src, preview_trace, detail)
+                                if preview_trace.stopped():
+                                    cand_dq = None
+                                detail.update(expired=preview_trace.expired, conflict=preview_trace.conflict)
+                            detail["ms"] = round((time.monotonic() - now_m) * 1000)
+                            self._preview_diagnostics = dict(detail)
+                            if isinstance(cand_dq, QRDecodeResult) and not preview_trace.conflict:
+                                sx = float(frame.width) / float(main_sz[0])
+                                sy = float(frame.height) / float(main_sz[1])
+                                dq_bbox = (
+                                    (
+                                        int(round(cand_dq.bbox[0] * sx)),
+                                        int(round(cand_dq.bbox[1] * sy)),
+                                        max(1, int(round(cand_dq.bbox[2] * sx))),
+                                        max(1, int(round(cand_dq.bbox[3] * sy))),
+                                    )
+                                    if cand_dq.bbox is not None
+                                    else None
+                                )
+                                dq_poly = [
+                                    (int(round(px * sx)), int(round(py * sy)))
+                                    for px, py in cand_dq.polygon
+                                ]
+                                live_qr = QRDecodeResult(
+                                    payload=cand_dq.payload,
+                                    decoder=cand_dq.decoder,
+                                    variant=f"{cand_dq.variant}_main_y",
+                                    bbox=dq_bbox,
+                                    polygon=dq_poly,
+                                    decode_time_ms=cand_dq.decode_time_ms,
+                                )
+                        except Exception as exc:
+                            detail["error"] = type(exc).__name__
 
                 if isinstance(live_qr, QRDecodeResult):
                     detail.update(decoder=live_qr.decoder, variant=live_qr.variant)
@@ -4346,6 +4892,17 @@ class MissionManager:
 
                         if not self._inspect:
                             last_image = image
+                        if self._qr_ring_buffer is not None and hasattr(crop, "shape"):
+                            try:
+                                self._qr_ring_buffer.write_photo(
+                                    crop,
+                                    mission_id=f"epoch_{epoch}",
+                                    timestamp_mono=ts,
+                                    metadata={"stream": stream, "sharpness": round(float(sharp), 1)},
+                                )
+                            except Exception as exc:
+                                self._qr_capture_diag["last_worker_error"] = f"ring_buffer_write: {exc}"
+                                LOGGER.warning("QR ring-buffer write failed: %s", exc)
                         blurred = (hasattr(crop, "dtype") and sharp < cfg.qr_min_sharpness
                                    and (self._inspect or (main and index < max_frames)))
                         capture_pose = self._telemetry.get_snapshot() if self._trace_writer else None
